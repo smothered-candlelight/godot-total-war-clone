@@ -47,9 +47,10 @@ func _build_ui() -> void:
 	help.position = Vector2(16, 40)
 	help.add_theme_font_size_override("font_size", 13)
 	help.modulate = Color(1, 1, 1, 0.75)
-	help.text = "LMB: select   Drag LMB: box select   RMB: move order\n" \
-		+ "Tab: select all   Esc: deselect   1-5: spawn friendly unit\n" \
-		+ "WASD + QEF R: camera"
+	help.text = "LMB: select   Drag LMB: box select   RMB ground: move order\n" \
+		+ "RMB on enemy: attack order   Tab: select all   Esc: deselect\n" \
+		+ "1-5: spawn friendly unit\n" \
+		+ "WASD: move   Wheel: zoom   Z/X: up/down   QEF R: rotate"
 	layer.add_child(help)
 
 	_drag_box = Line2D.new()
@@ -191,12 +192,33 @@ func _clear_selection() -> void:
 	selection.clear()
 
 
+func _enemy_near(point: Vector3, radius: float):
+	var best = null
+	var best_dist := radius
+	for u in enemy_units:
+		if u.dead:
+			continue
+		var d := Vector2(point.x - u.global_position.x, point.z - u.global_position.z).length()
+		if d < best_dist:
+			best_dist = d
+			best = u
+	return best
+
+
 func _issue_move_order(screen_pos: Vector2) -> void:
 	if selection.is_empty():
 		return
 	var point := _ground_point_from_screen(screen_pos)
 	point.x = clampf(point.x, -46.0, 46.0)
 	point.z = clampf(point.z, -46.0, 46.0)
+
+	# Right-clicking an enemy issues a focused attack order instead.
+	var target = _enemy_near(point, 3.0)
+	if target != null:
+		for u in selection:
+			if not u.dead:
+				u.command_attack(target)
+		return
 
 	# Arrange selected units in a grid around the click point so they don't stack.
 	var cols := int(ceil(sqrt(float(selection.size()))))

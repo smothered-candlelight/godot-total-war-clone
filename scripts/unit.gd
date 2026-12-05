@@ -17,6 +17,7 @@ var dead: bool = false
 
 var target_pos: Vector3 = Vector3.ZERO
 var has_move_order: bool = false
+var attack_target = null # Unit; focused-fire order from the player
 var selected: bool = false
 
 var _attack_cd := 0.0
@@ -90,6 +91,22 @@ func set_selected(v: bool) -> void:
 func command_move(p_target: Vector3, p_offset: Vector3) -> void:
 	target_pos = p_target + p_offset
 	has_move_order = true
+	attack_target = null
+
+
+func command_attack(target) -> void:
+	attack_target = target
+	has_move_order = false
+
+
+func _resolve_enemy(chase_range: float):
+	# A focused attack order overrides nearest-enemy targeting and lets the
+	# unit pursue its target anywhere on the field.
+	if attack_target != null:
+		if is_instance_valid(attack_target) and not attack_target.dead:
+			return attack_target
+		attack_target = null
+	return _nearest_enemy(chase_range)
 
 
 func _nearest_enemy(max_range: float) -> Node3D:
@@ -125,9 +142,12 @@ func _process(delta: float) -> void:
 	_attack_cd = maxf(_attack_cd - delta, 0.0)
 
 	# --- Combat ---------------------------------------------------------
-	var enemy := _nearest_enemy(chase_range)
-	_fighting = enemy != null
-	if enemy:
+	var enemy = _resolve_enemy(chase_range)
+	var in_weapon_range := false
+	if enemy != null:
+		in_weapon_range = global_position.distance_to(enemy.global_position) <= float(data["atk_range"]) + 0.5
+	_fighting = in_weapon_range
+	if enemy != null and in_weapon_range:
 		_face_towards(enemy.global_position)
 		if _attack_cd <= 0.0:
 			_attack_cd = ATTACK_TICK
@@ -138,6 +158,12 @@ func _process(delta: float) -> void:
 		# --- Movement ---------------------------------------------------
 		if has_move_order and global_position.distance_to(target_pos) > 0.4:
 			_move_towards(target_pos, float(data["speed"]), delta)
+		elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
+			# Pursue a focused attack order.
+			_move_towards(attack_target.global_position, float(data["speed"]), delta)
+		elif enemy != null and not bool(data["ranged"]):
+			# Chase a melee-band enemy that is out of weapon range.
+			_move_towards(enemy.global_position, float(data["speed"]), delta)
 		elif team == 1 and not has_move_order:
 			# Simple enemy AI: advance toward the nearest player unit.
 			var prey := _nearest_enemy(80.0)

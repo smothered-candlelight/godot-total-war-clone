@@ -17,9 +17,14 @@ Matchup rule: attacker type bonus table in `scripts/unit_data.gd`.
 
 ## Controls (Phase 2)
 
-- WASD + Q/E/R/F: camera (existing, yaw-plane movement)
+- WASD: move camera (yaw-plane, Total War style)
+- Mouse wheel: zoom (dolly along view direction)
+- Z / X: raise / lower camera
+- Q/E: rotate yaw. R/F: pitch.
 - Left click / left-drag box: select friendly units
-- Right click: move selected units to point (grid formation)
+- Right click on ground: move selected units (grid formation)
+- Right click on an enemy: focused attack order (units pursue that unit
+  anywhere until it dies; overrides auto-targeting)
 - Tab: select all units. Esc: deselect.
 - Keys 1-5: spawn a player unit of each type (testing aid)
 

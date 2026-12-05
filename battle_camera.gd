@@ -2,6 +2,10 @@ extends Camera3D
 
 @export var move_speed: float = 50.0
 @export var rotation_speed: float = 90.0 #degrees
+@export var zoom_speed: float = 30.0 # meters/sec along the view direction
+
+const MIN_HEIGHT := 2.0
+const MAX_HEIGHT := 120.0
 
 # Called when the node enters the scene tree for the first time.
 func _ready() -> void:
@@ -49,6 +53,18 @@ func _process(delta: float) -> void:
 	# Vertical movement stays world-aligned (independent of camera pitch).
 	if direction.y != 0.0:
 		global_position.y += direction.y * move_speed * delta
+
+	# Zoom: mouse wheel dollies the camera along its view direction.
+	var zoom := 0.0
+	if Input.is_action_pressed("camera_zoom_in"):
+		zoom += 1.0
+	if Input.is_action_pressed("camera_zoom_out"):
+		zoom -= 1.0
+	if zoom != 0.0:
+		global_position += (-global_basis.z) * zoom * zoom_speed * delta
+
+	# Keep the camera within a sane height band.
+	global_position.y = clampf(global_position.y, MIN_HEIGHT, MAX_HEIGHT)
 	
 	var rotation_amounts = Vector2.ZERO
 	if Input.is_action_pressed("camera_rotate_up"):
