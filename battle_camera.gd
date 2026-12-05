@@ -29,6 +29,27 @@ func _process(delta: float) -> void:
 	if direction != Vector3.ZERO:
 		direction = direction.normalized()
 	
+	# Total War-style movement: WASD stays aligned to the horizontal plane
+	# based on camera yaw only, so pitching the camera up/down does not tilt
+	# the movement direction. Project the camera basis onto XZ (zero out Y).
+	var move_dir := Vector3.ZERO
+	if direction.x != 0.0 or direction.z != 0.0:
+		var cam_forward := -global_basis.z
+		cam_forward.y = 0.0
+		if cam_forward.length_squared() < 0.001:
+			# Looking straight up or down: fall back to the projected right vector.
+			cam_forward = global_basis.x
+			cam_forward.y = 0.0
+		var cam_right := global_basis.x
+		cam_right.y = 0.0
+		move_dir = cam_right * direction.x + cam_forward * (-direction.z)
+		move_dir = move_dir.normalized()
+		global_position += move_dir * move_speed * delta
+	
+	# Vertical movement stays world-aligned (independent of camera pitch).
+	if direction.y != 0.0:
+		global_position.y += direction.y * move_speed * delta
+	
 	var rotation_amounts = Vector2.ZERO
 	if Input.is_action_pressed("camera_rotate_up"):
 		rotation_amounts.x += 1
@@ -44,7 +65,5 @@ func _process(delta: float) -> void:
 	
 	var rotation_step := deg_to_rad(rotation_speed) * delta
 	
-	global_position += global_basis * direction * move_speed * delta
-
 	rotate_object_local(Vector3.RIGHT, rotation_amounts.x * rotation_step)
 	global_rotate(Vector3.UP, rotation_amounts.y * rotation_step)
