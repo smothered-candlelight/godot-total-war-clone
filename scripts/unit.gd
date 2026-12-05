@@ -114,7 +114,7 @@ func _nearest_enemy(max_range: float) -> Node3D:
 	var best_dist := max_range
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
-		if other == null or other.dead or other.team == team:
+		if other == null or not is_instance_valid(other) or other.dead or other.team == team:
 			continue
 		var d := global_position.distance_to(other.global_position)
 		if d < best_dist:
@@ -194,7 +194,7 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	# Separation: push away from other units crowding this one.
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
-		if other == null or other == self or other.dead:
+		if other == null or other == self or not is_instance_valid(other) or other.dead:
 			continue
 		var offset := global_position - other.global_position
 		offset.y = 0.0

@@ -127,6 +127,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				_spawn_friendly_at_camera(["archer", "sword", "spear", "pike", "cavalry"][event.keycode - KEY_1])
 
 
+func _alive(u) -> bool:
+	# queue_free() leaves "previously freed" references behind; property
+	# access on those throws, so always validate before touching a unit.
+	return is_instance_valid(u) and not u.dead
+
+
 func _ground_point_from_screen(screen_pos: Vector2) -> Vector3:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
@@ -146,7 +152,7 @@ func _click_select(screen_pos: Vector2) -> void:
 	var best = null
 	var best_dist := 3.0
 	for u in player_units:
-		if u.dead:
+		if not _alive(u):
 			continue
 		var d := Vector2(point.x - u.global_position.x, point.z - u.global_position.z).length()
 		if d < best_dist:
@@ -169,7 +175,7 @@ func _box_select() -> void:
 	)
 	_clear_selection()
 	for u in player_units:
-		if u.dead:
+		if not _alive(u):
 			continue
 		var sp := cam.unproject_position(u.global_position + Vector3(0, 1.2, 0))
 		if rect.has_point(sp):
@@ -180,7 +186,7 @@ func _box_select() -> void:
 func _select_all() -> void:
 	_clear_selection()
 	for u in player_units:
-		if not u.dead:
+		if _alive(u):
 			u.set_selected(true)
 			selection.append(u)
 
@@ -196,7 +202,7 @@ func _enemy_near(point: Vector3, radius: float):
 	var best = null
 	var best_dist := radius
 	for u in enemy_units:
-		if u.dead:
+		if not _alive(u):
 			continue
 		var d := Vector2(point.x - u.global_position.x, point.z - u.global_position.z).length()
 		if d < best_dist:
@@ -216,7 +222,7 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 	var target = _enemy_near(point, 3.0)
 	if target != null:
 		for u in selection:
-			if not u.dead:
+			if _alive(u):
 				u.command_attack(target)
 		return
 
@@ -226,7 +232,7 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 	var spacing := 3.5
 	var idx := 0
 	for u in selection:
-		if u.dead:
+		if not _alive(u):
 			continue
 		var col := idx % cols
 		var row := idx / cols
@@ -260,6 +266,7 @@ func _spawn_friendly_at_camera(type_id: String) -> void:
 func _process(_delta: float) -> void:
 	player_units = player_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
+	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
 
 	if battle_over:
 		return
