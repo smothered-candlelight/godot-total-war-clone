@@ -1,0 +1,19 @@
+{
+  "map_half": 80.0,
+  "cell_size": 4.0,
+  "spawn_x": 45.0,
+  "seed": 12345,
+  "types": {
+    "grass":  { "color": [0.60, 0.65, 0.52], "speed_mult": 1.0 },
+    "rough":  { "color": [0.50, 0.44, 0.30], "speed_mult": 0.7 },
+    "forest": { "color": [0.27, 0.42, 0.26], "speed_mult": 0.55 },
+    "river":  { "color": [0.28, 0.44, 0.70], "speed_mult": 0.35 },
+    "road":   { "color": [0.70, 0.64, 0.52], "speed_mult": 1.4 }
+  },
+  "river": { "center_x": 0.0, "width": 6.0, "meander": 9.0, "wavelength": 45.0 },
+  "road": { "half_width": 2.5 },
+  "patches": [
+    { "count": 8, "radius_min": 8.0, "radius_max": 16.0, "type": "rough" },
+    { "count": 7, "radius_min": 6.0, "radius_max": 14.0, "type": "forest" }
+  ]
+}

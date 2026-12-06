@@ -1,6 +1,7 @@
 extends Node3D
 
 const UnitScript := preload("res://scripts/unit.gd")
+const UnitData := preload("res://scripts/unit_data.gd")
 
 const ARMY_LAYOUT := {
 	# type_id -> column offset from army center (z axis)
@@ -12,6 +13,11 @@ const ARMY_LAYOUT := {
 }
 const UNITS_PER_COLUMN := 3
 const COLUMN_GAP := 4.0
+const SPAWN_TYPES := ["archer", "sword", "spear", "pike", "cavalry"]
+
+# Unit groups: group number (1-9) -> Array of Unit.
+# 1-9 recalls a group, Ctrl+1-9 assigns/ungroups the current selection.
+var unit_groups := {}
 
 var player_units: Array = [] # of Unit
 var enemy_units: Array = [] # of Unit
@@ -36,8 +42,18 @@ var _shot_dir := ""
 var _shot_timer := 0.0
 var _shot_count := 0
 
+# Selection pane
+var _pane: VBoxContainer
+var _pane_refresh := 0.0
+const PANE_TITLE_NAME := "PaneTitle"
+
 
 func _ready() -> void:
+	UnitData.ensure_overlays()
+	GameWorld.build_terrain_mesh(self)
+	var old_ground := get_node_or_null("../Ground/MeshInstance3D")
+	if old_ground != null:
+		old_ground.visible = false
 	_build_ui()
 	_spawn_armies()
 	_shot_dir = OS.get_user_data_dir() + "/screenshots"
@@ -45,6 +61,10 @@ func _ready() -> void:
 	print("[BattleManager] screenshot dir: ", _shot_dir)
 	if OS.get_environment("TW_PROJ_DEBUG") != "":
 		call_deferred("_debug_projection")
+	if OS.get_environment("TW_SELFTEST") != "":
+		var t = load("res://test_phase2.gd").new()
+		t.name = "SelfTest"
+		add_child(t)
 
 
 func _debug_projection() -> void:
@@ -78,9 +98,10 @@ func _build_ui() -> void:
 	help.modulate = Color(1, 1, 1, 0.75)
 	help.text = "LMB: select   Drag LMB: box select\n" \
 		+ "Drag RMB: move order (formation preview)\n" \
-		+ "Click RMB on enemy: attack order   Tab: all   Esc: deselect\n" \
-		+ "1-5: spawn unit   F12: screenshot   WASD: move   Wheel: zoom\n" \
-		+ "Z/X: height   QEF/R: rotate"
+		+ "Click RMB on enemy: attack order   Tab: all\n" \
+		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
+		+ "Shift+1-5: spawn unit   F12: screenshot\n" \
+		+ "WASD: move   Wheel: zoom   Z/X: height   QEF/R: rotate"
 	layer.add_child(help)
 
 	_drag_box = Line2D.new()
@@ -94,13 +115,34 @@ func _build_ui() -> void:
 	_preview_root = Node2D.new()
 	layer.add_child(_preview_root)
 
+	# Selection pane (top-right): click a row to toggle that unit's selection.
+	var pane_panel := PanelContainer.new()
+	pane_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	pane_panel.position = Vector2(-244, 12)
+	pane_panel.size = Vector2(228, 600)
+	layer.add_child(pane_panel)
+	_pane = VBoxContainer.new()
+	var pane_title := Label.new()
+	pane_title.name = PANE_TITLE_NAME
+	pane_title.text = "Units — click to select\nGroups: 1-9 recall   Ctrl+1-9 assign"
+	pane_title.add_theme_font_size_override("font_size", 12)
+	_pane.add_child(pane_title)
+	pane_panel.add_child(_pane)
+
 
 func _spawn_armies() -> void:
-	var player_x := -30.0
-	var enemy_x := 30.0
-	for type_id in ARMY_LAYOUT.keys():
+	var player_x := -GameWorld.spawn_x
+	var enemy_x := GameWorld.spawn_x
+	# Auto-column any modded unit types missing from the layout.
+	var layout := ARMY_LAYOUT.duplicate()
+	var extra_z := 22.0
+	for type_id in UnitData.TYPES.keys():
+		if not layout.has(type_id):
+			layout[type_id] = extra_z
+			extra_z += COLUMN_GAP
+	for type_id in layout:
 		for i in UNITS_PER_COLUMN:
-			var z := float(ARMY_LAYOUT[type_id]) + (i - 1) * COLUMN_GAP
+			var z := float(layout[type_id]) + (i - 1) * COLUMN_GAP
 			_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
 			_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
 
@@ -167,15 +209,19 @@ func _unhandled_input(event: InputEvent) -> void:
 			_update_order_preview()
 
 	elif event is InputEventKey and event.pressed:
-		match event.keycode:
-			KEY_F12:
-				_capture_screenshot("manual")
-			KEY_TAB:
-				_select_all()
-			KEY_ESCAPE:
-				_clear_selection()
-			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5:
-				_spawn_friendly_at_camera(["archer", "sword", "spear", "pike", "cavalry"][event.keycode - KEY_1])
+		var kc: int = event.keycode
+		if event.ctrl_pressed and kc >= KEY_1 and kc <= KEY_9:
+			_assign_group(kc - KEY_0)
+		elif not event.shift_pressed and kc >= KEY_1 and kc <= KEY_9:
+			_select_group(kc - KEY_0)
+		elif event.shift_pressed and kc >= KEY_1 and kc <= KEY_5:
+			_spawn_friendly_at_camera(SPAWN_TYPES[kc - KEY_1])
+		elif kc == KEY_F12:
+			_capture_screenshot("manual")
+		elif kc == KEY_TAB:
+			_select_all()
+		elif kc == KEY_ESCAPE:
+			_clear_selection()
 
 
 func _alive(u) -> bool:
@@ -249,6 +295,82 @@ func _select_all() -> void:
 			selection.append(u)
 
 
+func _assign_group(n: int) -> void:
+	if selection.is_empty():
+		_status_label.text = "Nothing selected — select units first (LMB)"
+		return
+	if not unit_groups.has(n):
+		unit_groups[n] = []
+	var g: Array = unit_groups[n]
+	var all_in := true
+	for u in selection:
+		if not _alive(u) or not g.has(u):
+			all_in = false
+			break
+	if all_in:
+		# Pressing the same key again ungroups the selection.
+		for u in selection:
+			g.erase(u)
+		if g.is_empty():
+			unit_groups.erase(n)
+		_status_label.text = "Ungrouped selection from group %d" % n
+	else:
+		for u in selection:
+			if _alive(u) and not g.has(u):
+				g.append(u)
+		_status_label.text = "Grouped %d units into group %d" % [g.size(), n]
+
+
+func _select_group(n: int) -> void:
+	_clear_selection()
+	if unit_groups.has(n):
+		for u in unit_groups[n]:
+			if _alive(u):
+				u.set_selected(true)
+				selection.append(u)
+
+
+func _refresh_pane() -> void:
+	if _pane == null:
+		return
+	for i in range(_pane.get_child_count() - 1, -1, -1):
+		var c := _pane.get_child(i)
+		if c.name == PANE_TITLE_NAME:
+			continue
+		_pane.remove_child(c)
+		c.free()
+	for u in player_units:
+		if not _alive(u):
+			continue
+		var data: Dictionary = UnitData.get_data(u.type_id)
+		var tag := ""
+		for g in unit_groups:
+			if unit_groups[g].has(u):
+				tag = " G%d" % g
+				break
+		var b := Button.new()
+		b.name = "Row_%d" % u.get_instance_id()
+		b.text = "%s%s  %d%%" % [str(data["display"]), tag, int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)]
+		b.add_theme_font_size_override("font_size", 12)
+		b.self_modulate = Color(0.5, 0.8, 1.0) if u.selected else Color(0.9, 0.92, 0.95)
+		var col: Color = data["color"]
+		col.a = 1.0
+		b.add_theme_color_override("font_color", col.lerp(Color.WHITE, 0.5))
+		b.pressed.connect(_on_pane_row.bind(u))
+		_pane.add_child(b)
+
+
+func _on_pane_row(u) -> void:
+	if not _alive(u):
+		return
+	if selection.has(u):
+		selection.erase(u)
+		u.set_selected(false)
+	else:
+		u.set_selected(true)
+		selection.append(u)
+
+
 func _clear_selection() -> void:
 	for u in selection:
 		if is_instance_valid(u):
@@ -273,8 +395,9 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 	if selection.is_empty():
 		return
 	var point := _ground_point_from_screen(screen_pos)
-	point.x = clampf(point.x, -46.0, 46.0)
-	point.z = clampf(point.z, -46.0, 46.0)
+	var bound := GameWorld.map_half - 4.0
+	point.x = clampf(point.x, -bound, bound)
+	point.z = clampf(point.z, -bound, bound)
 
 	# Right-clicking an enemy issues a focused attack order instead.
 	var target = _enemy_near(point, 3.0)
@@ -326,6 +449,8 @@ func _update_order_preview() -> void:
 	var point := _ground_point_from_screen(_last_mouse_pos)
 	point.x = clampf(point.x, -46.0, 46.0)
 	point.z = clampf(point.z, -46.0, 46.0)
+	point.x = clampf(point.x, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
+	point.z = clampf(point.z, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
 	var over_enemy := _enemy_near(point, 4.0) != null
 	var col := Color(1.0, 0.45, 0.45, 0.9) if over_enemy else Color(0.6, 1.0, 0.7, 0.9)
 	for slot: Vector3 in _formation_slots(point):
@@ -352,8 +477,9 @@ func _spawn_friendly_at_camera(type_id: String) -> void:
 	fwd.y = 0.0
 	fwd = fwd.normalized()
 	var pos := cam.global_position + fwd * 25.0
-	pos.x = clampf(pos.x, -46.0, 46.0)
-	pos.z = clampf(pos.z, -46.0, 46.0)
+	var bound := GameWorld.map_half - 4.0
+	pos.x = clampf(pos.x, -bound, bound)
+	pos.z = clampf(pos.z, -bound, bound)
 	pos.y = 0.0
 	_spawn_unit(type_id, 0, pos)
 
@@ -373,6 +499,12 @@ func _process(delta: float) -> void:
 		if _shot_timer >= AUTOSHOT_INTERVAL:
 			_shot_timer = 0.0
 			_capture_screenshot("auto")
+
+	# Selection pane refresh (throttled).
+	_pane_refresh -= delta
+	if _pane_refresh <= 0.0:
+		_pane_refresh = 0.3
+		_refresh_pane()
 
 	if battle_over:
 		return

@@ -1,0 +1,12 @@
+{
+  "scout": {
+    "display": "Scout Cavalry",
+    "color": [0.1, 0.7, 0.8],
+    "max_hp": 70,
+    "atk": 9,
+    "atk_range": 2.8,
+    "ranged": false,
+    "speed": 14.0,
+    "bonus": { "archer": 2.5 }
+  }
+}

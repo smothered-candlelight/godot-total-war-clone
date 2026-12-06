@@ -12,7 +12,8 @@ extends RefCounted
 #   speed      - movement speed m/s
 #   bonus      - Dictionary of {enemy_type_id: damage multiplier}
 
-const TYPES := {
+# static var (not const) so JSON overlays can add/replace entries.
+static var TYPES := {
 	"archer": {
 		"display": "Archers",
 		"color": Color(1.0, 0.6, 0.1),
@@ -65,6 +66,56 @@ const TYPES := {
 	},
 }
 
+# ---------------------------------------------------------------------------
+# Modding overlays (see MODDING.md).
+#
+# Built-in TYPES above are the defaults. At first use, JSON files are merged
+# on top so modders can tune or add units WITHOUT touching this script:
+#   res://data/units.json  - shipped baseline (editable)
+#   res://mods/units.json  - optional user/mod pack overlay
+# New type ids are accepted too; BattleManager will auto-column them.
+# ---------------------------------------------------------------------------
+
+static var _overlays_applied := false
+
+static func ensure_overlays() -> void:
+	if _overlays_applied:
+		return
+	_overlays_applied = true
+	for path in ["res://data/units.json", "res://mods/units.json"]:
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f == null:
+			continue
+		var text := f.get_as_text()
+		f.close()
+		var parsed = JSON.parse_string(text)
+		if not (parsed is Dictionary):
+			print("[UnitData] WARNING: %s is not a valid JSON object; skipped" % path)
+			continue
+		for type_id in parsed:
+			_apply_overlay(str(type_id), parsed[type_id])
+
+static func _apply_overlay(type_id: String, overlay) -> void:
+	if not (overlay is Dictionary):
+		return
+	var base: Dictionary = {}
+	if TYPES.has(type_id):
+		base = TYPES[type_id].duplicate(true)
+	for key in overlay:
+		if key == "color":
+			var c = overlay[key]
+			if (c is Array) and c.size() == 3:
+				base["color"] = Color(float(c[0]), float(c[1]), float(c[2]))
+		elif key == "bonus":
+			if overlay[key] is Dictionary:
+				var b: Dictionary = base.get("bonus", {})
+				for k in overlay[key]:
+					b[str(k)] = float(overlay[key][k])
+				base["bonus"] = b
+		else:
+			base[key] = overlay[key]
+	TYPES[type_id] = base
+
 # Multiplier applied when `attacker_type` attacks `defender_type`.
 static func damage_multiplier(attacker_type: String, defender_type: String) -> float:
 	var data: Dictionary = TYPES[attacker_type]
@@ -72,4 +123,17 @@ static func damage_multiplier(attacker_type: String, defender_type: String) -> f
 	return float(bonus.get(defender_type, 1.0))
 
 static func get_data(type_id: String) -> Dictionary:
-	return TYPES[type_id]
+	ensure_overlays()
+	if TYPES.has(type_id):
+		return TYPES[type_id]
+	# Unknown type: fall back to a sensible melee default so a bad mod
+	# reference degrades gracefully instead of crashing the battle.
+	print("[UnitData] WARNING: unknown unit type '%s'; using fallback" % type_id)
+	var fallback: Dictionary = {
+		"display": type_id.capitalize(),
+		"color": Color(0.8, 0.8, 0.8),
+		"max_hp": 100, "atk": 10, "atk_range": 2.6,
+		"ranged": false, "speed": 5.0, "bonus": {},
+	}
+	TYPES[type_id] = fallback
+	return fallback

@@ -47,3 +47,8 @@ Matchup rule: attacker type bonus table in `scripts/unit_data.gd`.
 - Formations & stances (wedge, line; hold/activate)
 - Real unit models, animation, camera height rules
 - Larger battles with more units per blob
+## Phase 5 (shipped): terrain, groups, modding
+- data/terrain.json + GameWorld autoload: procedural river/road/forest patches, speed multipliers per terrain type.
+- data/units.json + mods/ overlay: JSON-driven unit stats; new types auto-spawn (see mods/units.json "scout").
+- Selection pane (top-right) + unit groups 1-9 (recall), Ctrl+1-9 (assign/ungroup). Shift+1-5 spawns units.
+- test_phase2.gd covers terrain/mod/groups/pane; run via TW_SELFTEST=1 env var.

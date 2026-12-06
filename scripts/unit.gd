@@ -6,7 +6,6 @@ const UnitData := preload("res://scripts/unit_data.gd")
 const SEPARATION_RADIUS := 2.0
 const ATTACK_TICK := 1.0 # seconds between attack ticks
 const LABEL_UPDATE_INTERVAL := 0.25
-const BOUNDS := 48.0 # keep units on the 100x100 field
 const CHASE_RANGE_FACTOR := 1.5 # ranged units chase up to this x range
 
 var type_id: String = "sword"
@@ -169,7 +168,7 @@ func _process(delta: float) -> void:
 		_move_towards(enemy.global_position, float(data["speed"]), delta)
 	elif team == 1 and not has_move_order:
 		# Simple enemy AI: advance toward the nearest player unit.
-		var prey := _nearest_enemy(80.0)
+		var prey := _nearest_enemy(200.0)
 		if prey:
 			_move_towards(prey.global_position, float(data["speed"]) * 0.6, delta)
 
@@ -206,9 +205,17 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 			dir += (offset / d) * (SEPARATION_RADIUS - d)
 
 	dir = dir.normalized()
-	global_position += dir * speed * delta
-	global_position.x = clampf(global_position.x, -BOUNDS, BOUNDS)
-	global_position.z = clampf(global_position.z, -BOUNDS, BOUNDS)
+	# Terrain matters: roads speed units up, forests/rivers slow them down.
+	# Node lookup (not the autoload identifier) so headless -s test runs work too.
+	var gw := get_node_or_null("/root/GameWorld")
+	var terrain_mult := 1.0
+	var bound := 76.0
+	if gw != null:
+		terrain_mult = float(gw.speed_mult_at(global_position))
+		bound = float(gw.map_half) - 4.0
+	global_position += dir * speed * terrain_mult * delta
+	global_position.x = clampf(global_position.x, -bound, bound)
+	global_position.z = clampf(global_position.z, -bound, bound)
 
 
 func take_damage(amount: float) -> void:

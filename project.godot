@@ -8,6 +8,10 @@
 
 config_version=5
 
+[autoload]
+
+GameWorld="*res://scripts/game_world.gd"
+
 [application]
 
 config/name="Godot_Total_War_Clone"
