@@ -8,11 +8,28 @@ const ATTACK_TICK := 1.0 # seconds between attack ticks
 const LABEL_UPDATE_INTERVAL := 0.25
 const CHASE_RANGE_FACTOR := 1.5 # ranged units chase up to this x range
 
+# --- MD-style neighbor-list reuse -----------------------------------------
+# Instead of re-scanning the whole battlefield every frame (O(n^2) per tick),
+# a unit caches its current enemy and only re-scans when:
+#   * the cached target dies / becomes invalid, or
+#   * TARGET_REFRESH seconds of SIMULATED time have passed.
+# This mirrors Verlet neighbor lists in molecular dynamics: expensive list
+# updates happen on an interval (with a skin of extra range), while the cheap
+# per-step work only touches the cached neighbours. The stagger below spreads
+# re-scans across frames so no two units thrash at once.
+const TARGET_REFRESH := 0.5
+const TARGET_STAGGER := 0.35
+# A cached target is still worth keeping while within chase range + this skin.
+const TARGET_KEEP_MARGIN := 1.5
+
 var type_id: String = "sword"
 var team: int = 0 # 0 = player (blue-ish), 1 = enemy (red-ish)
 var hp: float = 100.0
 var max_hp: float = 100.0
 var dead: bool = false
+
+# Stable spawn-order index assigned by BattleManager; -1 in standalone tests.
+var sim_index: int = -1
 
 var target_pos: Vector3 = Vector3.ZERO
 var has_move_order: bool = false
@@ -22,6 +39,14 @@ var selected: bool = false
 var _attack_cd := 0.0
 var _label_timer := 0.0
 var _fighting := false
+
+# Cached nearest-enemy list (Unit), MD neighbor-list style.
+var cached_enemy = null
+var _tgt_timer := 0.0
+
+# Cached BattleManager (the parent). Null when running standalone
+# (e.g. `godot -s test_combat.gd`), in which case brute-force fallbacks run.
+var _mgr = null
 
 var _blob: MeshInstance3D
 var _label: Label3D
@@ -36,6 +61,10 @@ func setup(p_type_id: String, p_team: int) -> void:
 	max_hp = float(data["max_hp"])
 	hp = max_hp
 	_build_visuals(data)
+
+
+func _ready() -> void:
+	_mgr = get_parent()
 
 
 func _build_visuals(data: Dictionary) -> void:
@@ -98,6 +127,29 @@ func command_attack(target) -> void:
 	has_move_order = false
 
 
+# Battle speed / pause control (item: battle speed bar). The manager owns the
+# authoritative speed; units simply scale their simulated delta by it.
+func _sim_scale() -> float:
+	if _mgr == null or not is_instance_valid(_mgr):
+		return 1.0
+	if _mgr.has_method("get_sim_scale"):
+		return float(_mgr.get_sim_scale())
+	return 1.0
+
+
+# Set the cached enemy without extending its refresh timer (used by the
+# manager's parallel scan so cadence stays in one place).
+func set_cached_target(t) -> void:
+	cached_enemy = t
+
+
+# Max distance at which this unit will consider an enemy worth chasing/fighting.
+func chase_range() -> float:
+	var data: Dictionary = UnitData.get_data(type_id)
+	var atk_range := float(data["atk_range"])
+	return atk_range * CHASE_RANGE_FACTOR if bool(data["ranged"]) else atk_range + 2.0
+
+
 func _resolve_enemy(chase_range: float):
 	# A focused attack order overrides nearest-enemy targeting and lets the
 	# unit pursue its target anywhere on the field.
@@ -105,10 +157,28 @@ func _resolve_enemy(chase_range: float):
 		if is_instance_valid(attack_target) and not attack_target.dead:
 			return attack_target
 		attack_target = null
-	return _nearest_enemy(chase_range)
+
+	# Fast path: cached enemy still close enough to be worth keeping.
+	if cached_enemy != null and is_instance_valid(cached_enemy) \
+			and not cached_enemy.dead and cached_enemy.team != team \
+			and _tgt_timer > 0.0 \
+			and global_position.distance_to(cached_enemy.global_position) <= chase_range + TARGET_KEEP_MARGIN:
+		return cached_enemy
+
+	_request_scan(chase_range)
+	return cached_enemy
 
 
-func _nearest_enemy(max_range: float) -> Node3D:
+func _request_scan(chase_range: float) -> void:
+	_tgt_timer = TARGET_REFRESH + fmod(float(get_instance_id()) * 0.13, TARGET_STAGGER)
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("scan_nearest_for"):
+		cached_enemy = _mgr.scan_nearest_for(self, chase_range)
+	else:
+		cached_enemy = _nearest_enemy(chase_range)
+
+
+func _nearest_enemy(max_range: float):
+	# Standalone brute-force fallback (no manager): used by `-s` test runs.
 	var best: Node3D = null
 	var best_dist := max_range
 	for u in get_tree().get_nodes_in_group("units"):
@@ -134,20 +204,25 @@ func _process(delta: float) -> void:
 	if dead:
 		return
 
+	var sim_delta := delta * _sim_scale()
+	if sim_delta <= 0.0:
+		return # battle paused / speed 0: simulation is frozen entirely
+
 	var data: Dictionary = UnitData.get_data(type_id)
 	var atk_range := float(data["atk_range"])
-	var chase_range := atk_range * CHASE_RANGE_FACTOR if data["ranged"] else atk_range + 2.0
+	var chase := chase_range()
 
-	_attack_cd = maxf(_attack_cd - delta, 0.0)
+	_attack_cd = maxf(_attack_cd - sim_delta, 0.0)
+	_tgt_timer = maxf(_tgt_timer - sim_delta, 0.0)
 
 	# --- Combat ---------------------------------------------------------
 	# Shooting no longer blocks movement: units fight and march at once,
 	# so an explicit move order always relocates the unit (this fixes
 	# archers refusing to move while any enemy was alive).
-	var enemy = _resolve_enemy(chase_range)
+	var enemy = _resolve_enemy(chase)
 	var in_weapon_range := false
 	if enemy != null:
-		in_weapon_range = global_position.distance_to(enemy.global_position) <= float(data["atk_range"]) + 0.5
+		in_weapon_range = global_position.distance_to(enemy.global_position) <= atk_range + 0.5
 	_fighting = in_weapon_range
 	if enemy != null and in_weapon_range and _attack_cd <= 0.0:
 		_attack_cd = ATTACK_TICK
@@ -159,18 +234,18 @@ func _process(delta: float) -> void:
 
 	# --- Movement -------------------------------------------------------
 	if has_move_order and global_position.distance_to(target_pos) > 0.4:
-		_move_towards(target_pos, float(data["speed"]), delta)
+		_move_towards(target_pos, float(data["speed"]), sim_delta)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
 		# Pursue a focused attack order.
-		_move_towards(attack_target.global_position, float(data["speed"]), delta)
+		_move_towards(attack_target.global_position, float(data["speed"]), sim_delta)
 	elif enemy != null and not in_weapon_range and not bool(data["ranged"]):
 		# Chase a melee-band enemy that is out of weapon range.
-		_move_towards(enemy.global_position, float(data["speed"]), delta)
+		_move_towards(enemy.global_position, float(data["speed"]), sim_delta)
 	elif team == 1 and not has_move_order:
 		# Simple enemy AI: advance toward the nearest player unit.
-		var prey := _nearest_enemy(200.0)
+		var prey = _resolve_enemy(200.0)
 		if prey:
-			_move_towards(prey.global_position, float(data["speed"]) * 0.6, delta)
+			_move_towards(prey.global_position, float(data["speed"]) * 0.6, sim_delta)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:
@@ -193,16 +268,10 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	dir.y = 0.0
 	dir = dir.normalized()
 
-	# Separation: push away from other units crowding this one.
-	for u in get_tree().get_nodes_in_group("units"):
-		var other := u as Unit
-		if other == null or other == self or not is_instance_valid(other) or other.dead:
-			continue
-		var offset := global_position - other.global_position
-		offset.y = 0.0
-		var d := offset.length()
-		if d < SEPARATION_RADIUS and d > 0.01:
-			dir += (offset / d) * (SEPARATION_RADIUS - d)
+	# Separation: push away from other units crowding this one. With the
+	# manager's linked-cell grid this is a local O(k) query instead of an
+	# O(n) scan over every unit on the field (MD cutoff-radius logic).
+	dir += _separation_impulse()
 
 	dir = dir.normalized()
 	# Terrain matters: roads speed units up, forests/rivers slow them down.
@@ -216,6 +285,23 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	global_position += dir * speed * terrain_mult * delta
 	global_position.x = clampf(global_position.x, -bound, bound)
 	global_position.z = clampf(global_position.z, -bound, bound)
+
+
+func _separation_impulse() -> Vector3:
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("grid_separation_impulse"):
+		return _mgr.grid_separation_impulse(self)
+	# Standalone fallback: brute-force over the "units" group.
+	var imp := Vector3.ZERO
+	for u in get_tree().get_nodes_in_group("units"):
+		var other := u as Unit
+		if other == null or other == self or not is_instance_valid(other) or other.dead:
+			continue
+		var offset := global_position - other.global_position
+		offset.y = 0.0
+		var d := offset.length()
+		if d < SEPARATION_RADIUS and d > 0.01:
+			imp += (offset / d) * (SEPARATION_RADIUS - d)
+	return imp
 
 
 func take_damage(amount: float) -> void:

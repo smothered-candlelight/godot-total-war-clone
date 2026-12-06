@@ -2,6 +2,7 @@ extends Node3D
 
 const UnitScript := preload("res://scripts/unit.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
+const SimGrid := preload("res://scripts/sim_grid.gd")
 
 const ARMY_LAYOUT := {
 	# type_id -> column offset from army center (z axis)
@@ -19,6 +20,27 @@ const SPAWN_TYPES := ["archer", "sword", "spear", "pike", "cavalry"]
 # 1-9 recalls a group, Ctrl+1-9 assigns/ungroups the current selection.
 var unit_groups := {}
 
+# --- Simulation performance (MD-inspired) ---------------------------------
+# A linked-cell grid (scripts/sim_grid.gd) replaces per-unit O(n^2) scans
+# with local cutoff-radius queries. The grid is rebuilt on an interval, not
+# every frame — MD "skin" logic: units cannot drift further than the skin
+# between rebuilds, so cached queries stay valid in between.
+const GRID_REBUILD_INTERVAL := 0.15 # seconds of real time
+var sim_grid = null # SimGrid instance
+var _all_units: Array = [] # spawn-ordered; sim_index is a stable id into it
+var _grid_timer := 0.0
+
+# Parallel enemy-target scans on WorkerThreadPool for large battles.
+# "Parallel compute, serial apply": workers read the grid and write disjoint
+# index ranges; results are applied on the main thread in index order.
+const PAR_INTERVAL := 0.5 # seconds between parallel scan passes
+var par_min_units := 40 # below this size, direct grid queries are cheaper
+var _par_running := false
+var _par_flags: Array = [] # SimFlag refs, one per worker chunk
+var _par_out := PackedInt32Array()
+var _par_timer := 0.0
+var par_applies := 0 # completed parallel passes (bench/self-test hook)
+
 var player_units: Array = [] # of Unit
 var enemy_units: Array = [] # of Unit
 var selection: Array = [] # of Unit
@@ -27,8 +49,20 @@ var battle_over := false
 var _drag_active := false
 var _drag_start := Vector2.ZERO
 var _drag_end := Vector2.ZERO
-var _drag_box: Line2D
+var _drag_fill: Polygon2D
+var _drag_border: Line2D
 var _status_label: Label
+
+# Battle speed control (bottom bar): pause toggle, 0.5x/1x/2x presets and a
+# fine slider. `get_sim_scale()` is read by every Unit each frame.
+var battle_speed := 1.0
+var battle_paused := false
+const SPEED_MIN := 0.25
+const SPEED_MAX := 4.0
+var _speed_bar: HBoxContainer
+var _pause_btn: Button
+var _speed_slider: HSlider
+var _speed_lbl: Label
 
 # RMB drag + move-order destination preview.
 var _rmb_dragging := false
@@ -65,6 +99,58 @@ func _ready() -> void:
 		var t = load("res://test_phase2.gd").new()
 		t.name = "SelfTest"
 		add_child(t)
+	if OS.get_environment("TW_DRAGTEST") != "":
+		call_deferred("_run_dragtest")
+
+
+# ---------------------------------------------------------------------------
+# Drag-box visual regression test (TW_DRAGTEST=1): drives a scripted LMB drag
+# at several camera angles and screenshots mid-drag.
+# ---------------------------------------------------------------------------
+const DRAGTEST_SHOTS := [
+	{"dist": 60.0, "height": 50.0},  # default angled view
+	{"dist": 95.0, "height": 14.0},  # low grazing angle
+	{"dist": 25.0, "height": 100.0}, # near top-down
+	{"dist": 40.0, "height": 6.0},   # very low, almost horizontal
+]
+
+func _run_dragtest() -> void:
+	var vp := get_viewport()
+	var sz: Vector2 = vp.get_visible_rect().size
+	for cfg in DRAGTEST_SHOTS:
+		var cam := vp.get_camera_3d()
+		if cam != null:
+			cam.global_position = Vector3(0.0, float(cfg["height"]), float(cfg["dist"]))
+			cam.look_at(Vector3.ZERO, Vector3.UP)
+		await get_tree().create_timer(0.7).timeout
+		var start := Vector2(sz.x * 0.35, sz.y * 0.35)
+		var endp := Vector2(sz.x * 0.65, sz.y * 0.65)
+		vp.push_input(_mk_mouse_btn(MOUSE_BUTTON_LEFT, true, start))
+		for s in range(1, 9):
+			vp.push_input(_mk_mouse_motion(start.lerp(endp, float(s) / 8.0)))
+			await get_tree().process_frame
+		_capture_screenshot("drag_h%d_d%d" % [int(cfg["height"]), int(cfg["dist"])] )
+		await get_tree().create_timer(0.25).timeout
+		vp.push_input(_mk_mouse_btn(MOUSE_BUTTON_LEFT, false, endp))
+		await get_tree().create_timer(0.35).timeout
+		print("[DRAGTEST] h=%d d=%d selected=%d/%d" % [
+			int(cfg["height"]), int(cfg["dist"]), selection.size(), player_units.size()])
+	print("[DRAGTEST] done")
+	get_tree().quit()
+
+func _mk_mouse_btn(button: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+	var e := InputEventMouseButton.new()
+	e.button_index = button
+	e.pressed = pressed
+	e.position = pos
+	e.global_position = pos
+	return e
+
+func _mk_mouse_motion(pos: Vector2) -> InputEventMouseMotion:
+	var e := InputEventMouseMotion.new()
+	e.position = pos
+	e.global_position = pos
+	return e
 
 
 func _debug_projection() -> void:
@@ -101,21 +187,30 @@ func _build_ui() -> void:
 		+ "Click RMB on enemy: attack order   Tab: all\n" \
 		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
 		+ "Shift+1-5: spawn unit   F12: screenshot\n" \
+		+ "Space: pause   , / .: battle speed -/+\n" \
 		+ "WASD: move   Wheel: zoom   Z/X: height   QEF/R: rotate"
 	layer.add_child(help)
+	_build_speed_bar(layer)
 
-	_drag_box = Line2D.new()
-	_drag_box.width = 1.5
-	_drag_box.default_color = Color(0.3, 0.8, 1.0, 0.9)
-	_drag_box.visible = false
-	_drag_box.add_point(Vector2.ZERO)
-	_drag_box.add_point(Vector2.ZERO)
-	layer.add_child(_drag_box)
+	# Selection drag box: a translucent filled rectangle plus an outline.
+	# (It used to be a Line2D with only start+end points, which drew a lone
+	# diagonal line that read as "no box" at most camera angles.)
+	_drag_fill = Polygon2D.new()
+	_drag_fill.color = Color(0.3, 0.8, 1.0, 0.22)
+	_drag_fill.visible = false
+	layer.add_child(_drag_fill)
+	_drag_border = Line2D.new()
+	_drag_border.width = 2.0
+	_drag_border.default_color = Color(0.35, 0.85, 1.0, 0.95)
+	_drag_border.visible = false
+	layer.add_child(_drag_border)
 
 	_preview_root = Node2D.new()
 	layer.add_child(_preview_root)
 
 	# Selection pane (top-right): click a row to toggle that unit's selection.
+	# (speed bar built by _build_speed_bar, called above)
+
 	var pane_panel := PanelContainer.new()
 	pane_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	pane_panel.position = Vector2(-244, 12)
@@ -128,6 +223,90 @@ func _build_ui() -> void:
 	pane_title.add_theme_font_size_override("font_size", 12)
 	_pane.add_child(pane_title)
 	pane_panel.add_child(_pane)
+
+
+# ---------------------------------------------------------------------------
+# Battle speed control bar
+# ---------------------------------------------------------------------------
+
+func _build_speed_bar(layer: CanvasLayer) -> void:
+	_speed_bar = HBoxContainer.new()
+	_speed_bar.size = Vector2(420, 36)
+	layer.add_child(_speed_bar)
+
+	_pause_btn = Button.new()
+	_pause_btn.text = "\u23f8 Pause"
+	_pause_btn.add_theme_font_size_override("font_size", 13)
+	_pause_btn.tooltip_text = "Pause/resume the battle simulation (Space)"
+	_pause_btn.pressed.connect(_toggle_pause)
+	_speed_bar.add_child(_pause_btn)
+
+	for preset in [0.5, 1.0, 2.0]:
+		var b := Button.new()
+		b.text = _fmt_speed(float(preset))
+		b.add_theme_font_size_override("font_size", 13)
+		b.pressed.connect(_set_speed.bind(float(preset)))
+		_speed_bar.add_child(b)
+
+	_speed_slider = HSlider.new()
+	_speed_slider.min_value = SPEED_MIN
+	_speed_slider.max_value = SPEED_MAX
+	_speed_slider.step = 0.25
+	_speed_slider.value = battle_speed
+	_speed_slider.custom_minimum_size = Vector2(140, 0)
+	_speed_slider.tooltip_text = "Battle speed (fine control)"
+	_speed_slider.value_changed.connect(_on_speed_slider)
+	_speed_bar.add_child(_speed_slider)
+
+	_speed_lbl = Label.new()
+	_speed_lbl.text = "1\u00d7"
+	_speed_lbl.add_theme_font_size_override("font_size", 14)
+	_speed_lbl.custom_minimum_size = Vector2(44, 0)
+	_speed_bar.add_child(_speed_lbl)
+	_refresh_speed_ui()
+
+
+func get_sim_scale() -> float:
+	# Authoritative simulation time scale read by every unit.
+	return 0.0 if battle_paused else battle_speed
+
+
+static func _fmt_speed(v: float) -> String:
+	var s := str(snappedf(v, 0.25))
+	return s + "\u00d7"
+
+
+func _toggle_pause() -> void:
+	battle_paused = not battle_paused
+	_refresh_speed_ui()
+
+
+func _set_speed(v: float) -> void:
+	battle_paused = false
+	battle_speed = clampf(v, SPEED_MIN, SPEED_MAX)
+	_refresh_speed_ui()
+
+
+func _on_speed_slider(v: float) -> void:
+	battle_paused = false
+	battle_speed = v
+	_refresh_speed_ui()
+
+
+func _change_speed(step: float) -> void:
+	_set_speed(battle_speed + step)
+
+
+func _refresh_speed_ui() -> void:
+	if _speed_slider != null:
+		_speed_slider.value = battle_speed
+	if _speed_lbl != null:
+		_speed_lbl.text = "\u23f8 PAUSED" if battle_paused else _fmt_speed(battle_speed)
+	if _pause_btn != null:
+		_pause_btn.text = "\u25b6 Play" if battle_paused else "\u23f8 Pause"
+	if _speed_bar != null:
+		var sz: Vector2 = get_viewport().get_visible_rect().size
+		_speed_bar.position = Vector2(16, maxf(sz.y - 52.0, 8.0))
 
 
 func _spawn_armies() -> void:
@@ -151,6 +330,10 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	var u := UnitScript.new()
 	u.name = "%s_%d" % [type_id, get_tree().get_node_count() ]
 	add_child(u)
+	# Stable simulation index (never reused) for the spatial grid and the
+	# parallel target scans.
+	u.sim_index = _all_units.size()
+	_all_units.append(u)
 	u.setup(type_id, team)
 	u.global_position = pos
 	u.add_to_group("units")
@@ -177,10 +360,11 @@ func _unhandled_input(event: InputEvent) -> void:
 			_drag_active = true
 			_drag_start = mb.position
 			_drag_end = mb.position
-			_drag_box.points = PackedVector2Array([mb.position, mb.position])
-			_drag_box.visible = false
+			_set_drag_rect(_drag_start, _drag_end)
 		elif not mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and _drag_active:
 			_drag_active = false
+			_drag_fill.visible = false
+			_drag_border.visible = false
 			if mb.position.distance_to(_drag_start) > 8.0:
 				_box_select()
 			else:
@@ -199,12 +383,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mm := event as InputEventMouseMotion
 		_last_mouse_pos = mm.position
 		if _drag_active:
-			# Line2D.points returns a COPY, so element writes are lost —
-			# rebuild the whole array and track the end separately.
+			# Rebuild the whole rectangle each motion event (Line2D.points
+			# returns a COPY, so element writes are lost otherwise).
 			_drag_end = mm.position
-			_drag_box.points = PackedVector2Array([_drag_start, mm.position])
+			_set_drag_rect(_drag_start, mm.position)
 			if _drag_start.distance_to(mm.position) > 8.0:
-				_drag_box.visible = true
+				_drag_fill.visible = true
+				_drag_border.visible = true
 		elif _rmb_dragging:
 			_update_order_preview()
 
@@ -216,6 +401,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			_select_group(kc - KEY_0)
 		elif event.shift_pressed and kc >= KEY_1 and kc <= KEY_5:
 			_spawn_friendly_at_camera(SPAWN_TYPES[kc - KEY_1])
+		elif kc == KEY_SPACE:
+			_toggle_pause()
+		elif kc == KEY_COMMA:
+			_change_speed(-0.25)
+		elif kc == KEY_PERIOD:
+			_change_speed(0.25)
 		elif kc == KEY_F12:
 			_capture_screenshot("manual")
 		elif kc == KEY_TAB:
@@ -269,6 +460,19 @@ func _click_select(screen_pos: Vector2) -> void:
 		selection.append(best)
 
 
+# Keeps the drag rectangle an axis-aligned, closed quad regardless of drag
+# direction — correct at every camera angle because it works purely in
+# screen space.
+func _set_drag_rect(a: Vector2, b: Vector2) -> void:
+	var p1 := Vector2(minf(a.x, b.x), minf(a.y, b.y))
+	var p2 := Vector2(maxf(a.x, b.x), maxf(a.y, b.y))
+	var pts := PackedVector2Array([
+		p1, Vector2(p2.x, p1.y), p2, Vector2(p1.x, p2.y)])
+	_drag_fill.polygon = pts
+	pts.append(pts[0]) # close the outline
+	_drag_border.points = pts
+
+
 func _box_select() -> void:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
@@ -280,6 +484,11 @@ func _box_select() -> void:
 	_clear_selection()
 	for u in player_units:
 		if not _alive(u):
+			continue
+		# Ignore units behind the camera plane: unproject_position mirrors
+		# their screen position otherwise, which mis-selects at low angles.
+		var to_u = u.global_position - cam.global_position
+		if to_u.dot(cam.global_basis.z) > 0.0:
 			continue
 		var sp := cam.unproject_position(u.global_position + Vector3(0, 1.2, 0))
 		if rect.has_point(sp):
@@ -492,6 +701,9 @@ func _process(delta: float) -> void:
 	player_units = player_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
+	_all_units = _all_units.filter(func(u): return is_instance_valid(u))
+
+	_maintain_sim(delta)
 
 	# Autoscreenshot support for remote/headless testing.
 	if _shot_count < MAX_AUTOSHOOTS:
@@ -515,7 +727,20 @@ func _process(delta: float) -> void:
 		_end_battle("VICTORY — the enemy army is destroyed")
 
 
+var _headless_probe := false
+
+func display_is_headless() -> bool:
+	# The dummy renderer has no viewport texture; skip captures there.
+	var dn := DisplayServer.get_name().to_lower()
+	if not _headless_probe:
+		_headless_probe = true
+		print("[BattleManager] DisplayServer: ", dn)
+	return dn.contains("headless") or dn == "" or get_viewport() == null
+
+
 func _capture_screenshot(tag: String) -> void:
+	if display_is_headless():
+		return
 	var vp := get_viewport()
 	if vp == null:
 		return
@@ -538,6 +763,168 @@ func _end_battle(message: String) -> void:
 
 
 func _physics_process(_delta: float) -> void:
+	var paused_tag := "   [PAUSED]" if battle_paused else ""
 	if battle_over:
 		return
-	_status_label.text = "Player: %d units    Enemy: %d units" % [player_units.size(), enemy_units.size()]
+	_status_label.text = "Player: %d units    Enemy: %d units%s" % [
+		player_units.size(), enemy_units.size(), paused_tag]
+
+
+# ---------------------------------------------------------------------------
+# Simulation maintenance: linked-cell grid + parallel target scans.
+# This is the port of molecular-dynamics practice to RTS scale:
+#   - cutoff radius + linked cells for neighbour queries (see sim_grid.gd)
+#   - Verlet-style periodic list rebuilds instead of per-frame rebuilds
+#   - parallel compute / serial apply via WorkerThreadPool for big battles
+# ---------------------------------------------------------------------------
+
+func _maintain_sim(delta: float) -> void:
+	if battle_over:
+		return
+	_grid_timer -= delta
+	if _grid_timer <= 0.0 or sim_grid == null:
+		_grid_timer = SimGrid.GRID_REBUILD_INTERVAL
+		_rebuild_grid()
+	var n := _all_units.size()
+	if n < par_min_units:
+		return
+	if _par_running:
+		var all_done := true
+		for f in _par_flags:
+			all_done = all_done and f.done
+		if all_done:
+			_apply_parallel_results()
+			_par_running = false
+			_par_flags.clear()
+			par_applies += 1
+	else:
+		_par_timer -= delta
+		if _par_timer <= 0.0:
+			_par_timer = 0.5 # PAR_INTERVAL
+			dispatch_parallel_scan()
+
+
+func _rebuild_grid() -> void:
+	var p := PackedVector3Array()
+	var t := PackedInt32Array()
+	var ids := PackedInt32Array()
+	for u in _all_units:
+		if u.dead:
+			continue
+		p.append(u.global_position)
+		t.append(u.team)
+		ids.append(u.sim_index)
+	if sim_grid == null:
+		sim_grid = SimGrid.new()
+	sim_grid.build(p, t, ids)
+
+
+# Local O(k) separation impulse from the grid; units never see the full list.
+func grid_separation_impulse(u) -> Vector3:
+	var imp := Vector3.ZERO
+	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
+		return imp
+	for id in sim_grid.nearby(u.global_position, UnitScript.SEPARATION_RADIUS * 1.6):
+		if id == u.sim_index or id >= _all_units.size():
+			continue
+		var other = _all_units[id]
+		if other == null or other == u or not is_instance_valid(other) or other.dead:
+			continue
+		var off = u.global_position - other.global_position
+		off.y = 0.0
+		var d = off.length()
+		if d < UnitScript.SEPARATION_RADIUS and d > 0.01:
+			imp += (off / d) * (UnitScript.SEPARATION_RADIUS - d)
+	return imp
+
+
+# Nearest enemy for one unit. Prefers fresh results from the parallel scan
+# batch; otherwise answers directly from the grid (already O(n*k), but this
+# avoids thread dispatch overhead when scans are staggered).
+func scan_nearest_for(u, chase_range: float):
+	if not _par_running and u.sim_index >= 0 and u.sim_index < _par_out.size():
+		var id: int = _par_out[u.sim_index]
+		if id >= 0 and id < _all_units.size():
+			var t = _all_units[id]
+			if t != null and is_instance_valid(t) and t != u \
+					and not t.dead and t.team != u.team \
+					and u.global_position.distance_to(t.global_position) <= chase_range:
+				return t
+	if sim_grid != null and sim_grid.count > 0 and u.sim_index >= 0:
+		var id: int = sim_grid.nearest_enemy(u.global_position, u.team, chase_range)
+		if id >= 0 and id < _all_units.size():
+			var t = _all_units[id]
+			if t != null and not t.dead and t != u:
+				return t
+	# Grid cold (first frames of a battle): brute force over living units.
+	var best = null
+	var best_d := chase_range
+	for o in _all_units:
+		if o == u or o.dead or o.team == u.team:
+			continue
+		var d = u.global_position.distance_to(o.global_position)
+		if d < best_d:
+			best_d = d
+			best = o
+	return best
+
+
+# Dispatch a full parallel nearest-enemy pass over every living unit.
+# Workers query an IMMUTABLE SNAPSHOT grid so the main thread's periodic
+# rebuilds can never pull arrays out from under a running chunk (MD code
+# does the same: neighbour-list builds happen on a fixed cadence).
+func dispatch_parallel_scan() -> void:
+	if _par_running:
+		return
+	var n := _all_units.size()
+	if n == 0:
+		return
+	_par_out.resize(n)
+	for i in n:
+		_par_out[i] = -1
+	var p := PackedVector3Array()
+	var t := PackedInt32Array()
+	var ids := PackedInt32Array()
+	var ranges := PackedFloat32Array()
+	for u in _all_units:
+		if u.dead:
+			continue
+		p.append(u.global_position)
+		t.append(u.team)
+		ids.append(u.sim_index)
+		ranges.append(float(u.chase_range()))
+	var snap := SimGrid.new()
+	snap.build(p, t, ids)
+	var threads := clampi(OS.get_processor_count() - 1, 1, 4)
+	_par_flags.clear()
+	for c in threads:
+		var lo := n * c / threads
+		var hi := n * (c + 1) / threads
+		if hi <= lo:
+			continue
+		var flag := SimFlag.new()
+		_par_flags.append(flag)
+		WorkerThreadPool.add_task(SimGrid.nearest_scan_chunk.bind(
+				snap, _par_out, p, t, ranges, lo, hi, flag))
+	_par_running = true
+
+
+# Serial apply: results land in index order so thread scheduling never
+# changes which unit fights which — deterministic behaviour.
+func _apply_parallel_results() -> void:
+	for i in min(_all_units.size(), _par_out.size()):
+		var u = _all_units[i]
+		if u == null or not is_instance_valid(u) or u.dead:
+			continue
+		var id: int = _par_out[i]
+		if id < 0 or id >= _all_units.size():
+			continue
+		var t = _all_units[id]
+		if t == null or not is_instance_valid(t) or t == u or t.dead or t.team == u.team:
+			continue
+		u.set_cached_target(t)
+		u._tgt_timer = 0.5 + randf() * 0.2 # next refresh cadence
+
+
+class SimFlag extends RefCounted:
+	var done := false

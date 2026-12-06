@@ -27,6 +27,7 @@ Matchup rule: attacker type bonus table in `scripts/unit_data.gd`.
   anywhere until it dies; overrides auto-targeting)
 - Tab: select all units. Esc: deselect.
 - Keys 1-5: spawn a player unit of each type (testing aid)
+- Space: pause/resume battle; comma/period: speed -/+ 0.25x (see Phase 6)
 
 ## Combat (Phase 3)
 
@@ -52,3 +53,22 @@ Matchup rule: attacker type bonus table in `scripts/unit_data.gd`.
 - data/units.json + mods/ overlay: JSON-driven unit stats; new types auto-spawn (see mods/units.json "scout").
 - Selection pane (top-right) + unit groups 1-9 (recall), Ctrl+1-9 (assign/ungroup). Shift+1-5 spawns units.
 - test_phase2.gd covers terrain/mod/groups/pane; run via TW_SELFTEST=1 env var.
+
+## Phase 6 (shipped): battle speed control, drag-box fix, MD-style parallel sim
+- Battle speed controls: on-screen bar (pause toggle, 0.5x/1x/2x presets, fine
+  slider 0.25x-4x) + hotkeys Space (pause), comma/period (speed -/+). Units
+  scale their simulated delta by one authoritative `get_sim_scale()`.
+- Drag-box selection visual fixed: was a 2-point Line2D (a diagonal line);
+  now a closed, axis-aligned screen-space quad (Polygon2D fill + border) that
+  renders identically at any camera angle; box select skips anything behind
+  the camera plane.
+- Performance (see PERFORMANCE.md): molecular-dynamics techniques applied —
+  cutoff-radius queries, linked-cell spatial hash (`scripts/sim_grid.gd`),
+  skin-style periodic rebuilds + staggered cached enemy lists, and
+  WorkerThreadPool "parallel compute, serial apply" scans with deterministic
+  index-ordered results. Measured ~11x faster targeting passes at 636 units;
+  parallel path validated identical to the single-threaded grid path.
+- New dev tools: `bench_sim.gd` (-s benchmark), TW_DRAGTEST=1 drag-box visual
+  regression harness, [DIAG] mismatch prints in test_phase2.gd.
+- Docs: README.md (project overview + controls + testing), PERFORMANCE.md
+  (MD-inspired optimisation write-up + benchmarks).

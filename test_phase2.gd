@@ -80,6 +80,79 @@ func _ready() -> void:
 	mgr._on_pane_row(u0)
 	check("pane row deselects", mgr.selection.size() == 0 and not u0.selected)
 
+	# --- drag rectangle (phase 6) ---------------------------------------
+	mgr._drag_active = true
+	mgr._set_drag_rect(Vector2(10, 20), Vector2(40, 80))
+	var pts = mgr._drag_border.points
+	check("drag rect is a closed quad", pts.size() == 5)
+	check("drag rect axis-aligned",
+			pts[0] == Vector2(10, 20) and pts[1] == Vector2(40, 20)
+			and pts[2] == Vector2(40, 80) and pts[3] == Vector2(10, 80)
+			and pts[4] == pts[0])
+	# drag from bottom-right to top-left must produce the same rectangle
+	mgr._set_drag_rect(Vector2(40, 80), Vector2(10, 20))
+	check("drag rect direction-independent", mgr._drag_border.points[0] == Vector2(10, 20))
+	mgr._drag_active = false
+	mgr._drag_fill.visible = false
+	mgr._drag_border.visible = false
+
+	# --- battle speed controls (phase 6) ---------------------------------
+	check("speed defaults to 1x", mgr.battle_speed == 1.0 and not mgr.battle_paused)
+	mgr._set_speed(2.0)
+	check("speed preset 2x syncs slider",
+			mgr.battle_speed == 2.0 and mgr._speed_slider.value == 2.0)
+	mgr._change_speed(-10.0)
+	check("speed clamps to minimum", mgr.battle_speed == mgr.SPEED_MIN)
+	mgr._change_speed(10.0)
+	check("speed clamps to maximum", mgr.battle_speed == mgr.SPEED_MAX)
+	mgr._toggle_pause()
+	check("pause -> sim scale 0", mgr.get_sim_scale() == 0.0)
+	mgr._toggle_pause()
+	check("resume -> restores speed", mgr.get_sim_scale() == mgr.battle_speed)
+	# Paused combat must be frozen: two adjacent melee units, zero damage while paused.
+	mgr.battle_speed = 1.0
+	var pa = mgr._spawn_unit("sword", 0, Vector3(0, 0, -2.5))
+	var ea = mgr._spawn_unit("sword", 1, Vector3(0, 0, 2.5))
+	await get_tree().create_timer(0.5).timeout
+	var hp_pa := float(pa.hp)
+	var hp_ea := float(ea.hp)
+	mgr.battle_paused = true
+	await get_tree().create_timer(1.0).timeout
+	check("paused combat is frozen", float(pa.hp) == hp_pa and float(ea.hp) == hp_ea)
+	mgr._toggle_pause() # resume
+	var deadline := 0.0
+	while deadline < 4.0 and float(pa.hp) == hp_pa and float(ea.hp) == hp_ea:
+		await get_tree().create_timer(0.2).timeout
+		deadline += 0.2
+	check("resumed combat damages", float(pa.hp) < hp_pa or float(ea.hp) < hp_ea)
+
+	# --- spatial grid vs brute force (phase 6) ---------------------------
+	for frame in 30:
+		await get_tree().process_frame
+	check("grid was built", mgr.sim_grid != null and mgr.sim_grid.count > 0)
+	var mismatches := 0
+	for probe_u in mgr.player_units:
+		if not is_instance_valid(probe_u) or probe_u.dead:
+			continue
+		var brute: Node3D = null
+		var brute_d := 45.0
+		for o in mgr._all_units:
+			if o == probe_u or not is_instance_valid(o) or o.dead or o.team == probe_u.team:
+				continue
+			var d = probe_u.global_position.distance_to(o.global_position)
+			if d < brute_d:
+				brute_d = d
+				brute = o
+		var via_mgr = mgr.scan_nearest_for(probe_u, brute_d + 0.2)
+		# Same nearest unit, or within a skin of it (grid may be one rebuild stale).
+		if brute != null:
+			var vd = via_mgr.global_position.distance_to(brute.global_position) if via_mgr != null else 999.0
+			if via_mgr == null or vd > brute_d + 3.0:
+				print("[DIAG] targeting mismatch: %s vs brute=%s (d=%.1f, brute_d=%.1f)" % [
+					str(via_mgr), str(brute), vd, brute_d])
+				mismatches += 1
+	check("grid targeting matches brute force", mismatches == 0)
+
 	print("--------------------------------------------------")
 	if fails == 0:
 		print("ALL TESTS PASSED")

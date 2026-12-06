@@ -1,0 +1,133 @@
+extends SceneTree
+
+# Headless performance benchmark for the phase-6 simulation work.
+# Run:  Godot_console.exe --headless -s bench_sim.gd [--bench-units=600]
+#
+# Measures, on this machine:
+#   A. brute-force nearest-enemy pass            (O(n^2), pre-grid behaviour)
+#   B. linked-cell grid nearest-enemy pass       (O(n*k) cutoff queries)
+#   C. WorkerThreadPool parallel full pass       (parallel compute, serial apply)
+# and sanity-checks that C agrees with B.
+
+const N_DEFAULT := 600
+var mgr = null
+var units := []
+var n := N_DEFAULT
+var state := 0
+var wait_frames := 0
+var results := {}
+
+
+func _initialize() -> void:
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--bench-units="):
+			n = int(a.split("=")[1])
+	var bm = load("res://scripts/battle_manager.gd").new()
+	root.add_child(bm)
+	mgr = bm
+
+
+func _process(_delta: float) -> bool:
+	match state:
+		0: # let the manager boot and build its UI/terrain first
+			wait_frames += 1
+			if wait_frames >= 3:
+				state = 1
+		1: # spawn the extra units in a random scatter, then freeze combat
+			var rng := RandomNumberGenerator.new()
+			rng.seed = 7
+			var types := ["archer", "sword", "spear", "pike", "cavalry"]
+			while units.size() < n:
+				var t: String = types[rng.randi_range(0, types.size() - 1)]
+				var team := 0 if units.size() % 2 == 0 else 1
+				var x := rng.randf_range(-70.0, 70.0)
+				var z := rng.randf_range(-70.0, 70.0)
+				units.append(mgr._spawn_unit(t, team, Vector3(x, 0, z)))
+			print("[bench] spawned %d units on %d cores" % [units.size(), OS.get_processor_count()])
+			mgr.battle_paused = true # freeze combat so the bench is stable
+			state = 2
+			wait_frames = 0
+		2: # wait for the linked-cell grid to be built
+			wait_frames += 1
+			if wait_frames > 30 and mgr.sim_grid != null and mgr.sim_grid.count > 0:
+				results["grid_count"] = mgr.sim_grid.count
+				print("[bench] A: brute-force O(n^2) pass...")
+				state = 3
+			elif wait_frames == 60:
+				print("[bench] warning: grid not built after 60 frames")
+		3: # A: brute force, every unit scans every other unit
+			var t0 := Time.get_ticks_usec()
+			for u in units:
+				var best = null
+				var best_d := 45.0
+				for o in units:
+					if o == u or o.dead or o.team == u.team:
+						continue
+					var d = u.global_position.distance_to(o.global_position)
+					if d < best_d:
+						best_d = d
+						best = o
+			results["brute_ms"] = (Time.get_ticks_usec() - t0) / 1000.0
+			print("[bench] A done in %.0f ms; B: grid pass..." % results["brute_ms"])
+			state = 4
+		4: # B: one grid query per unit (the manager's live query path)
+			var t0 := Time.get_ticks_usec()
+			for u in units:
+				mgr.scan_nearest_for(u, 45.0)
+			results["grid_ms"] = (Time.get_ticks_usec() - t0) / 1000.0
+			# remember B's answers for the C sanity check (using the same
+			# per-unit chase range the parallel dispatcher uses)
+			var expected := {}
+			for u in units:
+				var f = mgr.scan_nearest_for(u, float(u.chase_range()))
+				expected[u.sim_index] = f.sim_index if f != null else -1
+			results["expected"] = expected
+			print("[bench] B done in %.0f ms; C: parallel dispatch..." % results["grid_ms"])
+			state = 5
+			wait_frames = 0
+		5: # C: dispatch a parallel pass and time one full apply cycle
+			results["applies_at_dispatch"] = mgr.par_applies
+			results["dispatch_t0"] = Time.get_ticks_usec()
+			mgr.dispatch_parallel_scan()
+			state = 6
+			wait_frames = 0
+		6: # wait for the manager to consume one completed parallel pass
+			wait_frames += 1
+			if mgr.par_applies > results["applies_at_dispatch"]:
+				results["parallel_cycle_ms"] = (Time.get_ticks_usec() - results["dispatch_t0"]) / 1000.0
+				results["parallel_wait_frames"] = wait_frames
+				var diffs := 0
+				for u in units:
+					var got: int = mgr._par_out[u.sim_index] if u.sim_index < mgr._par_out.size() else -255
+					var exp: int = results["expected"][u.sim_index]
+					if got != exp:
+						diffs += 1
+						if diffs <= 8:
+							var eg = mgr._all_units[exp] if (exp >= 0 and exp < mgr._all_units.size()) else null
+							var dist := -1.0
+							if eg != null and not eg.dead:
+								dist = u.global_position.distance_to(eg.global_position)
+							print("[bench] mismatch idx=%d parallel=%d grid=%d range=%.0f dist=%.1f" % [
+								u.sim_index, got, exp, u.chase_range(), dist])
+				results["mismatch_vs_grid"] = diffs
+				_report()
+				return true
+			if wait_frames > 600: # 10s safety valve
+				print("[bench] TIMEOUT waiting for workers (applies=%d)" % mgr.par_applies)
+				return true
+	return false
+
+
+func _report() -> void:
+	print("=================================================")
+	print("[bench] units                 : %d" % results.get("grid_count", n))
+	print("[bench] cores                 : %d" % OS.get_processor_count())
+	print("[bench] A brute-force O(n^2)  : %.1f ms" % results.get("brute_ms", -1.0))
+	print("[bench] B linked-cell grid    : %.1f ms  (%.0fx faster)" % [
+		results.get("grid_ms", -1.0),
+		results.get("brute_ms", 1.0) / maxf(results.get("grid_ms", 1.0), 0.001)])
+	print("[bench] C parallel dispatch->apply cycle : %.1f ms (%d frames)" % [
+		results.get("parallel_cycle_ms", -1.0), results.get("parallel_wait_frames", -1)])
+	print("[bench] C mismatches vs B     : %d" % results.get("mismatch_vs_grid", -1))
+	print("=================================================")
+	quit.call_deferred()
