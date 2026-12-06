@@ -142,33 +142,36 @@ func _process(delta: float) -> void:
 	_attack_cd = maxf(_attack_cd - delta, 0.0)
 
 	# --- Combat ---------------------------------------------------------
+	# Shooting no longer blocks movement: units fight and march at once,
+	# so an explicit move order always relocates the unit (this fixes
+	# archers refusing to move while any enemy was alive).
 	var enemy = _resolve_enemy(chase_range)
 	var in_weapon_range := false
 	if enemy != null:
 		in_weapon_range = global_position.distance_to(enemy.global_position) <= float(data["atk_range"]) + 0.5
 	_fighting = in_weapon_range
-	if enemy != null and in_weapon_range:
+	if enemy != null and in_weapon_range and _attack_cd <= 0.0:
+		_attack_cd = ATTACK_TICK
+		var mult: float = UnitData.damage_multiplier(type_id, enemy.type_id)
+		var variance := randf_range(0.9, 1.1)
+		enemy.take_damage(float(data["atk"]) * mult * variance)
+	if enemy != null and in_weapon_range and not has_move_order:
 		_face_towards(enemy.global_position)
-		if _attack_cd <= 0.0:
-			_attack_cd = ATTACK_TICK
-			var mult: float = UnitData.damage_multiplier(type_id, enemy.type_id)
-			var variance := randf_range(0.9, 1.1)
-			enemy.take_damage(float(data["atk"]) * mult * variance)
-	else:
-		# --- Movement ---------------------------------------------------
-		if has_move_order and global_position.distance_to(target_pos) > 0.4:
-			_move_towards(target_pos, float(data["speed"]), delta)
-		elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
-			# Pursue a focused attack order.
-			_move_towards(attack_target.global_position, float(data["speed"]), delta)
-		elif enemy != null and not bool(data["ranged"]):
-			# Chase a melee-band enemy that is out of weapon range.
-			_move_towards(enemy.global_position, float(data["speed"]), delta)
-		elif team == 1 and not has_move_order:
-			# Simple enemy AI: advance toward the nearest player unit.
-			var prey := _nearest_enemy(80.0)
-			if prey:
-				_move_towards(prey.global_position, float(data["speed"]) * 0.6, delta)
+
+	# --- Movement -------------------------------------------------------
+	if has_move_order and global_position.distance_to(target_pos) > 0.4:
+		_move_towards(target_pos, float(data["speed"]), delta)
+	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
+		# Pursue a focused attack order.
+		_move_towards(attack_target.global_position, float(data["speed"]), delta)
+	elif enemy != null and not in_weapon_range and not bool(data["ranged"]):
+		# Chase a melee-band enemy that is out of weapon range.
+		_move_towards(enemy.global_position, float(data["speed"]), delta)
+	elif team == 1 and not has_move_order:
+		# Simple enemy AI: advance toward the nearest player unit.
+		var prey := _nearest_enemy(80.0)
+		if prey:
+			_move_towards(prey.global_position, float(data["speed"]) * 0.6, delta)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:

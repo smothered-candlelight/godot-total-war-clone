@@ -25,6 +25,7 @@ transform = Transform3D(1, 0, 0, 0, 1.3113416e-07, 1, 0, -1, 1.3113416e-07, 0, 2
 shadow_enabled = true
 
 [node name="BattleCamera" type="Camera3D" parent="." unique_id=1403950765]
+transform = Transform3D(1, 0, 0, 0, 0.766, 0.643, 0, -0.643, 0.766, 0, 50, 60)
 script = ExtResource("1_ig7tw")
 
 [node name="BattleManager" type="Node3D" parent="."]
