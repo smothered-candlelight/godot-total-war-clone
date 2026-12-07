@@ -634,6 +634,11 @@ func _run_phase8_feature_tests(mgr, cam) -> void:
 		shooter.global_position = foe.global_position + Vector3(5.0, 0.0, 0.0)
 		shooter.ammo_left = 1
 		shooter._attack_cd = 0.0
+		# Drop the cached target: the MD-style neighbour list can legitimately
+		# still point at a distant enemy, and a stale cache within chase range
+		# would suppress the shot for up to TARGET_REFRESH seconds of sim time.
+		shooter.cached_enemy = null
+		shooter._tgt_timer = 0.0
 		var hp_before: float = foe.hp
 		shooter._process(0.2)
 		check("firing consumes ammunition", shooter.ammo_left == 0)
