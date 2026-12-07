@@ -223,3 +223,32 @@ a **separate future toggle**, not a bug in the current one: it would need its
 own setting (e.g. `battle.kite_on_volley`) plus stand-off retargeting in
 `Unit._process`, and should probably only apply to types with a speed advantage
 over their threat class.
+
+## Session handoff (pick this up next)
+
+State: `main` = `06ab1f9`; work branch `phase7-input-settings` = `5859499`
+(Phases 7, 7.1 and 8 plus docs). **Not merged — deliberately left for a manual
+merge.** No PR has been opened. Everything on the branch is user-verified as
+working: settings-driven camera bindings (WASD/Z/X/Q/E/R/F + middle-drag orbit +
+wheel, all composable), the top-right unit panel, order arrows, ranged range
+bands, ammunition counts and the Ranged orders VOLLEY/CHARGE toggle.
+
+Next, in rough order of value:
+
+1. **Army distinguishability.** Colour currently encodes unit *type*, so friendly
+   and enemy armies are indistinguishable at a glance. Keep type colour for the
+   label/icon and add an army tint or border stripe; `scripts/unit.gd`'s
+   `_team_tint()` is where the blob colour is decided.
+2. **Kiting toggle** (user-designated separate feature). `battle.kite_on_volley`
+   plus stand-off retargeting in `Unit._process`; see the backlog note above.
+3. **Visible arrow projectiles.** Damage is applied instantly with no visual
+   today; instanced quads with a short lifetime would do it without waiting on
+   4.8 trail effects.
+4. **RMB-drag to extend a friendly line**, then **special abilities** as buttons
+   under each unit-panel row.
+
+Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 112-check
+suite (run it twice — one check was flaky until the target-rescan fix),
+`TW_MARKER_SHOT=1` screenshots both order-marker states, `TW_DRAGTEST=1` does the
+drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
+found" for scripts that use the autoload; it is not a real error.
