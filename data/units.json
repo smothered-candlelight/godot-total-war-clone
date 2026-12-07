@@ -1,17 +1,28 @@
 {
   "archer": {
     "display": "Archers",
-    "color": [1.0, 0.6, 0.1],
+    "color": [
+      1.0,
+      0.6,
+      0.1
+    ],
     "max_hp": 80,
     "atk": 12,
     "atk_range": 40.0,
     "ranged": true,
     "speed": 6.0,
-    "bonus": { "cavalry": 2.0 }
+    "bonus": {
+      "cavalry": 2.0
+    },
+    "ammo": 24
   },
   "sword": {
     "display": "Sword Infantry",
-    "color": [0.2, 0.8, 0.3],
+    "color": [
+      0.2,
+      0.8,
+      0.3
+    ],
     "max_hp": 100,
     "atk": 10,
     "atk_range": 2.6,
@@ -21,32 +32,50 @@
   },
   "spear": {
     "display": "Spear Infantry",
-    "color": [0.2, 0.45, 0.9],
+    "color": [
+      0.2,
+      0.45,
+      0.9
+    ],
     "max_hp": 100,
     "atk": 9,
     "atk_range": 3.0,
     "ranged": false,
     "speed": 5.0,
-    "bonus": { "cavalry": 2.0 }
+    "bonus": {
+      "cavalry": 2.0
+    }
   },
   "pike": {
     "display": "Pike Infantry",
-    "color": [0.6, 0.25, 0.8],
+    "color": [
+      0.6,
+      0.25,
+      0.8
+    ],
     "max_hp": 120,
     "atk": 7,
     "atk_range": 3.4,
     "ranged": false,
     "speed": 3.5,
-    "bonus": { "cavalry": 2.5 }
+    "bonus": {
+      "cavalry": 2.5
+    }
   },
   "cavalry": {
     "display": "Cavalry",
-    "color": [0.9, 0.15, 0.15],
+    "color": [
+      0.9,
+      0.15,
+      0.15
+    ],
     "max_hp": 90,
     "atk": 12,
     "atk_range": 2.8,
     "ranged": false,
     "speed": 12.0,
-    "bonus": { "archer": 2.0 }
+    "bonus": {
+      "archer": 2.0
+    }
   }
 }

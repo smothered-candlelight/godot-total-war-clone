@@ -32,7 +32,7 @@ All controls and camera bindings are configurable in `data/settings.json`
 | Q / E | Rotate yaw, R / F: pitch |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box) |
 | Right click ground | Move selected units in a grid formation |
-| Right click enemy | Focused attack order (pursue anywhere until it dies) |
+| Right click enemy | Focused attack order. Ranged units either volley from their own range or charge, according to the **Ranged orders** toggle in the Units panel (`battle.ranged_order_mode`) |
 | Tab | Select all units (works even while a UI button has focus) |
 | Esc | Deselect |
 | 1–9 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–5 spawn a test unit) |
@@ -50,7 +50,24 @@ All controls and camera bindings are configurable in `data/settings.json`
   a bright border and a `▶` marker.
 - Units assigned to a group (1–9) are listed together, adjacent and inside a
   bordered box under a `— Group N —` header; unassigned units follow below an
-  `— ungrouped —` divider.
+  `— ungrouped —` divider. The row list scrolls when an army outgrows the panel.
+- **Ranged orders** button (top of the panel) flips what a right-click attack
+  order does for ranged units: `VOLLEY` makes them hold at weapon range and
+  shoot; `CHARGE` sends them into melee as before.
+- Ranged types with limited arrows show their remaining count in brackets, e.g.
+  `Archers 100% (7)`. At 0 arrows the squad holds fire.
+
+### Orders on the ground
+
+Selecting units draws their current orders straight onto the battlefield:
+
+- A **cyan arrow** points from each selected unit at its move destination; an
+  **attack order** (focused fire) is drawn in red.
+- Selected **ranged units** get a thin band on the ground marking their weapon
+  range, so you can see how far they can shoot before committing.
+
+Both are toggled and scaled through the `markers` settings block
+(`markers.enabled`, `markers.arrow_scale`, `markers.show_range_rings`).
 
 ## Documentation map
 
@@ -67,7 +84,8 @@ Everything runs headless; no rendering required for the test harnesses.
 ```
 # Full self-test suite (terrain, mods, groups, selection pane + grouping
 # visuals, drag box, speed controls, pause/resume, settings layer, keyboard/
-# mouse input regressions, spatial-grid targeting): 69 checks.
+# mouse input regressions, spatial-grid targeting, order markers, ammunition
+# and ranged-order behaviour): 112 checks.
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Standalone combat simulation (no UI, brute-force targeting fallback):
@@ -78,6 +96,10 @@ Godot_console.exe --headless -s bench_sim.gd -- --bench-units=600
 
 # Drag-box visual regression (writes screenshots mid-drag at several camera angles):
 TW_DRAGTEST=1 Godot_console.exe --path . --rendering-driver opengl3
+
+# Order-marker visual check (selects a mixed group, issues move then attack
+# orders, and screenshots both states):
+TW_MARKER_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
 ```
 
 Test entry points:
@@ -98,6 +120,8 @@ Test entry points:
 - `scripts/battle_manager.gd` — army spawning, input, selection/orders, UI,
   battle-speed control, and the simulation maintenance loop (grid rebuilds +
   parallel target scans).
+- `scripts/order_markers.gd` — pooled ground overlays for the selection: order
+  arrows and ranged-range bands.
 - `scripts/unit.gd` — one unit: movement, separation, combat, cached enemy
   ("neighbour list").
 - `scripts/sim_grid.gd` — linked-cell spatial hash grid with cutoff-radius

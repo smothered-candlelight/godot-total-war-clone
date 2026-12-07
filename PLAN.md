@@ -175,3 +175,41 @@ drag rectangle's geometry was covered): box select and single-click select both
 select the unit under the cursor. The `TW_DRAGTEST` harness reports 0 selected
 units at its four camera poses, which is expected (no units in those rectangles)
 rather than a bug.
+
+## Phase 8 (shipped): visible orders, limited ammunition, ranged-order toggle
+
+Feature work requested after the Phase 7.1 fixes. Suite: **112 checks, all
+passing**.
+
+- **Order arrows + range bands** (`scripts/order_markers.gd`, new). Every
+  selected unit gets a flat arrow on the ground pointing at its active order —
+  cyan for a move destination, red for focused fire — and selected ranged units
+  get a thin band marking their weapon range. Arrows are opaque with a dark
+  backing arrow (alpha-blended outlines z-fought against the ground at this
+  camera distance); bands are alpha-blended because they lie flat on terrain.
+  Geometry is pooled and shared: one arrow mesh, one band mesh per distinct
+  range, so large selections cost nothing per frame.
+- **Ammunition.** Optional per-type `ammo` field in `data/units.json` (archers
+  ship with 24). A unit that fires consumes one round; at zero it holds fire
+  instead of swishing an empty bow at point-blank range, and the panel shows the
+  remaining count in brackets. Melee types are unaffected (`ammo` omitted/-1 =
+  unlimited).
+- **Ranged orders: volley vs charge.** Right-clicking an enemy used to make
+  archers charge into melee like infantry. `battle.ranged_order_mode`
+  (default `"range"`) plus a toggle button at the top of the Units panel now
+  decide whether a right-click attack order makes ranged units hold at weapon
+  range and shoot, or close in. `Unit.command_attack(target, ranged)` carries
+  the intent per unit, and a volley order halts movement once inside its own
+  range.
+
+Panel hardening found along the way: the panel is a `PanelContainer` (itself a
+Container), so its content minimum size pushed it past the configured height and
+off the bottom edge of the screen. It now has a fixed-size inner column — title,
+toggle, then a `ScrollContainer` holding the rows — with `clip_contents` and an
+explicit size in `_layout_pane()`. Long label strings were also shortening the
+column's minimum width and shoving the panel past the right edge; the toggle is
+now `Ranged orders: VOLLEY/CHARGE` and the details live in the README.
+
+Also added a `TW_MARKER_SHOT=1` dev hook that selects a mixed group, issues move
+then attack orders and screenshots both states, so the overlays can be checked
+without playing by hand (used to produce the verification screenshots).

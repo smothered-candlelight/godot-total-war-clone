@@ -31,9 +31,15 @@ Each top-level key is a unit type id. Fields:
   "atk_range": 40.0,          // meters; melee units use ~2.6-3.4
   "ranged":    true,          // true = shoots from a distance
   "speed":     6.0,           // meters/second (terrain multiplies this!)
-  "bonus": { "cavalry": 2.0 } // damage x-multiplier vs listed unit types
+  "bonus": { "cavalry": 2.0 },// damage x-multiplier vs listed unit types
+  "ammo":      24             // OPTIONAL: shots before the unit runs dry.
+                              // Omit (or set -1) for unlimited ammunition.
 }
 ```
+
+Only ranged types can run out of arrows: once `ammo` reaches 0 the unit stops
+firing and holds its ground, and the unit pane shows the count in brackets
+(`Archers 100% (7)`). Melee types ignore the field entirely.
 
 **Adding a new unit** is just a new key, e.g. `"war_elephant"`. The battle
 spawner automatically gives any unknown type its own column in both armies —
@@ -122,19 +128,30 @@ keys are ignored with a console warning rather than a crash). A
     "spawn_types": ["archer", "sword", "spear", "pike", "cavalry"],
     "speed_min": 0.25,       // battle-speed slider range (x)
     "speed_max": 4.0,
-    "speed_step": 0.25       // , / . key increments
+    "speed_step": 0.25,      // , / . key increments
+    "ranged_order_mode": "range" // what a right-click attack order means for
+                       // ranged units: "range" = hold at weapon range and
+                       // volley; "melee" = charge in. The Units panel toggle
+                       // flips this at runtime.
   },
 
   "ui": {
     "click_pick_radius_px": 48.0,   // screen-space click tolerance for units
     "drag_click_threshold_px": 8.0, // below this a drag counts as a click
     "pane_width": 236.0,            // unit panel size in pixels
-    "pane_height": 620.0,
-    "pane_margin": 16.0,        // gap between the panel and the screen edge
+    "pane_height": 620.0,     // height of the unit panel (rows scroll inside)
+    "pane_margin": 16.0,      // gap between the panel and the screen edge
     "pane_row_font": 12,
     "pane_refresh": 0.3,            // s between unit-panel refreshes
     "formation_spacing": 3.5,       // spacing of grid formations
     "order_preview_clamp": 46.0     // how far an order preview may extend (m)
+  },
+
+  "markers": {                // ground overlays for the current selection
+    "enabled": true,          // master switch for order arrows + range rings
+    "arrow_scale": 1.0,       // size multiplier for the order arrows
+    "show_range_rings": true, // draw a band at ranged units' weapon range
+    "range_ring_alpha": 0.28  // transparency of that band
   },
 
   "input": {

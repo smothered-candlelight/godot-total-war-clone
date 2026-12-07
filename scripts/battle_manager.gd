@@ -4,6 +4,7 @@ const UnitScript := preload("res://scripts/unit.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const SimGrid := preload("res://scripts/sim_grid.gd")
 const Settings := preload("res://scripts/settings.gd")
+const OrderMarkers := preload("res://scripts/order_markers.gd")
 
 const ARMY_LAYOUT := {
 	# type_id -> column offset from army center (z axis)
@@ -89,11 +90,15 @@ var _shot_count := 0
 # Selection pane
 var _pane: VBoxContainer
 var _pane_panel: PanelContainer
+var _markers = null # OrderMarkers: order arrows + range rings
+var _ranged_toggle: Button # permanent pane control: melee charge vs volley
+var ranged_order_mode := "range" # what a right-click attack order means
 var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
 var formation_spacing := 3.5
 const PANE_TITLE_NAME := "PaneTitle"
+const PANE_TOGGLE_NAME := "RangedOrderToggle"
 
 # Pane visuals: selected rows get a filled accent background, a bright border
 # and white text (the old "slightly darker text" cue was nearly invisible).
@@ -124,6 +129,8 @@ func _ready() -> void:
 		add_child(t)
 	if OS.get_environment("TW_DRAGTEST") != "":
 		call_deferred("_run_dragtest")
+	if OS.get_environment("TW_MARKER_SHOT") != "":
+		call_deferred("_run_marker_shot")
 
 
 # Pulls every tunable out of data/settings.json (mods/ overlay wins). Missing
@@ -143,6 +150,8 @@ func _load_settings() -> void:
 	click_pick_radius_px = maxf(Settings.getf("ui.click_pick_radius_px", click_pick_radius_px), 8.0)
 	drag_click_threshold_px = maxf(Settings.getf("ui.drag_click_threshold_px", drag_click_threshold_px), 1.0)
 	formation_spacing = maxf(Settings.getf("ui.formation_spacing", formation_spacing), 0.5)
+	var rom := str(Settings.gets("battle.ranged_order_mode", "range")).to_lower()
+	ranged_order_mode = "melee" if rom == "melee" else "range"
 	_pane_refresh = maxf(Settings.getf("ui.pane_refresh", _pane_refresh), 0.05)
 	battle_speed = clampf(battle_speed, speed_min, speed_max)
 	# If the configured pan gesture uses the right button, a right-drag pans
@@ -185,6 +194,58 @@ func _run_dragtest() -> void:
 			int(cfg["height"]), int(cfg["dist"]), selection.size(), player_units.size()])
 	print("[DRAGTEST] done")
 	get_tree().quit()
+
+# ---------------------------------------------------------------------------
+# Order-marker visual check (TW_MARKER_SHOT=1): selects a mixed group, issues
+# move orders, then an attack order, screenshotting each state so the arrow /
+# range-ring rendering can be eyeballed without playing by hand.
+# ---------------------------------------------------------------------------
+
+func _run_marker_shot() -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		cam.global_position = Vector3(0.0, 26.0, 42.0)
+		cam.look_at(Vector3.ZERO, Vector3.UP)
+	await get_tree().create_timer(1.0).timeout
+
+	# Mixed selection including ranged units: move orders (arrows) plus the
+	# range rings that should appear under archers/cavalry support.
+	_clear_selection()
+	var took := 0
+	for u in player_units:
+		if not _alive(u):
+			continue
+		if str(u.type_id) == "archer" or str(u.type_id) == "cavalry" or took < 3:
+			selection.append(u)
+		took += 1
+		if selection.size() >= 8:
+			break
+	_issue_orders_to(Vector3(6.0, 0.0, -14.0))
+	await get_tree().create_timer(0.8).timeout
+	print("[MARKER] sel=%d arrows=%d rings=%d enabled=%s vis=%s" % [
+		selection.size(), _markers._arrow_pool.size(), _markers._ring_pool.size(),
+		str(_markers.enabled), str(_markers.visible)])
+
+	# Attack orders on an enemy: arrows should switch to the attack colour.
+	var foe = null
+	for e in enemy_units:
+		if is_instance_valid(e) and not e.dead:
+			foe = e
+			break
+	if foe != null:
+		_clear_selection()
+		took = 0
+		for u in player_units:
+			if took >= 9 or not _alive(u):
+				continue
+			selection.append(u)
+			took += 1
+		_issue_orders_to(foe.global_position)
+		await get_tree().create_timer(0.8).timeout
+	_capture_screenshot("markers_attack")
+	print("[MARKER] done: markers=%s" % ("ok" if _markers != null else "MISSING"))
+	get_tree().quit()
+
 
 func _mk_mouse_btn(button: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
 	var e := InputEventMouseButton.new()
@@ -238,7 +299,9 @@ func _build_ui() -> void:
 		+ "Space: pause   , / .: battle speed -/+\n" \
 		+ "Pane row: click = only this, Ctrl+click = add\n" \
 		+ "WASD: move   Z/X: height   QEF/R: rotate\n" \
-		+ "Wheel: scroll up/down   MMB-drag: orbit view"
+		+ "Wheel: scroll up/down   MMB-drag: orbit view\n" \
+		+ "Arrows: orders   Rings: ranged range\n" \
+		+ "Units panel: toggle volley/charge, ammo shown"
 	layer.add_child(help)
 	_build_speed_bar(layer)
 
@@ -289,18 +352,48 @@ func _build_ui() -> void:
 	_pane_panel = pane_panel
 	# CanvasLayer has no resize signal; the viewport reports window resizes.
 	get_viewport().size_changed.connect(_layout_pane)
-	_pane = VBoxContainer.new()
+	# Fixed-size inner column: title, the ranged-orders toggle, then a scrolling
+	# row list. Without this the panel grew past its configured height whenever
+	# the army was large enough to need more room than fits on screen.
+	var pane_body := VBoxContainer.new()
+	pane_body.name = "PaneBody"
+	pane_panel.add_child(pane_body)
+	_pane_panel.clip_contents = true
 	var pane_title := Label.new()
 	pane_title.name = PANE_TITLE_NAME
 	pane_title.text = "Units\nrow: click = only this unit\n" \
 			+ "Ctrl+click = add to selection\n" \
-			+ "Groups: 1-9 recall, Ctrl+1-9 assign"
+			+ "Groups: 1-9 recall, Ctrl+1-9 assign\n" \
+			+ "Toggle below: volley or charge"
 	pane_title.add_theme_font_size_override("font_size", 11)
 	pane_title.add_theme_color_override("font_color", Color(0.7, 0.78, 0.9))
-	_pane.add_child(pane_title)
-	pane_panel.add_child(_pane)
+	pane_body.add_child(pane_title)
+	# A ranged orders: right-click on an enemy either makes ranged units volley
+	# from their own range or charge in to melee. Lives outside the row list so
+	# it survives pane refreshes.
+	_ranged_toggle = Button.new()
+	_ranged_toggle.name = PANE_TOGGLE_NAME
+	_ranged_toggle.focus_mode = Control.FOCUS_NONE
+	_ranged_toggle.add_theme_font_size_override("font_size",
+			Settings.geti("ui.pane_row_font", 12))
+	_ranged_toggle.pressed.connect(_on_ranged_toggle)
+	pane_body.add_child(_ranged_toggle)
+	_update_ranged_toggle()
+	# Row list scrolls when the army outgrows the panel; the title and toggle
+	# stay pinned above it.
+	var pane_scroll := ScrollContainer.new()
+	pane_scroll.name = "PaneScroll"
+	pane_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	pane_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	pane_body.add_child(pane_scroll)
+	_pane = VBoxContainer.new()
+	_pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	pane_scroll.add_child(_pane)
 	# Nothing in the UI may take keyboard focus: a focused Button would swallow
 	# Space/Enter (the old double-toggle bug) and eat Tab (select-all regression).
+	_markers = OrderMarkers.new()
+	_markers.name = "OrderMarkers"
+	add_child(_markers)
 	_set_focus_free(layer)
 
 
@@ -321,6 +414,9 @@ func _layout_pane() -> void:
 	_pane_panel.offset_right = -pane_margin
 	_pane_panel.offset_top = pane_margin
 	_pane_panel.offset_bottom = pane_margin + pane_h
+	# A PanelContainer is itself a Container: give it an explicit size so content
+	# growth cannot push it past the bottom edge (the row list scrolls instead).
+	_pane_panel.custom_minimum_size = Vector2(pane_w, pane_h)
 
 
 # Keeps every Control in a subtree out of the keyboard-focus chain (see the
@@ -755,7 +851,7 @@ func _refresh_pane() -> void:
 		return
 	for i in range(_pane.get_child_count() - 1, -1, -1):
 		var c := _pane.get_child(i)
-		if c.name == PANE_TITLE_NAME:
+		if c.name == PANE_TITLE_NAME or c.name == PANE_TOGGLE_NAME:
 			continue
 		_pane.remove_child(c)
 		c.free()
@@ -792,6 +888,28 @@ func _refresh_pane() -> void:
 				_pane.add_child(_make_row(u))
 
 
+# Flips whether right-click attack orders make ranged units volley or charge.
+func _on_ranged_toggle() -> void:
+	ranged_order_mode = "melee" if ranged_order_mode == "range" else "range"
+	_update_ranged_toggle()
+
+
+func _update_ranged_toggle() -> void:
+	if _ranged_toggle == null:
+		return
+	# Kept short: the panel column is a fixed width, and a wide label would push
+	# the whole panel past the right edge of the screen.
+	var volley := ranged_order_mode != "melee"
+	_ranged_toggle.text = ("Ranged orders: VOLLEY" if volley else "Ranged orders: CHARGE")
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.12, 0.34, 0.22, 0.9) if volley else Color(0.34, 0.2, 0.12, 0.9)
+	sb.border_color = Color(0.5, 0.8, 0.6) if volley else Color(0.8, 0.6, 0.45)
+	sb.set_border_width_all(1)
+	sb.set_content_margin_all(4.0)
+	_ranged_toggle.add_theme_stylebox_override("normal", sb)
+	_ranged_toggle.add_theme_color_override("font_color", Color.WHITE)
+
+
 func _group_box_style() -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.16, 0.22, 0.34, 0.35)
@@ -808,6 +926,8 @@ func _make_row(u) -> Button:
 	b.name = "Row_%d" % u.get_instance_id()
 	b.focus_mode = Control.FOCUS_NONE
 	b.text = "%s  %d%%" % [str(data["display"]), pct]
+	if u.ammo_left >= 0:
+		b.text += "  (%d)" % u.ammo_left # arrows left, if the type has ammunition
 	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
 	var accent: Color = data["color"]
 	accent.a = 1.0
@@ -885,9 +1005,12 @@ func _enemy_near(point: Vector3, radius: float):
 
 
 func _issue_move_order(screen_pos: Vector2) -> void:
+	_issue_orders_to(_ground_point_from_screen(screen_pos))
+
+
+func _issue_orders_to(point: Vector3) -> void:
 	if selection.is_empty():
 		return
-	var point := _ground_point_from_screen(screen_pos)
 	var bound := GameWorld.map_half - 4.0
 	point.x = clampf(point.x, -bound, bound)
 	point.z = clampf(point.z, -bound, bound)
@@ -897,7 +1020,9 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 	if target != null:
 		for u in selection:
 			if _alive(u):
-				u.command_attack(target)
+				# Ranged types either hold at weapon range and volley, or charge,
+				# according to the mode selected in the Units panel.
+				u.command_attack(target, ranged_order_mode == "range")
 		return
 
 	# Arrange selected units in a grid around the click point so they don't stack.
@@ -996,6 +1121,10 @@ func _process(delta: float) -> void:
 		if _shot_timer >= AUTOSHOT_INTERVAL:
 			_shot_timer = 0.0
 			_capture_screenshot("auto")
+
+	# Ground order markers (arrows + ranged range rings) for the selection.
+	if _markers != null:
+		_markers.refresh(selection)
 
 	# Selection pane refresh (throttled).
 	_pane_refresh -= delta

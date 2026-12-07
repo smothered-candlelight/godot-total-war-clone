@@ -36,6 +36,13 @@ var has_move_order: bool = false
 var attack_target = null # Unit; focused-fire order from the player
 var selected: bool = false
 
+# Ammunition for ranged types: -1 means unlimited. Out of arrows the unit holds
+# fire instead of swishing empty bows at point-blank range.
+var ammo_left: int = -1
+# Set by a "fire at range" attack order: the unit stops at its weapon range and
+# shoots instead of closing to melee. See BattleManager.ranged_order_mode.
+var order_ranged: bool = false
+
 var _attack_cd := 0.0
 var _label_timer := 0.0
 var _fighting := false
@@ -60,6 +67,7 @@ func setup(p_type_id: String, p_team: int) -> void:
 	var data: Dictionary = UnitData.get_data(type_id)
 	max_hp = float(data["max_hp"])
 	hp = max_hp
+	ammo_left = int(data.get("ammo", -1))
 	_build_visuals(data)
 
 
@@ -120,11 +128,14 @@ func command_move(p_target: Vector3, p_offset: Vector3) -> void:
 	target_pos = p_target + p_offset
 	has_move_order = true
 	attack_target = null
+	order_ranged = false
 
 
-func command_attack(target) -> void:
+func command_attack(target, p_ranged: bool = false) -> void:
 	attack_target = target
 	has_move_order = false
+	# Only ranged types can hold a fire-at-range order; melee units always charge.
+	order_ranged = p_ranged and bool(UnitData.get_data(type_id)["ranged"])
 
 
 # Battle speed / pause control (item: battle speed bar). The manager owns the
@@ -141,6 +152,11 @@ func _sim_scale() -> float:
 # manager's parallel scan so cadence stays in one place).
 func set_cached_target(t) -> void:
 	cached_enemy = t
+
+
+# Ranged types fire until their quiver is empty; melee units are unlimited.
+func _has_ammo() -> bool:
+	return ammo_left < 0 or ammo_left > 0
 
 
 # Max distance at which this unit will consider an enemy worth chasing/fighting.
@@ -224,8 +240,10 @@ func _process(delta: float) -> void:
 	if enemy != null:
 		in_weapon_range = global_position.distance_to(enemy.global_position) <= atk_range + 0.5
 	_fighting = in_weapon_range
-	if enemy != null and in_weapon_range and _attack_cd <= 0.0:
+	if enemy != null and in_weapon_range and _attack_cd <= 0.0 and _has_ammo():
 		_attack_cd = ATTACK_TICK
+		if ammo_left >= 0:
+			ammo_left -= 1
 		var mult: float = UnitData.damage_multiplier(type_id, enemy.type_id)
 		var variance := randf_range(0.9, 1.1)
 		enemy.take_damage(float(data["atk"]) * mult * variance)
@@ -236,8 +254,12 @@ func _process(delta: float) -> void:
 	if has_move_order and global_position.distance_to(target_pos) > 0.4:
 		_move_towards(target_pos, float(data["speed"]), sim_delta)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
-		# Pursue a focused attack order.
-		_move_towards(attack_target.global_position, float(data["speed"]), sim_delta)
+		# Pursue a focused attack order. A fire-at-range order halts the unit once
+		# it is inside its own weapon range, so archers volley instead of charging.
+		var stand_off := atk_range * 0.95 if order_ranged else 0.0
+		if not order_ranged \
+				or global_position.distance_to(attack_target.global_position) > stand_off:
+			_move_towards(attack_target.global_position, float(data["speed"]), sim_delta)
 	elif enemy != null and not in_weapon_range and not bool(data["ranged"]):
 		# Chase a melee-band enemy that is out of weapon range.
 		_move_towards(enemy.global_position, float(data["speed"]), sim_delta)

@@ -17,36 +17,6 @@
     "min_height": 2.0,
     "max_height": 120.0
   },
-  "sim": {
-    "grid_rebuild_interval": 0.15,
-    "parallel_scan_interval": 0.5,
-    "parallel_min_units": 40
-  },
-  "battle": {
-    "units_per_column": 3,
-    "column_gap": 4.0,
-    "spawn_types": [
-      "archer",
-      "sword",
-      "spear",
-      "pike",
-      "cavalry"
-    ],
-    "speed_min": 0.25,
-    "speed_max": 4.0,
-    "speed_step": 0.25
-  },
-  "ui": {
-    "click_pick_radius_px": 48.0,
-    "drag_click_threshold_px": 8.0,
-    "pane_width": 236.0,
-    "pane_height": 620.0,
-    "pane_row_font": 12,
-    "pane_refresh": 0.3,
-    "formation_spacing": 3.5,
-    "order_preview_clamp": 46.0,
-    "pane_margin": 16.0
-  },
   "input": {
     "group_first_key": "1",
     "group_count": 9,
@@ -94,5 +64,37 @@
         "f"
       ]
     }
+  },
+  "battle": {
+    "units_per_column": 3,
+    "column_gap": 4.0,
+    "spawn_types": [
+      "archer",
+      "sword",
+      "spear",
+      "pike",
+      "cavalry"
+    ],
+    "speed_min": 0.25,
+    "speed_max": 4.0,
+    "speed_step": 0.25,
+    "ranged_order_mode": "range"
+  },
+  "ui": {
+    "click_pick_radius_px": 48.0,
+    "drag_click_threshold_px": 8.0,
+    "pane_width": 236.0,
+    "pane_height": 620.0,
+    "pane_row_font": 12,
+    "pane_refresh": 0.3,
+    "formation_spacing": 3.5,
+    "order_preview_clamp": 46.0,
+    "pane_margin": 16.0
+  },
+  "markers": {
+    "enabled": true,
+    "arrow_scale": 1.0,
+    "show_range_rings": true,
+    "range_ring_alpha": 0.28
   }
 }

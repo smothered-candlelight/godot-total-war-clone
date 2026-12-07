@@ -1,5 +1,7 @@
 extends Node
 
+const UnitDataRef := preload("res://scripts/unit_data.gd")
+
 # Phase 2 regression test: terrain data, mod overlays, groups, selection pane.
 # Launched by battle_manager when the TW_SELFTEST env var is set:
 #   Godot_console.exe --path .   (with TW_SELFTEST=1 in the environment)
@@ -453,6 +455,7 @@ func _run_phase7_input_tests() -> void:
 		var rect: Rect2 = mgr._pane_panel.get_global_rect()
 		check("unit panel has non-zero size", mgr._pane_panel.size.x > 50.0
 				and mgr._pane_panel.size.y > 50.0)
+		print("[PANE] rect=", rect, "vp=", get_viewport().get_visible_rect().size)
 		check("unit panel is inside the viewport",
 				rect.position.x >= 0.0 and rect.position.y >= 0.0
 				and rect.end.x <= get_viewport().get_visible_rect().size.x + 1.0
@@ -500,6 +503,9 @@ func _run_phase7_input_tests() -> void:
 		await get_tree().process_frame
 		check("single click selects the unit under it", mgr.selection.has(target_u))
 		mgr._clear_selection()
+
+	# --- Phase 8: order markers, ammunition and ranged orders ---------------
+	await _run_phase8_feature_tests(mgr, cam)
 
 	# --- Esc / group keys still work through _input ------------------------
 	mgr._select_all()
@@ -567,6 +573,145 @@ func _motion_at(pos: Vector2) -> InputEventMouseMotion:
 	e.global_position = pos
 	e.relative = Vector2.ZERO
 	return e
+
+
+# ---------------------------------------------------------------------------
+# Phase 8 features: ground order markers, limited ammunition, and the
+# melee-charge / volley toggle for ranged units.
+# ---------------------------------------------------------------------------
+func _run_phase8_feature_tests(mgr, cam) -> void:
+	# --- order arrows -------------------------------------------------------
+	if mgr._markers != null:
+		var mover = _first_alive(mgr)
+		mgr._clear_selection()
+		mgr.selection.append(mover)
+		mover.command_move(mover.global_position + Vector3(20.0, 0.0, 0.0),
+				Vector3.ZERO)
+		mgr._markers.refresh(mgr.selection)
+		await get_tree().process_frame
+		check("a move order produces an order arrow",
+				mgr._markers._arrow_pool.size() > 0
+				and (mgr._markers._arrow_pool[0] as Node3D).visible)
+		var holder: Node3D = mgr._markers._arrow_pool[0]
+		var fwd := (-holder.global_basis.z).normalized()
+		check("the arrow points at the ordered destination",
+				fwd.dot(Vector3(1.0, 0.0, 0.0)) > 0.9)
+		mgr._clear_selection() # so _process cannot redraw an arrow behind us
+		mgr._markers.refresh([])
+		await get_tree().process_frame
+		var shown := 0
+		for n in mgr._markers._arrow_pool:
+			if (n as Node3D).visible:
+				shown += 1
+		check("arrows are hidden when nothing is selected", shown == 0)
+
+		# --- range rings for ranged units ------------------------------------
+		var archer = _first_ranged(mgr)
+		mgr._clear_selection()
+		if archer != null:
+			mgr.selection.append(archer)
+			mgr._markers.refresh(mgr.selection)
+			await get_tree().process_frame
+			check("a selected ranged unit shows its range",
+					mgr._markers._ring_pool.size() > 0)
+			var ring: Node3D = mgr._markers._ring_pool[0]
+			var mi := ring.get_child(0) as MeshInstance3D
+			var expect_r := float(UnitDataRef.get_data(archer.type_id)["atk_range"])
+			var max_r := 0.0
+			if mi != null and mi.mesh is ArrayMesh:
+				var arr: Array = (mi.mesh as ArrayMesh).surface_get_arrays(0)
+				var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+				for v in verts:
+					max_r = maxf(max_r, Vector2(v.x, v.z).length())
+			check("the range ring radius matches the unit's weapon range",
+					absf(max_r - expect_r) < 0.6)
+			mgr._markers.refresh([])
+
+	# --- ammunition ---------------------------------------------------------
+	var shooter = _first_ranged(mgr)
+	var foe = _first_enemy(mgr)
+	if shooter != null and foe != null:
+		shooter.global_position = foe.global_position + Vector3(5.0, 0.0, 0.0)
+		shooter.ammo_left = 1
+		shooter._attack_cd = 0.0
+		var hp_before: float = foe.hp
+		shooter._process(0.2)
+		check("firing consumes ammunition", shooter.ammo_left == 0)
+		check("the shot damages the target", foe.hp < hp_before)
+		var hp_after_shot: float = foe.hp
+		shooter._attack_cd = 0.0
+		shooter._process(0.2)
+		check("an empty quiver stops the unit firing", foe.hp >= hp_after_shot)
+		# The pane reports the remaining arrows.
+		mgr._clear_selection()
+		mgr.selection.append(shooter)
+		mgr._refresh_pane()
+		var row := _find_row(mgr, shooter)
+		check("the unit row shows its ammunition count",
+				row != null and row.text.contains("(0)"))
+
+	# --- ranged orders: volley vs charge ------------------------------------
+	if shooter != null and foe != null:
+		shooter.order_ranged = false
+		shooter.command_attack(foe, true)
+		check("a fire-at-range order marks a ranged unit", shooter.order_ranged)
+		var melee_unit = _first_melee(mgr)
+		if melee_unit != null:
+			melee_unit.command_attack(foe, true)
+			check("a fire-at-range order cannot make a melee unit volley",
+					not melee_unit.order_ranged)
+		# Inside its own weapon range it should hold and shoot, not charge.
+		var reach := float(UnitDataRef.get_data(shooter.type_id)["atk_range"])
+		shooter.global_position = foe.global_position + Vector3(reach * 0.9, 0.0, 0.0)
+		shooter.command_attack(foe, true)
+		var d_before: float = shooter.global_position.distance_to(foe.global_position)
+		for i in range(4):
+			shooter._process(0.3)
+		var d_after: float = shooter.global_position.distance_to(foe.global_position)
+		check("a volley order holds the unit at its weapon range",
+				absf(d_after - d_before) < 1.5)
+		# The same order in charge mode closes the distance instead.
+		shooter.command_attack(foe, false)
+		for i in range(4):
+			shooter._process(0.3)
+		check("a charge order closes the distance",
+				shooter.global_position.distance_to(foe.global_position) < d_before - 1.5)
+
+	# --- the panel toggle flips the order mode -------------------------------
+	if mgr._ranged_toggle != null:
+		var before_mode: String = mgr.ranged_order_mode
+		var before_text: String = mgr._ranged_toggle.text
+		mgr._on_ranged_toggle()
+		check("the panel toggle flips the ranged order mode",
+				mgr.ranged_order_mode != before_mode)
+		check("the panel toggle label follows the mode",
+				mgr._ranged_toggle.text != before_text)
+		mgr._on_ranged_toggle()
+		check("the panel toggle flips back", mgr.ranged_order_mode == before_mode)
+
+
+
+func _first_ranged(mgr_node):
+	for u in mgr_node.player_units:
+		if is_instance_valid(u) and not u.dead \
+				and bool(UnitDataRef.get_data(u.type_id)["ranged"]):
+			return u
+	return null
+
+
+func _first_melee(mgr_node):
+	for u in mgr_node.player_units:
+		if is_instance_valid(u) and not u.dead \
+				and not bool(UnitDataRef.get_data(u.type_id)["ranged"]):
+			return u
+	return null
+
+
+func _first_enemy(mgr_node):
+	for u in mgr_node.enemy_units:
+		if is_instance_valid(u) and not u.dead:
+			return u
+	return null
 
 
 # A motion event carrying an explicit screen-space delta (drag gestures).
