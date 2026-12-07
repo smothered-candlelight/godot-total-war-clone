@@ -19,29 +19,44 @@ procedural battle map at startup.
 
 ## Controls
 
+All controls and camera bindings are configurable in `data/settings.json`
+(see `MODDING.md`); the table below shows the defaults.
+
 | Input | Action |
 | --- | --- |
 | WASD | Move camera (yaw-plane) |
-| Mouse wheel | Zoom (dolly along view direction) |
+| Mouse wheel | Raise / lower the camera (scroll up/down). Set `camera.wheel_mode: "dolly_zoom"` for the old zoom behaviour |
+| Middle-drag | Pan the camera in screen space (`camera.pan_button`, may be set to `"right"`) |
 | Z / X | Raise / lower camera height |
 | Q / E | Rotate yaw, R / F: pitch |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box) |
 | Right click ground | Move selected units in a grid formation |
 | Right click enemy | Focused attack order (pursue anywhere until it dies) |
-| Tab | Select all units |
+| Tab | Select all units (works even while a UI button has focus) |
 | Esc | Deselect |
-| 1–5 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–5 spawn a test unit) |
-| **Space** | Pause / resume the battle |
-| **, / .** | Battle speed down / up by 0.25× (range 0.25×–4×) |
+| 1–9 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–5 spawn a test unit) |
+| **Space** | Pause / resume the battle (exactly one toggle per press) |
+| **, / .** | Battle speed down / up (`battle.speed_step`, range `speed_min`–`speed_max`) |
 | Speed bar (bottom-left) | Pause button, 0.5×/1×/2× presets, fine slider |
 | F12 | Save a screenshot to the user data folder |
+
+### Unit panel (top-right)
+
+- Each row is one unit: name and remaining HP percentage.
+- **Click** a row = select only that unit. **Ctrl+click** = add/remove it from
+  the current selection.
+- Selected rows are highlighted with a filled background in the unit's colour,
+  a bright border and a `▶` marker.
+- Units assigned to a group (1–9) are listed together, adjacent and inside a
+  bordered box under a `— Group N —` header; unassigned units follow below an
+  `— ungrouped —` divider.
 
 ## Documentation map
 
 | File | Contents |
 | --- | --- |
-| `PLAN.md` | Roadmap and phase history (what shipped in each phase) |
-| `MODDING.md` | How to add/override unit stats via `data/` and `mods/` JSON |
+| `PLAN.md` | Roadmap, phase history, and the bug-fix log for each phase |
+| `MODDING.md` | How to change unit stats, terrain and settings via `data/` + `mods/` JSON |
 | `PERFORMANCE.md` | Molecular-dynamics-inspired simulation optimisations, benchmarks |
 
 ## Development & testing
@@ -49,8 +64,9 @@ procedural battle map at startup.
 Everything runs headless; no rendering required for the test harnesses.
 
 ```
-# Full self-test suite (terrain, mods, groups, selection pane, drag box,
-# speed controls, pause/resume, spatial-grid targeting):
+# Full self-test suite (terrain, mods, groups, selection pane + grouping
+# visuals, drag box, speed controls, pause/resume, settings layer, keyboard/
+# mouse input regressions, spatial-grid targeting): 69 checks.
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Standalone combat simulation (no UI, brute-force targeting fallback):
@@ -75,6 +91,9 @@ Test entry points:
   multipliers.
 - `scripts/unit_data.gd` — unit stat table merged from `data/units.json` and
   the `mods/` overlay.
+- `scripts/settings.gd` — settings layer: built-in defaults merged with
+  `data/settings.json` and `mods/settings.json`; owns key-binding parsing and
+  runtime `InputMap` registration of the camera actions.
 - `scripts/battle_manager.gd` — army spawning, input, selection/orders, UI,
   battle-speed control, and the simulation maintenance loop (grid rebuilds +
   parallel target scans).
@@ -82,6 +101,7 @@ Test entry points:
   ("neighbour list").
 - `scripts/sim_grid.gd` — linked-cell spatial hash grid with cutoff-radius
   queries and a static chunk function for worker threads.
-- `battle_camera.gd` — yaw-plane RTS camera.
+- `battle_camera.gd` — yaw-plane RTS camera: settings-driven movement,
+  event-driven wheel scroll (up/down or dolly zoom), middle-drag panning.
 
 See `PERFORMANCE.md` for how the simulation is parallelised across cores.

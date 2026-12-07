@@ -1,0 +1,92 @@
+{
+  "camera": {
+    "move_speed": 50.0,
+    "rotation_speed": 90.0,
+    "zoom_speed": 30.0,
+    "wheel_mode": "vertical",
+    "wheel_step": 6.0,
+    "wheel_smoothing": 12.0,
+    "pan_enabled": true,
+    "pan_button": "middle",
+    "pan_speed": 1.0,
+    "min_height": 2.0,
+    "max_height": 120.0
+  },
+  "sim": {
+    "grid_rebuild_interval": 0.15,
+    "parallel_scan_interval": 0.5,
+    "parallel_min_units": 40
+  },
+  "battle": {
+    "units_per_column": 3,
+    "column_gap": 4.0,
+    "spawn_types": [
+      "archer",
+      "sword",
+      "spear",
+      "pike",
+      "cavalry"
+    ],
+    "speed_min": 0.25,
+    "speed_max": 4.0,
+    "speed_step": 0.25
+  },
+  "ui": {
+    "click_pick_radius_px": 48.0,
+    "drag_click_threshold_px": 8.0,
+    "pane_width": 236.0,
+    "pane_height": 620.0,
+    "pane_row_font": 12,
+    "pane_refresh": 0.3,
+    "formation_spacing": 3.5,
+    "order_preview_clamp": 46.0
+  },
+  "input": {
+    "group_first_key": "1",
+    "group_count": 9,
+    "spawn_first_key": "1",
+    "spawn_count": 5,
+    "group_assign_modifier": "ctrl",
+    "spawn_modifier": "shift",
+    "commands": {
+      "pause": "space",
+      "speed_down": "comma",
+      "speed_up": "period",
+      "select_all": "tab",
+      "deselect": "escape",
+      "screenshot": "f12"
+    },
+    "camera_bindings": {
+      "camera_forward": [
+        "w"
+      ],
+      "camera_backward": [
+        "s"
+      ],
+      "camera_left": [
+        "a"
+      ],
+      "camera_right": [
+        "d"
+      ],
+      "camera_up": [
+        "z"
+      ],
+      "camera_down": [
+        "x"
+      ],
+      "camera_rotate_left": [
+        "q"
+      ],
+      "camera_rotate_right": [
+        "e"
+      ],
+      "camera_rotate_up": [
+        "r"
+      ],
+      "camera_rotate_down": [
+        "f"
+      ]
+    }
+  }
+}

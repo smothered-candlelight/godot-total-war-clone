@@ -11,7 +11,8 @@ and an optional `mods/` overlay folder is merged on top at startup.
 | Change unit stats / colors          | `data/units.json`           |
 | Add a brand-new unit type           | `data/units.json`           |
 | Change map size, terrain, rivers    | `data/terrain.json`         |
-| Keep tweaks without touching the above | create `mods/units.json` and/or `mods/terrain.json` |
+| Change camera / speed / UI / keys   | `data/settings.json`        |
+| Keep tweaks without touching the above | create `mods/units.json`, `mods/terrain.json` and/or `mods/settings.json` |
 
 Precedence: built-in defaults → `data/*.json` → `mods/*.json`. Later files
 win, and dictionaries are merged key-by-key (so you can change just one
@@ -36,9 +37,9 @@ Each top-level key is a unit type id. Fields:
 
 **Adding a new unit** is just a new key, e.g. `"war_elephant"`. The battle
 spawner automatically gives any unknown type its own column in both armies —
-no other changes needed. Use keys `Shift+1..5` to spawn units at the camera
-(extend `SPAWN_TYPES` in `scripts/battle_manager.gd` if you want more than
-five hotkey slots).
+no other changes needed. Use keys `Shift+1..5` to spawn units at the camera;
+the list behind those keys is `battle.spawn_types` in `data/settings.json`
+(add more entries, or raise `input.spawn_count`, to get more hotkey slots).
 
 Invalid or missing fields degrade gracefully: unknown unit types fall back
 to a generic melee squad with a warning in the console instead of crashing.
@@ -76,6 +77,105 @@ You can add your own terrain type (e.g. `"swamp"`), reference it from a
 patch entry, and units will automatically be slowed/speeded by it. Remove
 the `river` or `road` keys entirely to delete those features.
 
+## `data/settings.json` — gameplay, UI and input settings
+
+Everything below has a built-in default in `scripts/settings.gd`; the JSON file
+only needs the keys you want to change (missing keys fall back, and unknown
+keys are ignored with a console warning rather than a crash). A
+`mods/settings.json` is merged on top for personal tweaks.
+
+```jsonc
+{
+  "camera": {
+    "move_speed": 50.0,        // m/s of WASD camera movement
+    "rotation_speed": 90.0,    // deg/s for Q/E/R/F
+    "zoom_speed": 30.0,        // reference speed used when scaling dolly zoom
+    "wheel_mode": "vertical",  // "vertical" = wheel scrolls the camera up/down
+                               // "dolly_zoom" = old behaviour (wheel zooms)
+    "wheel_step": 6.0,         // metres per wheel notch
+    "wheel_smoothing": 12.0,   // higher = snappier wheel response
+    "pan_enabled": true,       // middle-drag panning on/off
+    "pan_button": "middle",    // "middle" | "right" (right = RMB drag pans and
+                               // no longer issues a move order)
+    "pan_speed": 1.0,          // screen-space pan multiplier
+    "min_height": 2.0,         // camera height clamp
+    "max_height": 120.0
+  },
+
+  "sim": {
+    "grid_rebuild_interval": 0.15,   // s between spatial-hash grid rebuilds
+    "parallel_scan_interval": 0.5,   // s between parallel target-scan passes
+    "parallel_min_units": 40         // below this many units, scan single-threaded
+  },
+
+  "battle": {
+    "units_per_column": 3,   // squads per army column (total = types x this)
+    "column_gap": 4.0,       // metres between columns
+    "spawn_types": ["archer", "sword", "spear", "pike", "cavalry"],
+    "speed_min": 0.25,       // battle-speed slider range (x)
+    "speed_max": 4.0,
+    "speed_step": 0.25       // , / . key increments
+  },
+
+  "ui": {
+    "click_pick_radius_px": 48.0,   // screen-space click tolerance for units
+    "drag_click_threshold_px": 8.0, // below this a drag counts as a click
+    "pane_width": 236.0,            // unit panel size in pixels
+    "pane_height": 620.0,
+    "pane_row_font": 12,
+    "pane_refresh": 0.3,            // s between unit-panel refreshes
+    "formation_spacing": 3.5,       // spacing of grid formations
+    "order_preview_clamp": 46.0     // how far an order preview may extend (m)
+  },
+
+  "input": {
+    "group_first_key": "1",   // first group key
+    "group_count": 9,         // number of groups (Ctrl+N assign/ungroup, N recall)
+    "spawn_first_key": "1",   // first spawn hotkey
+    "spawn_count": 5,         // number of Shift+N spawn slots
+    "group_assign_modifier": "ctrl",
+    "spawn_modifier": "shift",
+
+    // Hotkeys. Values are "key name" or "keyname+modifier" tokens:
+    // space, tab, enter, escape, backspace, comma, period, slash, minus, plus,
+    // up/down/left/right, a-z, 0-9, f1-f12 — optionally + ctrl/shift/alt/meta.
+    "commands": {
+      "pause": "space",
+      "speed_down": "comma",
+      "speed_up": "period",
+      "select_all": "tab",
+      "deselect": "escape",
+      "screenshot": "f12"
+    },
+
+    // Camera keys. Each action takes a LIST of bindings (any one works), so you
+    // can offer several keys for the same movement, e.g. ["w", "up"].
+    "camera_bindings": {
+      "camera_forward": ["w"],
+      "camera_backward": ["s"],
+      "camera_left": ["a"],
+      "camera_right": ["d"],
+      "camera_up": ["z"],
+      "camera_down": ["x"],
+      "camera_rotate_left": ["q"],
+      "camera_rotate_right": ["e"],
+      "camera_rotate_up": ["r"],
+      "camera_rotate_down": ["f"]
+    }
+  }
+}
+```
+
+Notes:
+
+- **You do not need to edit `project.godot` to rebind the camera.** The
+  bindings above are registered into Godot's `InputMap` at startup by
+  `Settings.apply_camera_bindings()`, which overrides the project-level
+  definitions. Modifiers may be combined (`"ctrl+shift+r"`).
+- Invalid binding tokens print a warning and are skipped; the rest still apply.
+- The unit panel lists grouped units adjacent to each other inside a bordered
+  box; its width/height/font come from the `ui.*` keys above.
+
 ## Terrain rules of engagement
 
 - Terrain only affects **movement speed** (`speed_mult` above).
@@ -106,6 +206,8 @@ In-game, press **F12** to save a screenshot to
 | -------------------------- | ------------------------------------------------ |
 | `scripts/game_world.gd`    | Autoload singleton: terrain generation + queries  |
 | `scripts/unit_data.gd`     | Unit archetype registry + JSON overlay merging    |
+| `scripts/settings.gd`      | Settings layer: defaults + data/ + mods/ merge, key bindings |
 | `scripts/unit.gd`          | One squad blob: movement, combat, labels          |
 | `scripts/battle_manager.gd`| Armies, selection, orders, UI, win/lose           |
-| `battle_camera.gd`         | Total War-style RTS camera                        |
+| `battle_camera.gd`         | Total War-style RTS camera (settings-driven)      |
+| `data/settings.json`       | Camera / sim / battle / UI / input settings       |

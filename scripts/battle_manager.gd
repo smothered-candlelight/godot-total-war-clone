@@ -3,6 +3,7 @@ extends Node3D
 const UnitScript := preload("res://scripts/unit.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const SimGrid := preload("res://scripts/sim_grid.gd")
+const Settings := preload("res://scripts/settings.gd")
 
 const ARMY_LAYOUT := {
 	# type_id -> column offset from army center (z axis)
@@ -12,9 +13,11 @@ const ARMY_LAYOUT := {
 	"archer": 6.0,
 	"cavalry": 10.0,
 }
-const UNITS_PER_COLUMN := 3
-const COLUMN_GAP := 4.0
-const SPAWN_TYPES := ["archer", "sword", "spear", "pike", "cavalry"]
+# Tunables below are loaded from data/settings.json (see scripts/settings.gd)
+# so they can be modded without touching this script.
+var units_per_column := 3
+var column_gap := 4.0
+var spawn_types: Array = ["archer", "sword", "spear", "pike", "cavalry"]
 
 # Unit groups: group number (1-9) -> Array of Unit.
 # 1-9 recalls a group, Ctrl+1-9 assigns/ungroups the current selection.
@@ -25,7 +28,7 @@ var unit_groups := {}
 # with local cutoff-radius queries. The grid is rebuilt on an interval, not
 # every frame — MD "skin" logic: units cannot drift further than the skin
 # between rebuilds, so cached queries stay valid in between.
-const GRID_REBUILD_INTERVAL := 0.15 # seconds of real time
+var grid_rebuild_interval := 0.15 # seconds of real time
 var sim_grid = null # SimGrid instance
 var _all_units: Array = [] # spawn-ordered; sim_index is a stable id into it
 var _grid_timer := 0.0
@@ -33,7 +36,7 @@ var _grid_timer := 0.0
 # Parallel enemy-target scans on WorkerThreadPool for large battles.
 # "Parallel compute, serial apply": workers read the grid and write disjoint
 # index ranges; results are applied on the main thread in index order.
-const PAR_INTERVAL := 0.5 # seconds between parallel scan passes
+var par_interval := 0.5 # seconds between parallel scan passes
 var par_min_units := 40 # below this size, direct grid queries are cheaper
 var _par_running := false
 var _par_flags: Array = [] # SimFlag refs, one per worker chunk
@@ -57,8 +60,9 @@ var _status_label: Label
 # fine slider. `get_sim_scale()` is read by every Unit each frame.
 var battle_speed := 1.0
 var battle_paused := false
-const SPEED_MIN := 0.25
-const SPEED_MAX := 4.0
+var speed_min := 0.25
+var speed_max := 4.0
+var speed_step := 0.25
 var _speed_bar: HBoxContainer
 var _pause_btn: Button
 var _speed_slider: HSlider
@@ -68,6 +72,12 @@ var _speed_lbl: Label
 var _rmb_dragging := false
 var _last_mouse_pos := Vector2.ZERO
 var _preview_root: Node2D
+# Right button doubles as the camera-pan button when settings say so; then a
+# right-drag pans instead of issuing an order.
+var _right_is_pan_button := false
+# Modifier state captured at mouse-press time, used by pane rows to decide
+# click-vs-ctrl+click selection semantics.
+var _ctrl_held_at_press := false
 
 # Screenshot support: F12 captures manually; autoshots help remote testing.
 const AUTOSHOT_INTERVAL := 5.0
@@ -78,11 +88,23 @@ var _shot_count := 0
 
 # Selection pane
 var _pane: VBoxContainer
-var _pane_refresh := 0.0
+var _pane_refresh := 0.3
+var click_pick_radius_px := 48.0
+var drag_click_threshold_px := 8.0
+var formation_spacing := 3.5
 const PANE_TITLE_NAME := "PaneTitle"
+
+# Pane visuals: selected rows get a filled accent background, a bright border
+# and white text (the old "slightly darker text" cue was nearly invisible).
+const PANE_SELECTED_PREFIX := "\u25b6 " # ▶
+const PANE_GROUP_COLOR := Color(0.55, 0.75, 1.0)
+const PANE_PLAIN_TEXT := Color(0.86, 0.88, 0.92)
 
 
 func _ready() -> void:
+	Settings.ensure_loaded()
+	Settings.apply_camera_bindings()
+	_load_settings()
 	UnitData.ensure_overlays()
 	GameWorld.build_terrain_mesh(self)
 	var old_ground := get_node_or_null("../Ground/MeshInstance3D")
@@ -101,6 +123,28 @@ func _ready() -> void:
 		add_child(t)
 	if OS.get_environment("TW_DRAGTEST") != "":
 		call_deferred("_run_dragtest")
+
+
+# Pulls every tunable out of data/settings.json (mods/ overlay wins). Missing
+# keys keep the built-in defaults, so a partial file is safe.
+func _load_settings() -> void:
+	units_per_column = maxi(Settings.geti("battle.units_per_column", units_per_column), 1)
+	column_gap = Settings.getf("battle.column_gap", column_gap)
+	var st: Array = Settings.getarr("battle.spawn_types", spawn_types)
+	if not st.is_empty():
+		spawn_types = st
+	grid_rebuild_interval = maxf(Settings.getf("sim.grid_rebuild_interval", grid_rebuild_interval), 0.01)
+	par_interval = maxf(Settings.getf("sim.parallel_scan_interval", par_interval), 0.05)
+	par_min_units = maxi(Settings.geti("sim.parallel_min_units", par_min_units), 1)
+	speed_min = clampf(Settings.getf("battle.speed_min", speed_min), 0.05, 1.0)
+	speed_max = maxf(Settings.getf("battle.speed_max", speed_max), speed_min * 2.0)
+	speed_step = clampf(Settings.getf("battle.speed_step", speed_step), 0.05, speed_max)
+	click_pick_radius_px = maxf(Settings.getf("ui.click_pick_radius_px", click_pick_radius_px), 8.0)
+	drag_click_threshold_px = maxf(Settings.getf("ui.drag_click_threshold_px", drag_click_threshold_px), 1.0)
+	formation_spacing = maxf(Settings.getf("ui.formation_spacing", formation_spacing), 0.5)
+	_pane_refresh = maxf(Settings.getf("ui.pane_refresh", _pane_refresh), 0.05)
+	battle_speed = clampf(battle_speed, speed_min, speed_max)
+	_right_is_pan_button = str(Settings.gets("camera.pan_button", "middle")).to_lower() == "right"
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +232,9 @@ func _build_ui() -> void:
 		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
 		+ "Shift+1-5: spawn unit   F12: screenshot\n" \
 		+ "Space: pause   , / .: battle speed -/+\n" \
-		+ "WASD: move   Wheel: zoom   Z/X: height   QEF/R: rotate"
+		+ "Pane row: click = only this, Ctrl+click = add\n" \
+		+ "WASD: move   Wheel: scroll up/down   MMB-drag: pan\n" \
+		+ "Z/X: height   QEF/R: rotate"
 	layer.add_child(help)
 	_build_speed_bar(layer)
 
@@ -211,23 +257,43 @@ func _build_ui() -> void:
 	# Selection pane (top-right): click a row to toggle that unit's selection.
 	# (speed bar built by _build_speed_bar, called above)
 
+	var pane_w := Settings.getf("ui.pane_width", 236.0)
+	var pane_h := Settings.getf("ui.pane_height", 620.0)
+	var vp_sz: Vector2 = get_viewport().get_visible_rect().size
+	if vp_sz == Vector2.ZERO:
+		vp_sz = Vector2(1280.0, 720.0)
 	var pane_panel := PanelContainer.new()
 	pane_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	pane_panel.position = Vector2(-244, 12)
-	pane_panel.size = Vector2(228, 600)
+	pane_panel.position = Vector2(vp_sz.x - pane_w - 16.0, 12.0)
+	pane_panel.size = Vector2(pane_w, pane_h)
 	layer.add_child(pane_panel)
 	_pane = VBoxContainer.new()
 	var pane_title := Label.new()
 	pane_title.name = PANE_TITLE_NAME
-	pane_title.text = "Units — click to select\nGroups: 1-9 recall   Ctrl+1-9 assign"
-	pane_title.add_theme_font_size_override("font_size", 12)
+	pane_title.text = "Units\nrow: click = only this unit\n" \
+			+ "Ctrl+click = add to selection\n" \
+			+ "Groups: 1-9 recall, Ctrl+1-9 assign"
+	pane_title.add_theme_font_size_override("font_size", 11)
+	pane_title.add_theme_color_override("font_color", Color(0.7, 0.78, 0.9))
 	_pane.add_child(pane_title)
 	pane_panel.add_child(_pane)
+	# Nothing in the UI may take keyboard focus: a focused Button would swallow
+	# Space/Enter (the old double-toggle bug) and eat Tab (select-all regression).
+	_set_focus_free(layer)
 
 
 # ---------------------------------------------------------------------------
 # Battle speed control bar
 # ---------------------------------------------------------------------------
+
+# Keeps every Control in a subtree out of the keyboard-focus chain (see the
+# note on _input() above for why this matters).
+func _set_focus_free(node: Node) -> void:
+	for c in node.get_children():
+		if c is Control:
+			(c as Control).focus_mode = Control.FOCUS_NONE
+		_set_focus_free(c)
+
 
 func _build_speed_bar(layer: CanvasLayer) -> void:
 	_speed_bar = HBoxContainer.new()
@@ -249,8 +315,8 @@ func _build_speed_bar(layer: CanvasLayer) -> void:
 		_speed_bar.add_child(b)
 
 	_speed_slider = HSlider.new()
-	_speed_slider.min_value = SPEED_MIN
-	_speed_slider.max_value = SPEED_MAX
+	_speed_slider.min_value = speed_min
+	_speed_slider.max_value = speed_max
 	_speed_slider.step = 0.25
 	_speed_slider.value = battle_speed
 	_speed_slider.custom_minimum_size = Vector2(140, 0)
@@ -283,7 +349,7 @@ func _toggle_pause() -> void:
 
 func _set_speed(v: float) -> void:
 	battle_paused = false
-	battle_speed = clampf(v, SPEED_MIN, SPEED_MAX)
+	battle_speed = clampf(v, speed_min, speed_max)
 	_refresh_speed_ui()
 
 
@@ -318,10 +384,10 @@ func _spawn_armies() -> void:
 	for type_id in UnitData.TYPES.keys():
 		if not layout.has(type_id):
 			layout[type_id] = extra_z
-			extra_z += COLUMN_GAP
+			extra_z += column_gap
 	for type_id in layout:
-		for i in UNITS_PER_COLUMN:
-			var z := float(layout[type_id]) + (i - 1) * COLUMN_GAP
+		for i in units_per_column:
+			var z := float(layout[type_id]) + (i - 1) * column_gap
 			_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
 			_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
 
@@ -348,6 +414,87 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 # Input: selection and commands
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Keyboard is handled in _input(), NOT in _unhandled_input().
+#
+# Reason (this was the "Tab no longer selects all" regression): Godot's GUI
+# focus-navigation pass runs between _input() and _unhandled_input(), and it
+# CONSUMES Tab as soon as any focusable Control exists in the scene. Before
+# phase 5 there were no Controls, so Tab fell through to _unhandled_input; the
+# moment the selection pane added Buttons, Tab started getting eaten and never
+# reached our handler. Handling keys in _input() runs before the GUI pass, so
+# hotkeys work no matter which control has focus. (All UI buttons are also set
+# to FOCUS_NONE for the same reason — see _build_ui.)
+#
+# Space double-toggling had the same root cause from the other side: clicking a
+# Button gave it keyboard focus, so pressing Space fired BOTH the focused
+# Button's activation and our hotkey -> two toggles per press (a no-op). With
+# FOCUS_NONE buttons there is exactly one handler.
+# ---------------------------------------------------------------------------
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey:
+		_handle_key(event)
+	elif event is InputEventMouseButton and event.pressed:
+		# Remember the modifier state at press time: pane rows use it to decide
+		# click-vs-ctrl+click selection semantics.
+		var mb := event as InputEventMouseButton
+		_ctrl_held_at_press = mb.ctrl_pressed or mb.meta_pressed
+
+
+func _handle_key(event: InputEventKey) -> void:
+	if event.echo:
+		return # key auto-repeat must not spam-toggle pause / speed etc.
+	if not event.pressed:
+		return
+
+	var commands: Dictionary = Settings.section("input").get("commands", {})
+	# Screenshots stay available even after the battle ends.
+	if Settings.command_matches(event, str(commands.get("screenshot", "f12"))):
+		_capture_screenshot("manual")
+		return
+	if battle_over:
+		return
+
+	if Settings.command_matches(event, str(commands.get("pause", "space"))):
+		_toggle_pause()
+	elif Settings.command_matches(event, str(commands.get("speed_down", "comma"))):
+		_change_speed(-speed_step)
+	elif Settings.command_matches(event, str(commands.get("speed_up", "period"))):
+		_change_speed(speed_step)
+	elif Settings.command_matches(event, str(commands.get("select_all", "tab"))):
+		_select_all()
+	elif Settings.command_matches(event, str(commands.get("deselect", "escape"))):
+		_clear_selection()
+	elif _handle_group_key(event):
+		pass
+
+
+# Group keys are ranges (1-9 by default) with configurable modifiers, so a mod
+# can rebind them in data/settings.json.
+func _handle_group_key(event: InputEventKey) -> bool:
+	var first_b = Settings.parse_binding(str(Settings.gets("input.group_first_key", "1")))
+	if first_b == null:
+		return false
+	var first: Dictionary = first_b
+	var first_kc: int = int(first["keycode"])
+	var count := Settings.geti("input.group_count", 9)
+	var spawn_count := Settings.geti("input.spawn_count", spawn_types.size())
+	var assign_mod := str(Settings.gets("input.group_assign_modifier", "ctrl"))
+	var spawn_mod := str(Settings.gets("input.spawn_modifier", "shift"))
+	for i in count:
+		if event.keycode != first_kc + i and event.physical_keycode != first_kc + i:
+			continue
+		if assign_mod != "" and Settings.modifier_held(event, assign_mod):
+			_assign_group(i + 1)
+		elif spawn_mod != "" and i < spawn_count \
+				and Settings.modifier_held(event, spawn_mod):
+			_spawn_friendly_at_camera(str(spawn_types[i]))
+		else:
+			_select_group(i + 1)
+		return true
+	return false
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if battle_over:
 		return
@@ -365,7 +512,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_drag_active = false
 			_drag_fill.visible = false
 			_drag_border.visible = false
-			if mb.position.distance_to(_drag_start) > 8.0:
+			if mb.position.distance_to(_drag_start) > drag_click_threshold_px:
 				_box_select()
 			else:
 				_click_select(mb.position)
@@ -376,7 +523,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif not mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and _rmb_dragging:
 			_rmb_dragging = false
 			_clear_order_preview()
-			if selection.size() > 0:
+			# If the right button is configured as the camera-pan button, a
+			# right-drag is a pan gesture, not an order.
+			var was_pan := _right_is_pan_button \
+					and mb.position.distance_to(_drag_start) > drag_click_threshold_px
+			if selection.size() > 0 and not was_pan:
 				_issue_move_order(mb.position)
 
 	elif event is InputEventMouseMotion:
@@ -387,32 +538,16 @@ func _unhandled_input(event: InputEvent) -> void:
 			# returns a COPY, so element writes are lost otherwise).
 			_drag_end = mm.position
 			_set_drag_rect(_drag_start, mm.position)
-			if _drag_start.distance_to(mm.position) > 8.0:
+			if _drag_start.distance_to(mm.position) > drag_click_threshold_px:
 				_drag_fill.visible = true
 				_drag_border.visible = true
 		elif _rmb_dragging:
 			_update_order_preview()
 
-	elif event is InputEventKey and event.pressed:
-		var kc: int = event.keycode
-		if event.ctrl_pressed and kc >= KEY_1 and kc <= KEY_9:
-			_assign_group(kc - KEY_0)
-		elif not event.shift_pressed and kc >= KEY_1 and kc <= KEY_9:
-			_select_group(kc - KEY_0)
-		elif event.shift_pressed and kc >= KEY_1 and kc <= KEY_5:
-			_spawn_friendly_at_camera(SPAWN_TYPES[kc - KEY_1])
-		elif kc == KEY_SPACE:
-			_toggle_pause()
-		elif kc == KEY_COMMA:
-			_change_speed(-0.25)
-		elif kc == KEY_PERIOD:
-			_change_speed(0.25)
-		elif kc == KEY_F12:
-			_capture_screenshot("manual")
-		elif kc == KEY_TAB:
-			_select_all()
-		elif kc == KEY_ESCAPE:
-			_clear_selection()
+	# Key events are deliberately NOT handled here any more: they go through
+	# _input()/_handle_key() instead (see above). Handling them in both passes
+	# double-fired every hotkey, because a key event reached the node twice on
+	# some paths and the GUI focus pass could consume it otherwise.
 
 
 func _alive(u) -> bool:
@@ -435,8 +570,6 @@ func _ground_point_from_screen(screen_pos: Vector2) -> Vector3:
 	return from + dir * t
 
 
-const CLICK_PICK_RADIUS_PX := 48.0
-
 func _click_select(screen_pos: Vector2) -> void:
 	# Screen-space picking: project each unit to the screen and select the
 	# closest one within a pixel radius. Works at any camera zoom/angle,
@@ -445,7 +578,7 @@ func _click_select(screen_pos: Vector2) -> void:
 	if cam == null:
 		return
 	var best = null
-	var best_dist := CLICK_PICK_RADIUS_PX
+	var best_dist := click_pick_radius_px
 	for u in player_units:
 		if not _alive(u):
 			continue
@@ -539,6 +672,47 @@ func _select_group(n: int) -> void:
 				selection.append(u)
 
 
+# ---------------------------------------------------------------------------
+# Selection pane
+#
+# Layout rules (phase 7):
+#   * Units that belong to a group are sorted so all members of a group sit
+#     ADJACENT, wrapped in a bordered box with a "Group N" header, in numeric
+#     group order. Ungrouped units follow in spawn order.
+#   * A unit that belongs to several groups is listed once, under its lowest
+#     group number (no duplicate rows).
+#   * Selected rows are unmistakable: filled accent background tinted with the
+#     unit's own colour, a 2px bright border, white text and a "\u25b6" marker.
+#     The old cue (slightly darker text) was nearly impossible to see.
+# ---------------------------------------------------------------------------
+func _pane_sections() -> Array:
+	var sections: Array = []
+	var lowest_group := {} # unit instance id -> smallest group number it belongs to
+	for g in unit_groups:
+		var gi: int = int(g)
+		for u in unit_groups[g]:
+			if not _alive(u):
+				continue
+			var key: int = u.get_instance_id()
+			if not lowest_group.has(key) or int(lowest_group[key]) > gi:
+				lowest_group[key] = gi
+	var sorted_keys := unit_groups.keys()
+	sorted_keys.sort()
+	for g in sorted_keys:
+		var members: Array = []
+		for u in unit_groups[g]:
+			if _alive(u) and int(lowest_group.get(u.get_instance_id(), -1)) == int(g):
+				members.append(u)
+		if not members.is_empty():
+			sections.append({"header": "Group %d" % int(g), "units": members})
+	var loose: Array = []
+	for u in player_units:
+		if _alive(u) and not lowest_group.has(u.get_instance_id()):
+			loose.append(u)
+	sections.append({"header": "", "units": loose})
+	return sections
+
+
 func _refresh_pane() -> void:
 	if _pane == null:
 		return
@@ -548,34 +722,107 @@ func _refresh_pane() -> void:
 			continue
 		_pane.remove_child(c)
 		c.free()
-	for u in player_units:
-		if not _alive(u):
-			continue
-		var data: Dictionary = UnitData.get_data(u.type_id)
-		var tag := ""
-		for g in unit_groups:
-			if unit_groups[g].has(u):
-				tag = " G%d" % g
-				break
-		var b := Button.new()
-		b.name = "Row_%d" % u.get_instance_id()
-		b.text = "%s%s  %d%%" % [str(data["display"]), tag, int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)]
-		b.add_theme_font_size_override("font_size", 12)
-		b.self_modulate = Color(0.5, 0.8, 1.0) if u.selected else Color(0.9, 0.92, 0.95)
-		var col: Color = data["color"]
-		col.a = 1.0
-		b.add_theme_color_override("font_color", col.lerp(Color.WHITE, 0.5))
-		b.pressed.connect(_on_pane_row.bind(u))
-		_pane.add_child(b)
+	var sections := _pane_sections()
+	for sec in sections:
+		var header: String = str(sec["header"])
+		if header != "":
+			var hdr := Label.new()
+			hdr.name = "GroupHeader_%s" % header.validate_node_name().to_lower()
+			hdr.text = "\u2014 %s \u2014" % header
+			hdr.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			hdr.add_theme_font_size_override("font_size", 10)
+			hdr.add_theme_color_override("font_color", PANE_GROUP_COLOR)
+			_pane.add_child(hdr)
+			var box := PanelContainer.new()
+			box.name = "GroupBox_%s" % header.validate_node_name().to_lower()
+			box.add_theme_stylebox_override("panel", _group_box_style())
+			var inner := VBoxContainer.new()
+			inner.add_theme_constant_override("separation", 1)
+			box.add_child(inner)
+			for u in sec["units"]:
+				inner.add_child(_make_row(u))
+			_pane.add_child(box)
+		else:
+			if sections.size() > 1:
+				var div := Label.new()
+				div.name = "PaneDivider"
+				div.text = "\u2014 ungrouped \u2014"
+				div.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+				div.add_theme_font_size_override("font_size", 10)
+				div.add_theme_color_override("font_color", Color(0.55, 0.58, 0.63))
+				_pane.add_child(div)
+			for u in sec["units"]:
+				_pane.add_child(_make_row(u))
+
+
+func _group_box_style() -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.16, 0.22, 0.34, 0.35)
+	sb.border_color = PANE_GROUP_COLOR
+	sb.set_border_width_all(1)
+	sb.set_content_margin_all(3.0)
+	return sb
+
+
+func _make_row(u) -> Button:
+	var data: Dictionary = UnitData.get_data(u.type_id)
+	var pct := int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)
+	var b := Button.new()
+	b.name = "Row_%d" % u.get_instance_id()
+	b.focus_mode = Control.FOCUS_NONE
+	b.text = "%s  %d%%" % [str(data["display"]), pct]
+	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
+	var accent: Color = data["color"]
+	accent.a = 1.0
+	var sel: bool = u.selected
+	if sel:
+		b.text = PANE_SELECTED_PREFIX + b.text
+	_apply_row_style(b, accent, font_color_for(sel), sel)
+	b.pressed.connect(_on_pane_row.bind(u))
+	return b
+
+
+static func font_color_for(selected: bool) -> Color:
+	return Color(1.0, 1.0, 1.0) if selected else PANE_PLAIN_TEXT
+
+
+func _apply_row_style(b: Button, accent: Color, font_color: Color,
+		selected: bool = false) -> void:
+	# Selected rows: filled tint of the unit's own colour + bright border.
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = accent.lerp(Color.WHITE, 0.25) if selected \
+			else Color(0.10, 0.12, 0.16, 0.72)
+	normal.set_content_margin_all(4.0)
+	normal.set_border_width_all(2 if selected else 0)
+	normal.border_color = accent.lightened(0.4) if selected else Color(0, 0, 0, 0)
+	var hover := StyleBoxFlat.new()
+	hover.bg_color = (accent.lerp(Color.WHITE, 0.45) if selected \
+			else Color(0.17, 0.20, 0.26, 0.85))
+	hover.set_content_margin_all(4.0)
+	hover.set_border_width_all(2 if selected else 0)
+	hover.border_color = accent.lightened(0.5) if selected else Color(0, 0, 0, 0)
+	for state in ["normal", "hover", "pressed", "disabled", "focus"]:
+		b.add_theme_stylebox_override(state, normal if state == "normal" else hover)
+	b.add_theme_color_override("font_color", font_color)
+	b.add_theme_color_override("font_hover_color", Color(1, 1, 1))
+	b.add_theme_color_override("font_pressed_color", Color(1, 1, 1))
 
 
 func _on_pane_row(u) -> void:
 	if not _alive(u):
 		return
-	if selection.has(u):
-		selection.erase(u)
-		u.set_selected(false)
+	var ctrl := _ctrl_held_at_press or Input.is_key_pressed(KEY_CTRL)
+	if ctrl:
+		# Ctrl+click: add to / remove from the current selection (TW behaviour).
+		if selection.has(u):
+			selection.erase(u)
+			u.set_selected(false)
+		else:
+			u.set_selected(true)
+			selection.append(u)
 	else:
+		# Plain click: make this unit the ONLY selected unit.
+		_clear_selection()
 		u.set_selected(true)
 		selection.append(u)
 
@@ -632,7 +879,7 @@ func _formation_slots(origin: Vector3) -> Array:
 	var n := maxi(selection.size(), 1)
 	var cols := int(ceil(sqrt(float(n))))
 	var rows := int(ceil(float(n) / float(cols)))
-	var spacing := 3.5
+	var spacing := formation_spacing
 	var slots: Array = []
 	var idx := 0
 	for u in selection:
@@ -656,8 +903,9 @@ func _update_order_preview() -> void:
 	if cam == null:
 		return
 	var point := _ground_point_from_screen(_last_mouse_pos)
-	point.x = clampf(point.x, -46.0, 46.0)
-	point.z = clampf(point.z, -46.0, 46.0)
+	var prev_clamp := Settings.getf("ui.order_preview_clamp", 46.0)
+	point.x = clampf(point.x, -prev_clamp, prev_clamp)
+	point.z = clampf(point.z, -prev_clamp, prev_clamp)
 	point.x = clampf(point.x, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
 	point.z = clampf(point.z, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
 	var over_enemy := _enemy_near(point, 4.0) != null
@@ -783,7 +1031,7 @@ func _maintain_sim(delta: float) -> void:
 		return
 	_grid_timer -= delta
 	if _grid_timer <= 0.0 or sim_grid == null:
-		_grid_timer = SimGrid.GRID_REBUILD_INTERVAL
+		_grid_timer = grid_rebuild_interval
 		_rebuild_grid()
 	var n := _all_units.size()
 	if n < par_min_units:
@@ -800,7 +1048,7 @@ func _maintain_sim(delta: float) -> void:
 	else:
 		_par_timer -= delta
 		if _par_timer <= 0.0:
-			_par_timer = 0.5 # PAR_INTERVAL
+			_par_timer = par_interval
 			dispatch_parallel_scan()
 
 

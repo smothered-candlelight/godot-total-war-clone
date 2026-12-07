@@ -72,3 +72,69 @@ Matchup rule: attacker type bonus table in `scripts/unit_data.gd`.
   regression harness, [DIAG] mismatch prints in test_phase2.gd.
 - Docs: README.md (project overview + controls + testing), PERFORMANCE.md
   (MD-inspired optimisation write-up + benchmarks).
+
+## Phase 7 (shipped): input/QoL overhaul + settings layer, bug-fix pass
+
+Bug-fix pass driven by the user's issue list. All six reported bugs are fixed
+and covered by new headless regression tests (`test_phase2.gd`, phase-7
+section); the suite is now **69 checks, all passing**.
+
+### Bugs found & fixed
+
+1. **Tab no longer selected all units (regression).** Root cause: Godot's GUI
+   *focus pass* runs between `_input()` and `_unhandled_input()`. As soon as
+   any `Control` took keyboard focus (e.g. after clicking the pause button),
+   Tab was consumed for focus navigation and never reached our handler — with
+   nothing focusable, Tab worked again (diagnosed with a throwaway probe that
+   injected key events and printed selection size). Fix: key handling moved out
+   of `_unhandled_input()` into `_input()` → `_handle_key()`, which runs before
+   the focus pass, and every UI `Control` is now `FOCUS_NONE` (`_set_focus_free`,
+   recursive over the CanvasLayer) so no control can steal keyboard focus.
+2. **Space pause double-registered per press.** Root cause: the same as (1) —
+   a focused Button activated on Space *and* our hotkey handler ran, so each
+   press toggled pause twice (a net no-op). Removing the duplicate key block
+   from `_unhandled_input()` and making buttons `FOCUS_NONE` yields exactly one
+   toggle per press. Key auto-repeat is also ignored now (`event.echo`), so held
+   keys no longer machine-gun the pause/speed hotkeys.
+3. **Mouse wheel did nothing.** Root cause: the camera polled
+   `Input.is_action_pressed("camera_zoom_in")` in `_process()`, but a wheel
+   notch is a press+release *inside a single frame*, so the polled state was
+   never observed. Fix: the camera now consumes wheel events directly in
+   `_unhandled_input()` with a smoothed accumulator (`_wheel_target`), which is
+   both reliable and feels fluid. Wheel defaults to **camera up/down**
+   (`camera.wheel_mode: "vertical"`); set it to `"dolly_zoom"` for old zoom.
+4. **No pan gesture.** Added middle-button drag panning (`camera.pan_button`,
+   `camera.pan_enabled`), with the right button also usable as a pan button (in
+   which case a right-drag no longer issues a move order). Camera height is
+   clamped by `camera.min_height` / `max_height`.
+5. **Right-pane selection semantics.** Plain click on a row now selects *only*
+   that unit (Total War's default); Ctrl+click toggles a unit in/out of the
+   current selection. Previously every row click behaved like Ctrl+click.
+6. **Hard-coded values everywhere.** New `scripts/settings.gd` +
+   `data/settings.json` (+ optional `mods/settings.json`) settings layer with
+   `defaults → data/ → mods/` merge precedence, matching the existing unit /
+   terrain modding pattern. Camera, sim timings, battle layout, speed limits,
+   UI metrics, key bindings and camera bindings are all read from it; the
+   previously hard-coded constants in `battle_manager.gd` are now settings-backed
+   variables. Camera keys are registered into `InputMap` at runtime from
+   `input.camera_bindings`, so **bindings can be changed without touching
+   `project.godot`** (answering "can the AI adjust the Godot input mapping?").
+
+### Also improved (from the issue list)
+
+- Right column now groups units: units of the same group are sorted adjacent,
+  wrapped in a bordered box with a `— Group N —` header, ungrouped units follow
+  under an `— ungrouped —` divider. A unit belonging to several groups is listed
+  once, under its lowest group (previously it could appear twice).
+- Selected rows are unmistakable: filled background in the unit's own colour,
+  2px bright border, white text and a `▶` prefix marker (replacing the old
+  barely-visible darker text).
+- Battle speed, grid rebuild / parallel-scan intervals, army layout, formation
+  spacing, click-pick radius and pane metrics are all moddable.
+
+### Still open (not started — see the plans file)
+
+Order arrows for selected units; archer melee/ranged toggle + range indicator +
+ammunition in the pane; army-colour vs unit-type shape/icon distinction; visible
+arrow projectiles; RMB-drag to draw an extended friendly line; more units per
+blob / larger default battles.
