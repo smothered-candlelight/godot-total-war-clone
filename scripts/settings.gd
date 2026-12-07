@@ -181,6 +181,39 @@ static var KEY_MOD_MASK := {
 	"meta": KEY_MASK_META,
 }
 
+# Mouse buttons, keyed by the names accepted in settings.json.
+static var BUTTON_CODES := {
+	"left": MOUSE_BUTTON_LEFT,
+	"right": MOUSE_BUTTON_RIGHT,
+	"middle": MOUSE_BUTTON_MIDDLE,
+	"back": 6,  # MOUSE_BUTTON_WHEEL_DOWN position on some layouts
+	"forward": 7,
+	"none": MOUSE_BUTTON_NONE,
+}
+
+
+# Parse a *mouse button* gesture token — "middle", "none", "right", or one with
+# a required modifier such as "shift+middle" — into {button: int, mask: int}.
+# Returns null for unknown names. Used by the camera drag gestures so a mod can
+# choose which button orbits vs pans (and whether pan exists at all).
+static func parse_button(token: String) -> Variant:
+	var t := token.strip_edges().to_lower()
+	if t.is_empty():
+		return {"button": MOUSE_BUTTON_NONE, "mask": 0}
+	if t.ends_with("_button"):
+		t = t.trim_suffix("_button")
+	var parts := t.split("+")
+	var mask := 0
+	for i in range(parts.size() - 1):
+		if KEY_MOD_MASK.has(parts[i]):
+			mask |= int(KEY_MOD_MASK[parts[i]])
+		else:
+			return null
+	var name := parts[parts.size() - 1]
+	if not BUTTON_CODES.has(name):
+		return null
+	return {"button": int(BUTTON_CODES[name]), "mask": mask}
+
 
 # Parse a binding token such as "w", "space", "f12", "comma", "ctrl+1",
 # "middle" (mouse) into {keycode: int, mask: int}. Returns null if unknown.
@@ -216,8 +249,19 @@ static func parse_binding(token: String) -> Variant:
 		var fn := int(t.substr(1))
 		if fn >= 1 and fn <= 12:
 			return {"keycode": KEY_F1 + fn - 1, "mask": 0}
-	if t.length() == 1:
-		return {"keycode": t.unicode_at(0), "mask": 0}
+	# Single characters: letters and digits must be converted from their ASCII
+	# code to Godot's Key enum value, which is NOT the same for letters!
+	# 'a' is 97 in ASCII but KEY_A is 65; 'z' is 122 vs KEY_Z = 90. Digits and
+	# punctuation do coincide (KEY_0 == 48, KEY_COMMA == 44), but converting
+	# uniformly keeps the mapping obvious. Registering a raw ASCII code used to
+	# silently break every letter binding (WASD/ZX/QE/RF all stopped working).
+	var c := t.unicode_at(0)
+	if c >= 97 and c <= 122:
+		return {"keycode": c - 32, "mask": 0} # 'a'..'z' -> KEY_A..KEY_Z
+	if c >= 48 and c <= 57:
+		return {"keycode": c, "mask": 0} # '0'..'9' == KEY_0..KEY_9
+	if c == 32:
+		return {"keycode": KEY_SPACE, "mask": 0}
 	return null
 
 

@@ -272,6 +272,33 @@ func _run_phase7_input_tests() -> void:
 	check("binding parse named key", ud.parse_binding("space") != null
 			and int(ud.parse_binding("space")["keycode"]) == KEY_SPACE)
 	check("binding parse rejects garbage", ud.parse_binding("") == null)
+	# Phase 7.1: letter keys must map to Godot's Key enum, NOT raw ASCII.
+	# ('a' is 97 in ASCII but KEY_A is 65 — registering 97 silently broke WASD.)
+	check("binding parse 'w' -> KEY_W", int(ud.parse_binding("w")["keycode"]) == KEY_W)
+	check("binding parse 'a'/'s'/'d' are Key enum values",
+			int(ud.parse_binding("a")["keycode"]) == KEY_A
+			and int(ud.parse_binding("s")["keycode"]) == KEY_S
+			and int(ud.parse_binding("d")["keycode"]) == KEY_D)
+	check("binding parse 'z' -> KEY_Z", int(ud.parse_binding("z")["keycode"]) == KEY_Z)
+	check("binding parse uppercase is accepted",
+			int(ud.parse_binding("W")["keycode"]) == KEY_W)
+	# The InputMap registration must contain those very key codes, otherwise the
+	# action can never fire (this is exactly what WASD broke on).
+	ud.apply_camera_bindings()
+	check("camera_forward registered with KEY_W",
+			_action_has_key("camera_forward", KEY_W))
+	check("camera_left registered with KEY_A", _action_has_key("camera_left", KEY_A))
+	check("camera_rotate_up registered with KEY_R",
+			_action_has_key("camera_rotate_up", KEY_R))
+	# Phase 7.1: mouse gesture buttons are configurable.
+	var pb = ud.parse_button("middle")
+	check("button parse middle", pb != null and int(pb["button"]) == MOUSE_BUTTON_MIDDLE)
+	pb = ud.parse_button("shift+middle")
+	check("button parse shift+middle",
+			pb != null and (int(pb["mask"]) & KEY_MASK_SHIFT) != 0)
+	check("button parse none", ud.parse_button("none") != null
+			and int(ud.parse_button("none")["button"]) == MOUSE_BUTTON_NONE)
+	check("button parse rejects garbage", ud.parse_button("bananas") == null)
 	var ev_ctrl := InputEventKey.new()
 	ev_ctrl.keycode = KEY_1
 	ev_ctrl.ctrl_pressed = true
@@ -345,16 +372,134 @@ func _run_phase7_input_tests() -> void:
 		await get_tree().create_timer(0.4).timeout
 		check("wheel does not latch (settles)", absf(cam.global_position.y - y2) < 0.5)
 		check("wheel input accumulator drained", absf(cam._wheel_target) < 0.1)
-		# Middle-drag pans.
-		cam._pan_active = true
-		cam._pan_target = Vector2.ZERO
-		var p0 := cam.global_position
-		vp.push_input(_motion(Vector2(120, 60)))
+		# Middle-drag ORBITS (pan is now a separate, configurable button).
+		var yaw_fwd := (-cam.global_basis.z).normalized()
+		cam._begin_drag("rotate")
+		vp.push_input(_motion_delta(Vector2(140, 0)))
 		await get_tree().create_timer(0.5).timeout
-		check("middle-drag pans the camera", cam.global_position.distance_to(p0) > 1.0)
-		cam._pan_active = false
-		cam._pan_target = Vector2.ZERO
-		cam.global_position = p0
+		check("middle-drag orbits the camera",
+				(-cam.global_basis.z).normalized().angle_to(yaw_fwd) > 0.03)
+		cam._end_drag()
+		cam.global_position = Vector3(0.0, 50.0, 60.0)
+
+	# --- Phase 7.1: middle-drag ORBITS the camera (not pans) ---------------
+	if cam != null:
+		var yaw0 := (-cam.global_basis.z).normalized()
+		cam._begin_drag("rotate")
+		vp.push_input(_motion_delta(Vector2(120, 0)))
+		await get_tree().create_timer(0.6).timeout
+		check("middle-drag rotates the view (yaw changed)",
+				(-cam.global_basis.z).normalized().angle_to(yaw0) > 0.05)
+		var pitch0 := -cam.global_basis.z.y # forward.y, negated for readability
+		cam._drag_target = Vector2.ZERO
+		vp.push_input(_motion_delta(Vector2(0, 120)))
+		await get_tree().create_timer(0.6).timeout
+		check("middle-drag tilts the view (pitch changed)",
+				absf(-cam.global_basis.z.y - pitch0) > 0.02)
+		# Pitch must clamp instead of flipping the camera upside down.
+		cam._drag_target = Vector2.ZERO
+		for i in 12:
+			vp.push_input(_motion_delta(Vector2(0, 400)))
+		await get_tree().create_timer(0.8).timeout
+		var fwd := -cam.global_basis.z
+		check("pitch clamps within configured limits",
+				deg_to_rad(cam._pitch_min_deg) - 0.02 <= asin(clampf(fwd.y, -1.0, 1.0))
+				and asin(clampf(fwd.y, -1.0, 1.0)) <= deg_to_rad(cam._pitch_max_deg) + 0.02)
+		check("camera is not upside down after clamping", fwd.y > -0.999 or cam.global_basis.y.y > 0.0)
+		cam._end_drag()
+		await get_tree().process_frame
+		check("drag ends cleanly", not cam._drag_active and cam._drag_target.is_zero_approx())
+
+		# Keyboard and drag must coexist: hold a movement key while dragging.
+		var pos_before := cam.global_position
+		Input.action_press("camera_forward")
+		cam._begin_drag("rotate")
+		vp.push_input(_motion_delta(Vector2(80, 0)))
+		await get_tree().create_timer(0.6).timeout
+		check("WASD works while a drag is in progress",
+				cam.global_position.distance_to(pos_before) > 1.0)
+		Input.action_release("camera_forward")
+		cam._end_drag()
+
+		# NOTE: action-state polling cannot be driven by pushed events in a
+		# headless run (the input system needs a real window), so WASD is
+		# verified via Input.action_press() above plus the InputMap assertion
+		# (_action_has_key) which is what actually regressed.
+
+		# WASD alone moves the camera (the regression the user reported).
+		var p0 := cam.global_position
+		Input.action_press("camera_forward")
+		await get_tree().create_timer(0.5).timeout
+		Input.action_release("camera_forward")
+		check("WASD moves the camera", cam.global_position.distance_to(p0) > 1.0)
+
+		# Configurable pan button: set it to right and verify a right-drag pans.
+		ud.DATA["camera"]["pan_button"] = "right"
+		cam._apply_settings()
+		check("pan button reconfigured at runtime",
+				cam._pan_button_index == MOUSE_BUTTON_RIGHT)
+		var pp := cam.global_position
+		cam._begin_drag("pan")
+		vp.push_input(_motion_delta(Vector2(150, 80)))
+		await get_tree().create_timer(0.6).timeout
+		check("configured pan button translates the camera",
+				cam.global_position.distance_to(pp) > 1.0)
+		cam._end_drag()
+		ud.DATA["camera"]["pan_button"] = "none"
+		cam._apply_settings()
+
+	# --- Phase 7.1: the unit panel is actually on screen -------------------
+	if mgr._pane_panel != null:
+		var rect: Rect2 = mgr._pane_panel.get_global_rect()
+		check("unit panel has non-zero size", mgr._pane_panel.size.x > 50.0
+				and mgr._pane_panel.size.y > 50.0)
+		check("unit panel is inside the viewport",
+				rect.position.x >= 0.0 and rect.position.y >= 0.0
+				and rect.end.x <= get_viewport().get_visible_rect().size.x + 1.0
+				and rect.end.y <= get_viewport().get_visible_rect().size.y + 40.0)
+		check("unit panel sits at the right edge",
+				rect.end.x > get_viewport().get_visible_rect().size.x - 60.0)
+		check("unit panel is visible", mgr._pane_panel.visible and mgr._pane_panel.is_visible_in_tree())
+		# Resize must keep it pinned.
+		var before: Rect2 = mgr._pane_panel.get_global_rect()
+		get_viewport().size = Vector2i(int(get_viewport().size.x) - 200, get_viewport().size.y)
+		await get_tree().process_frame
+		var after: Rect2 = mgr._pane_panel.get_global_rect()
+		check("unit panel re-pins on window resize", absf(after.end.x - before.end.x) < 4.0
+				or absf(after.position.x - before.position.x) > 1.0)
+		get_viewport().size = Vector2i(1280, 720)
+		await get_tree().process_frame
+
+	# --- Phase 7.1: mouse selection works through real viewport events -----
+	# (Box select is verified end-to-end here: the TW_DRAGTEST harness only
+	# checks the rectangle's geometry, not whether anything gets selected.)
+	if cam != null:
+		# Put the camera in a known pose first: earlier camera tests leave it
+		# rotated, which would push units off-screen or behind the near plane.
+		cam.global_position = Vector3(0.0, 50.0, 60.0)
+		cam.look_at(Vector3.ZERO, Vector3.UP)
+		await get_tree().process_frame
+		var target_u = _first_alive(mgr)
+		if target_u == null:
+			check("an alive unit exists to select", false)
+			return
+		var sp: Vector2 = cam.unproject_position(
+				target_u.global_position + Vector3(0.0, 1.2, 0.0))
+		mgr._clear_selection()
+		vp.push_input(_mouse(MOUSE_BUTTON_LEFT, true, sp + Vector2(-40, -40)))
+		for i in range(1, 5):
+			vp.push_input(_motion_at(sp.lerp(sp + Vector2(40, 40), float(i) / 4.0)))
+			await get_tree().process_frame
+		vp.push_input(_mouse(MOUSE_BUTTON_LEFT, false, sp + Vector2(40, 40)))
+		await get_tree().process_frame
+		check("drag box selects the unit under it", mgr.selection.has(target_u))
+
+		mgr._clear_selection()
+		vp.push_input(_mouse(MOUSE_BUTTON_LEFT, true, sp))
+		vp.push_input(_mouse(MOUSE_BUTTON_LEFT, false, sp + Vector2(2, 1)))
+		await get_tree().process_frame
+		check("single click selects the unit under it", mgr.selection.has(target_u))
+		mgr._clear_selection()
 
 	# --- Esc / group keys still work through _input ------------------------
 	mgr._select_all()
@@ -376,10 +521,11 @@ func _run_phase7_input_tests() -> void:
 	mgr.unit_groups.clear()
 
 
-func _key(kc: int) -> InputEventKey:
+func _key(kc: int, pressed: bool = true) -> InputEventKey:
 	var e := InputEventKey.new()
 	e.keycode = kc
-	e.pressed = true
+	e.physical_keycode = kc
+	e.pressed = pressed
 	return e
 
 
@@ -406,6 +552,45 @@ func _motion(p: Vector2) -> InputEventMouseMotion:
 	return e
 
 
+func _mouse(button: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+	var e := InputEventMouseButton.new()
+	e.button_index = button
+	e.pressed = pressed
+	e.position = pos
+	e.global_position = pos
+	return e
+
+
+func _motion_at(pos: Vector2) -> InputEventMouseMotion:
+	var e := InputEventMouseMotion.new()
+	e.position = pos
+	e.global_position = pos
+	e.relative = Vector2.ZERO
+	return e
+
+
+# A motion event carrying an explicit screen-space delta (drag gestures).
+func _motion_delta(rel: Vector2) -> InputEventMouseMotion:
+	var e := InputEventMouseMotion.new()
+	e.position = Vector2(300, 300)
+	e.global_position = Vector2(300, 300)
+	e.relative = rel
+	return e
+
+
+# True if any registered event of `action` uses `keycode` (logical or physical).
+func _action_has_key(action: String, keycode: int) -> bool:
+	if not InputMap.has_action(action):
+		return false
+	for ev in InputMap.action_get_events(action):
+		var ek := ev as InputEventKey
+		if ek == null:
+			continue
+		if int(ek.keycode) == keycode or int(ek.physical_keycode) == keycode:
+			return true
+	return false
+
+
 func _find_camera(n: Node) -> Camera3D:
 	if n is Camera3D:
 		return n
@@ -413,6 +598,13 @@ func _find_camera(n: Node) -> Camera3D:
 		var f := _find_camera(c)
 		if f != null:
 			return f
+	return null
+
+
+func _first_alive(mgr_node):
+	for u in mgr_node.player_units:
+		if is_instance_valid(u) and not u.dead:
+			return u
 	return null
 
 

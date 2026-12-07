@@ -94,9 +94,17 @@ keys are ignored with a console warning rather than a crash). A
                                // "dolly_zoom" = old behaviour (wheel zooms)
     "wheel_step": 6.0,         // metres per wheel notch
     "wheel_smoothing": 12.0,   // higher = snappier wheel response
-    "pan_enabled": true,       // middle-drag panning on/off
-    "pan_button": "middle",    // "middle" | "right" (right = RMB drag pans and
-                               // no longer issues a move order)
+    "rotate_enabled": true,    // master switch for the drag-orbit gesture
+    "rotate_button": "middle", // button that orbits the view; accepts a
+                               // modifier prefix too ("shift+middle")
+    "drag_rotate_sensitivity": 0.2, // degrees of view rotation per pixel dragged
+    "pitch_min_deg": -85.0,    // how far down the camera may tilt
+    "pitch_max_deg": 25.0,     // how far up (past the horizon) it may tilt
+
+    "pan_enabled": true,       // master switch for drag-panning
+    "pan_button": "none",      // "none" | "middle" | "right" | "shift+middle"...
+                               // set it to "right" and a right-drag pans instead
+                               // of issuing a move order
     "pan_speed": 1.0,          // screen-space pan multiplier
     "min_height": 2.0,         // camera height clamp
     "max_height": 120.0
@@ -122,6 +130,7 @@ keys are ignored with a console warning rather than a crash). A
     "drag_click_threshold_px": 8.0, // below this a drag counts as a click
     "pane_width": 236.0,            // unit panel size in pixels
     "pane_height": 620.0,
+    "pane_margin": 16.0,        // gap between the panel and the screen edge
     "pane_row_font": 12,
     "pane_refresh": 0.3,            // s between unit-panel refreshes
     "formation_spacing": 3.5,       // spacing of grid formations
@@ -173,6 +182,12 @@ Notes:
   `Settings.apply_camera_bindings()`, which overrides the project-level
   definitions. Modifiers may be combined (`"ctrl+shift+r"`).
 - Invalid binding tokens print a warning and are skipped; the rest still apply.
+- **Letters must be written as letters** (`"w"`, `"shift+w"`), never as ASCII
+  codes: Godot's `KEY_W` is 65+alphabet offsets while `'w'` is 119 in ASCII, and
+  registering the raw ASCII value silently produced dead bindings (this was the
+  "WASD stopped working" bug).
+- Keyboard and mouse gestures are independent: a key can be held while dragging,
+  and the wheel keeps scrolling mid-drag.
 - The unit panel lists grouped units adjacent to each other inside a bordered
   box; its width/height/font come from the `ui.*` keys above.
 

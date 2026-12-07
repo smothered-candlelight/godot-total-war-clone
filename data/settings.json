@@ -7,7 +7,12 @@
     "wheel_step": 6.0,
     "wheel_smoothing": 12.0,
     "pan_enabled": true,
-    "pan_button": "middle",
+    "rotate_button": "middle",
+    "rotate_enabled": true,
+    "drag_rotate_sensitivity": 0.2,
+    "pitch_min_deg": -85.0,
+    "pitch_max_deg": 25.0,
+    "pan_button": "none",
     "pan_speed": 1.0,
     "min_height": 2.0,
     "max_height": 120.0
@@ -39,7 +44,8 @@
     "pane_row_font": 12,
     "pane_refresh": 0.3,
     "formation_spacing": 3.5,
-    "order_preview_clamp": 46.0
+    "order_preview_clamp": 46.0,
+    "pane_margin": 16.0
   },
   "input": {
     "group_first_key": "1",

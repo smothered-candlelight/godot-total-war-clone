@@ -24,9 +24,10 @@ All controls and camera bindings are configurable in `data/settings.json`
 
 | Input | Action |
 | --- | --- |
-| WASD | Move camera (yaw-plane) |
+| WASD | Move camera (yaw-plane). Works at the same time as any drag gesture or the wheel |
 | Mouse wheel | Raise / lower the camera (scroll up/down). Set `camera.wheel_mode: "dolly_zoom"` for the old zoom behaviour |
-| Middle-drag | Pan the camera in screen space (`camera.pan_button`, may be set to `"right"`) |
+| Middle-drag | **Orbit** the view (yaw + pitch, pitch clamped so it cannot flip). Configurable via `camera.rotate_button` |
+| Pan button drag | Translate the camera in screen space. Disabled by default; set `camera.pan_button` to e.g. `"right"` or `"shift+middle"` |
 | Z / X | Raise / lower camera height |
 | Q / E | Rotate yaw, R / F: pitch |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box) |

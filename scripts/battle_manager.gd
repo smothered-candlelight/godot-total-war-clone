@@ -88,6 +88,7 @@ var _shot_count := 0
 
 # Selection pane
 var _pane: VBoxContainer
+var _pane_panel: PanelContainer
 var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
@@ -144,7 +145,10 @@ func _load_settings() -> void:
 	formation_spacing = maxf(Settings.getf("ui.formation_spacing", formation_spacing), 0.5)
 	_pane_refresh = maxf(Settings.getf("ui.pane_refresh", _pane_refresh), 0.05)
 	battle_speed = clampf(battle_speed, speed_min, speed_max)
-	_right_is_pan_button = str(Settings.gets("camera.pan_button", "middle")).to_lower() == "right"
+	# If the configured pan gesture uses the right button, a right-drag pans
+	# instead of issuing an order (handled in _unhandled_input).
+	var pb = Settings.parse_button(str(Settings.gets("camera.pan_button", "none")))
+	_right_is_pan_button = pb != null and int(pb["button"]) == MOUSE_BUTTON_RIGHT
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +237,8 @@ func _build_ui() -> void:
 		+ "Shift+1-5: spawn unit   F12: screenshot\n" \
 		+ "Space: pause   , / .: battle speed -/+\n" \
 		+ "Pane row: click = only this, Ctrl+click = add\n" \
-		+ "WASD: move   Wheel: scroll up/down   MMB-drag: pan\n" \
-		+ "Z/X: height   QEF/R: rotate"
+		+ "WASD: move   Z/X: height   QEF/R: rotate\n" \
+		+ "Wheel: scroll up/down   MMB-drag: orbit view"
 	layer.add_child(help)
 	_build_speed_bar(layer)
 
@@ -259,14 +263,32 @@ func _build_ui() -> void:
 
 	var pane_w := Settings.getf("ui.pane_width", 236.0)
 	var pane_h := Settings.getf("ui.pane_height", 620.0)
-	var vp_sz: Vector2 = get_viewport().get_visible_rect().size
-	if vp_sz == Vector2.ZERO:
-		vp_sz = Vector2(1280.0, 720.0)
+	var pane_margin := Settings.getf("ui.pane_margin", 16.0)
+	# The panel is pinned to the TOP-RIGHT corner. With those anchors set, `posi-
+	# tion`/offsets are measured from the RIGHT edge, so a positive x (the old
+	# `vp_sz.x - pane_w - 16`) pushed the whole panel off-screen — which is why
+	# the unit panel appeared to be missing entirely. Set offsets explicitly and
+	# re-pin on resize.
 	var pane_panel := PanelContainer.new()
-	pane_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	pane_panel.position = Vector2(vp_sz.x - pane_w - 16.0, 12.0)
-	pane_panel.size = Vector2(pane_w, pane_h)
 	layer.add_child(pane_panel)
+	pane_panel.anchor_left = 1.0
+	pane_panel.anchor_right = 1.0
+	pane_panel.anchor_top = 0.0
+	pane_panel.anchor_bottom = 0.0
+	pane_panel.offset_left = -(pane_w + pane_margin)
+	pane_panel.offset_right = -pane_margin
+	pane_panel.offset_top = pane_margin
+	pane_panel.offset_bottom = pane_margin + pane_h
+	# Give the panel a visible background so it reads as a panel.
+	var pane_style := StyleBoxFlat.new()
+	pane_style.bg_color = Color(0.07, 0.09, 0.13, 0.82)
+	pane_style.border_color = Color(0.35, 0.45, 0.6, 0.9)
+	pane_style.set_border_width_all(1)
+	pane_style.set_content_margin_all(6.0)
+	pane_panel.add_theme_stylebox_override("panel", pane_style)
+	_pane_panel = pane_panel
+	# CanvasLayer has no resize signal; the viewport reports window resizes.
+	get_viewport().size_changed.connect(_layout_pane)
 	_pane = VBoxContainer.new()
 	var pane_title := Label.new()
 	pane_title.name = PANE_TITLE_NAME
@@ -285,6 +307,21 @@ func _build_ui() -> void:
 # ---------------------------------------------------------------------------
 # Battle speed control bar
 # ---------------------------------------------------------------------------
+
+# Keeps every Control in a subtree out of the keyboard-focus chain (see the
+# note on _input() above for why this matters).
+# Re-pin the unit panel to the top-right corner when the window is resized.
+func _layout_pane() -> void:
+	if _pane_panel == null:
+		return
+	var pane_w := Settings.getf("ui.pane_width", 236.0)
+	var pane_h := Settings.getf("ui.pane_height", 620.0)
+	var pane_margin := Settings.getf("ui.pane_margin", 16.0)
+	_pane_panel.offset_left = -(pane_w + pane_margin)
+	_pane_panel.offset_right = -pane_margin
+	_pane_panel.offset_top = pane_margin
+	_pane_panel.offset_bottom = pane_margin + pane_h
+
 
 # Keeps every Control in a subtree out of the keyboard-focus chain (see the
 # note on _input() above for why this matters).

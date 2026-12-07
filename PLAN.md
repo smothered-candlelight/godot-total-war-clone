@@ -138,3 +138,40 @@ Order arrows for selected units; archer melee/ranged toggle + range indicator +
 ammunition in the pane; army-colour vs unit-type shape/icon distinction; visible
 arrow projectiles; RMB-drag to draw an extended friendly line; more units per
 blob / larger default battles.
+
+## Phase 7.1 (shipped): camera gesture fix, WASD fix, unit panel visibility
+
+Three follow-up bugs from the user's first manual playtest, all fixed and covered
+by new regression tests (`test_phase2.gd` now runs **96 checks, all passing**).
+
+1. **WASD (and every letter key) stopped working.** `Settings.parse_binding()`
+   mapped single characters to their raw ASCII code, but Godot's Key enum is not
+   ASCII for letters: `'w'` is 119 while `KEY_W` is 87 (`'a'`=97 vs `KEY_A`=65).
+   Phase 7 introduced `Settings.apply_camera_bindings()`, which *replaces* the
+   project-level camera actions at runtime — so it overwrote the working
+   `project.godot` bindings with unmatchable ones and killed WASD/Z-X/Q-E-R-F
+   simultaneously. Letters are now converted to Key enum values (digits and
+   punctuation already coincided, which is why those still worked). Regression
+   tests assert both the mapping and that the resulting `InputMap` events carry
+   the right key codes — a static assertion headless runs cannot otherwise make,
+   because action-state polling needs a real window.
+2. **The unit panel was invisible.** With `PRESET_TOP_RIGHT` anchors set, a
+   Control's `position` is measured from the *right* edge, so setting
+   `position.x = viewport_width - pane_width - margin` placed the panel a full
+   screen-width to the right of the window. It now sets explicit anchor offsets
+   (`offset_left/right/top/bottom`), gets a visible background stylebox, and
+   re-pins itself on `Viewport.size_changed`.
+3. **Middle-drag should orbit, not pan** (user correction). The drag gesture is
+   now configurable per button: `camera.rotate_button` (default `"middle"`)
+   orbits the view with yaw + pitch clamped between `camera.pitch_min_deg` and
+   `camera.pitch_max_deg` so it can never flip upside down; `camera.pan_button`
+   defaults to `"none"` and accepts modifier-prefixed names such as
+   `"shift+middle"`. Both gestures accumulate independently of the polled key
+   state, so keys, wheel and drag can be used together or interleaved — the
+   specific thing that was asked for.
+
+Also verified end-to-end through real viewport mouse events (previously only the
+drag rectangle's geometry was covered): box select and single-click select both
+select the unit under the cursor. The `TW_DRAGTEST` harness reports 0 selected
+units at its four camera poses, which is expected (no units in those rectangles)
+rather than a bug.
