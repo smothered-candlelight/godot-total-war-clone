@@ -130,9 +130,11 @@ keys are ignored with a console warning rather than a crash). A
     "speed_max": 4.0,
     "speed_step": 0.25,      // , / . key increments
     "ranged_order_mode": "range" // what a right-click attack order means for
-                       // ranged units: "range" = hold at weapon range and
-                       // volley; "melee" = charge in. The Units panel toggle
-                       // flips this at runtime.
+                       // ranged units: "range"/"volley" = hold the current
+                       // ground and fire at anything in weapon range (no
+                       // repositioning to keep range — that is a separate,
+                       // planned toggle); "melee"/"charge" = close to melee.
+                       // The Units panel toggle flips this at runtime.
   },
 
   "ui": {

@@ -213,3 +213,13 @@ now `Ranged orders: VOLLEY/CHARGE` and the details live in the README.
 Also added a `TW_MARKER_SHOT=1` dev hook that selects a mixed group, issues move
 then attack orders and screenshots both states, so the overlays can be checked
 without playing by hand (used to produce the verification screenshots).
+
+### Backlog note (user-confirmed semantics, Phase 8)
+
+`VOLLEY` means **hold the ground and fire at anything that comes into weapon
+range** — it deliberately does *not* reposition to keep its distance. That was
+checked by hand and is intended behaviour. "Maintain range / kite backwards" is
+a **separate future toggle**, not a bug in the current one: it would need its
+own setting (e.g. `battle.kite_on_volley`) plus stand-off retargeting in
+`Unit._process`, and should probably only apply to types with a speed advantage
+over their threat class.

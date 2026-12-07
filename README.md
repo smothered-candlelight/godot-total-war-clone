@@ -32,7 +32,7 @@ All controls and camera bindings are configurable in `data/settings.json`
 | Q / E | Rotate yaw, R / F: pitch |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box) |
 | Right click ground | Move selected units in a grid formation |
-| Right click enemy | Focused attack order. Ranged units either volley from their own range or charge, according to the **Ranged orders** toggle in the Units panel (`battle.ranged_order_mode`) |
+| Right click enemy | Focused attack order. Ranged units either volley or charge, according to the **Ranged orders** toggle in the Units panel (`battle.ranged_order_mode`). In `VOLLEY` they hold their ground and fire at enemies in range — they do **not** reposition to keep their distance (a separate "maintain range / kite" toggle is planned) |
 | Tab | Select all units (works even while a UI button has focus) |
 | Esc | Deselect |
 | 1–9 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–5 spawn a test unit) |
