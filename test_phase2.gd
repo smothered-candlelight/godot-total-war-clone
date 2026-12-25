@@ -513,6 +513,7 @@ func _run_phase7_input_tests() -> void:
 
 	# --- Phase 9: squads, snipe mode, selection-scoped toggles --------------
 	await _run_phase9_tests(mgr, cam)
+	await _run_phase10_tests(mgr, cam)
 
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
@@ -932,6 +933,150 @@ func _run_phase9_tests(mgr, cam) -> void:
 				bool(not mgr.squads.has(sid)) and r1.squad_id == -1 and r2.squad_id == -1)
 		mgr._refresh_pane()
 		check("no squad row after disband", _find_squad_row(mgr, sid) == null)
+
+
+func _run_phase10_tests(mgr, cam) -> void:
+	# --- Halt command -------------------------------------------------------
+	var alive_p: Array = []
+	for u in mgr.player_units:
+		if is_instance_valid(u) and not u.dead:
+			alive_p.append(u)
+	var hu = alive_p[0]
+	hu.command_move(hu.global_position + Vector3(10.0, 0.0, 10.0), Vector3.ZERO)
+	hu.command_attack(mgr.enemy_units[0], true)
+	hu.snipe_mode = true
+	hu.volley_mode = false
+	mgr._clear_selection()
+	mgr.selection.append(hu)
+	mgr._halt_selected()
+	check("halt clears the move order", not hu.has_move_order)
+	check("halt clears the attack target", hu.attack_target == null)
+	check("halt leaves fire discipline untouched",
+			bool(hu.snipe_mode) == true and bool(hu.volley_mode) == false)
+	# The H hotkey routes to the same handler (via the settings command map).
+	hu.command_move(hu.global_position + Vector3(0.0, 0.0, 5.0), Vector3.ZERO)
+	var was_over: bool = mgr.battle_over
+	mgr.battle_over = false
+	mgr._handle_key(_key(KEY_H))
+	mgr.battle_over = was_over
+	check("H hotkey halts the selection", not hu.has_move_order)
+
+	# --- Formation commands ---------------------------------------------------
+	mgr._clear_selection()
+	for i in mini(9, alive_p.size()):
+		mgr.selection.append(alive_p[i])
+	var s: float = mgr.formation_spacing
+	mgr._apply_formation("line")
+	var pts: Array = []
+	for u in mgr.selection:
+		pts.append(u.target_pos)
+	var axis: Vector3 = pts[1] - pts[0]
+	axis.y = 0.0
+	var line_ok := true
+	for i in pts.size():
+		var rel: Vector3 = pts[i] - pts[0]
+		rel.y = 0.0
+		if rel.cross(axis).length() > 0.5 and rel.length() > 0.5:
+			line_ok = false
+	check("line formation aligns targets along one axis", line_ok)
+	var projs: Array = []
+	for p in pts:
+		projs.append(p.dot(axis.normalized()))
+	projs.sort()
+	var even := true
+	for i in range(1, projs.size()):
+		if float(projs[i]) - float(projs[i - 1]) < s * 0.9:
+			even = false
+	check("line formation spaces units evenly", even)
+
+	mgr._apply_formation("square")
+	var uniq2 := {}
+	for u in mgr.selection:
+		uniq2[u.target_pos] = true
+	check("square formation gives every unit a distinct slot",
+			uniq2.size() == mgr.selection.size())
+
+	mgr._apply_formation("circle")
+	var cen := Vector3.ZERO
+	for u in mgr.selection:
+		cen += u.global_position
+	cen /= float(mgr.selection.size())
+	cen.y = 0.0
+	var ring := true
+	var radii: Array = []
+	for u in mgr.selection:
+		var d: Vector3 = u.target_pos - cen
+		d.y = 0.0
+		radii.append(d.length())
+	for r in radii:
+		if absf(float(r) - float(radii[0])) > 0.5:
+			ring = false
+	check("circle formation puts units on one ring", ring and radii[0] > s * 0.7)
+
+	# Spread is measured against the units' CURRENT positions (the formation
+	# scales each unit's offset from the centroid by 1.6), so capture that
+	# baseline first.
+	var avg0 := 0.0
+	for u in mgr.selection:
+		var d: Vector3 = u.global_position - cen
+		d.y = 0.0
+		avg0 += d.length()
+	avg0 /= float(mgr.selection.size())
+	mgr._apply_formation("spread")
+	var avg1 := 0.0
+	for u in mgr.selection:
+		var d2: Vector3 = u.target_pos - cen
+		d2.y = 0.0
+		avg1 += d2.length()
+	avg1 /= float(mgr.selection.size())
+	check("spread formation widens the arrangement", avg1 > avg0 * 1.4)
+
+	# --- Squad shape memory ---------------------------------------------------
+	var su: Array = alive_p.slice(maxi(0, alive_p.size() - 3))
+	if su.size() == 3:
+		var sid10: int = mgr._create_squad(su.duplicate())
+		mgr._clear_selection()
+		for u in su:
+			mgr.selection.append(u)
+		mgr._issue_line_order(Vector3(-20.0, 0.0, -20.0), Vector3(20.0, 0.0, -20.0))
+		check("line order remembers a squad shape",
+				mgr.squad_shapes.has(sid10)
+				and (mgr.squad_shapes[sid10] as Dictionary).size() == su.size())
+		# A plain move order must reproduce the remembered shape.
+		mgr._clear_selection()
+		for u in su:
+			mgr.selection.append(u)
+		mgr._issue_orders_to(Vector3(0.0, 0.0, 30.0))
+		var sh: Dictionary = mgr.squad_shapes[sid10]
+		var base: Vector3 = su[0].target_pos - sh[su[0]]
+		var kept := true
+		for u in su:
+			var expect: Vector3 = base + sh[u]
+			if u.target_pos.distance_to(expect) > 0.01:
+				kept = false
+		check("plain move order keeps the squad's remembered shape", kept)
+		# An attack order makes the squad forget it.
+		mgr._clear_selection()
+		for u in su:
+			mgr.selection.append(u)
+		var foe10 = mgr.enemy_units[0]
+		mgr._issue_orders_to(foe10.global_position)
+		check("attack order forgets the squad shape",
+				not mgr.squad_shapes.has(sid10))
+
+	# --- Degenerate line order converges on the point --------------------------
+	mgr._clear_selection()
+	for i in mini(4, alive_p.size()):
+		mgr.selection.append(alive_p[i])
+	var conv_a := Vector3(-5.0, 0.0, -5.0)
+	var conv_b := conv_a + Vector3(0.5, 0.0, 0.0) # shorter than the 1.5 m threshold
+	mgr._issue_line_order(conv_a, conv_b)
+	var converged := true
+	for u in mgr.selection:
+		if u.target_pos.distance_to(conv_b) > 0.01:
+			converged = false
+	check("a too-short line order converges on the point", converged)
+	mgr._clear_selection()
 
 
 func _find_squad_row(n: Node, sid: int) -> Button:

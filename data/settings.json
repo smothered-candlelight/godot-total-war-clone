@@ -30,6 +30,8 @@
       "speed_up": "period",
       "select_all": "tab",
       "deselect": "escape",
+      "halt": "h",
+      "formation": "o",
       "screenshot": "f12"
     },
     "camera_bindings": {

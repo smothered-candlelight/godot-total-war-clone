@@ -1,6 +1,6 @@
 # Godot Total War Clone
 
-A small real-time strategy battle prototype built in **Godot 4.7**, inspired by
+A small real-time strategy battle prototype built in **Godot 4.8**, inspired by
 the Total War series: large blob battles, unit selection boxes, formation
 movement orders, focused attack commands, terrain that affects movement speed,
 JSON-driven unit stats with a modding overlay, and a parallelised simulation
@@ -8,10 +8,10 @@ kernel inspired by molecular dynamics codes.
 
 ## Running the game
 
-Open the project in Godot 4.7 (or newer) and press F5, or run directly:
+Open the project in Godot 4.8 (or newer) and press F5, or run directly:
 
 ```
-Godot_v4.7.2-stable_mono_win64_console.exe --path .
+Godot_v4.8-stable_mono_win64_console.exe --path .
 ```
 
 The scene entry point is `main.tscn`; the `GameWorld` autoload builds the
@@ -31,11 +31,14 @@ All controls and camera bindings are configurable in `data/settings.json`
 | Z / X | Raise / lower camera height |
 | Q / E | Rotate yaw, R / F: pitch |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box) |
-| Right click ground | Move selected units in a grid formation |
+| Right click ground | Move selected units in a grid formation. Squads that were formed by a line-formation order keep their shape |
+| **Long right-drag** | **Line order**: the selection forms up along the dragged line (parallel lines when space runs out); squads stay together and remember the shape until an attack order makes them forget it |
 | Right click enemy | Focused attack order. Ranged units either volley or charge, according to the **Ranged orders** toggle in the Units panel (`battle.ranged_order_mode`). In `VOLLEY` they hold their ground and fire at enemies in range — they do **not** reposition to keep their distance (a separate "maintain range / kite" toggle is planned) |
 | Tab | Select all units (works even while a UI button has focus) |
-| Esc | Deselect |
-| 1–9 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–5 spawn a test unit) |
+| Esc | Deselect (closes an open popup menu first) |
+| **H** | Halt the selection: cancels move and attack orders in place, leaving volley/snipe fire discipline untouched |
+| **O** | Formation popup for the selection: Default block / Line / Column / Square / Circle / Spread out |
+| 1–9 | Select unit group (Ctrl+1–9 assign/ungroup, Shift+1–7 spawn a test unit) |
 | **Space** | Pause / resume the battle (exactly one toggle per press) |
 | **, / .** | Battle speed down / up (`battle.speed_step`, range `speed_min`–`speed_max`) |
 | Speed bar (bottom-left) | Pause button, 0.5×/1×/2× presets, fine slider |
@@ -51,9 +54,18 @@ All controls and camera bindings are configurable in `data/settings.json`
 - Units assigned to a group (1–9) are listed together, adjacent and inside a
   bordered box under a `— Group N —` header; unassigned units follow below an
   `— ungrouped —` divider. The row list scrolls when an army outgrows the panel.
-- **Ranged orders** button (top of the panel) flips what a right-click attack
-  order does for ranged units: `VOLLEY` makes them hold at weapon range and
-  shoot; `CHARGE` sends them into melee as before.
+- **Squad rows** command whole squads: one row per squad with its member count,
+  average HP% and fire-mode tags (`[V/C]` volley/charge, `[S/W]` snipe/fire-at-
+  will, `?` when members disagree). Click selects every member; right-click
+  opens the member manager (disband, remove members). Right-click any unit row
+  to join/leave/create squads — a unit belongs to at most one squad.
+- **Ranged orders** and **Snipe** buttons (top of the panel) apply to the current
+  selection: one press flips just the selected units (a mixed selection is
+  unified to the configured defaults, `battle.mixed_ranged_default` /
+  `battle.mixed_snipe_default`); with nothing selected they flip the battle-wide
+  default used for newly spawned units. `VOLLEY` holds at weapon range and
+  shoots, `CHARGE` sends ranged units into melee; a **sniping** unit holds fire
+  entirely until given an explicit attack order.
 - Ranged types with limited arrows show their remaining count in brackets, e.g.
   `Archers 100% (7)`. At 0 arrows the squad holds fire.
 
@@ -85,7 +97,8 @@ Everything runs headless; no rendering required for the test harnesses.
 # Full self-test suite (terrain, mods, groups, selection pane + grouping
 # visuals, drag box, speed controls, pause/resume, settings layer, keyboard/
 # mouse input regressions, spatial-grid targeting, order markers, ammunition
-# and ranged-order behaviour): 112 checks.
+# and ranged-order behaviour, squads + snipe mode, halt + formations):
+# 154 checks.
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Standalone combat simulation (no UI, brute-force targeting fallback):

@@ -70,6 +70,7 @@ static var DATA := {
 		"pane_refresh": 0.3,
 		"formation_spacing": 3.5,
 		"order_preview_clamp": 46.0,
+		"line_drag_min_px": 48.0,
 	},
 	"input": {
 		"group_first_key": "1",
@@ -84,6 +85,8 @@ static var DATA := {
 			"speed_up": "period",
 			"select_all": "tab",
 			"deselect": "escape",
+			"halt": "h",
+			"formation": "o",
 			"screenshot": "f12",
 		},
 		"camera_bindings": {

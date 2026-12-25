@@ -32,8 +32,10 @@ Each top-level key is a unit type id. Fields:
   "ranged":    true,          // true = shoots from a distance
   "speed":     6.0,           // meters/second (terrain multiplies this!)
   "bonus": { "cavalry": 2.0 },// damage x-multiplier vs listed unit types
-  "ammo":      24             // OPTIONAL: shots before the unit runs dry.
+  "ammo":      24,            // OPTIONAL: shots before the unit runs dry.
                               // Omit (or set -1) for unlimited ammunition.
+  "default_volley": true,     // OPTIONAL: override battle.ranged_order_mode
+  "default_snipe": false      //        for THIS type when it spawns
 }
 ```
 
@@ -43,7 +45,7 @@ firing and holds its ground, and the unit pane shows the count in brackets
 
 **Adding a new unit** is just a new key, e.g. `"war_elephant"`. The battle
 spawner automatically gives any unknown type its own column in both armies —
-no other changes needed. Use keys `Shift+1..5` to spawn units at the camera;
+no other changes needed. Use keys `Shift+1..7` to spawn units at the camera;
 the list behind those keys is `battle.spawn_types` in `data/settings.json`
 (add more entries, or raise `input.spawn_count`, to get more hotkey slots).
 
@@ -125,17 +127,28 @@ keys are ignored with a console warning rather than a crash). A
   "battle": {
     "units_per_column": 3,   // squads per army column (total = types x this)
     "column_gap": 4.0,       // metres between columns
-    "spawn_types": ["archer", "sword", "spear", "pike", "cavalry"],
+    "spawn_types": ["archer", "sword", "spear", "pike", "cavalry",
+                    "javelin", "axemen"],
     "speed_min": 0.25,       // battle-speed slider range (x)
     "speed_max": 4.0,
     "speed_step": 0.25,      // , / . key increments
-    "ranged_order_mode": "range" // what a right-click attack order means for
+    "ranged_order_mode": "range", // what a right-click attack order means for
                        // ranged units: "range"/"volley" = hold the current
                        // ground and fire at anything in weapon range (no
                        // repositioning to keep range — that is a separate,
                        // planned toggle); "melee"/"charge" = close to melee.
-                       // The Units panel toggle flips this at runtime.
+                       // The Units panel toggle flips this at runtime — but
+                       // only for the CURRENT SELECTION; with nothing selected
+                       // it flips this battle-wide default for new spawns.
+    "default_snipe": false,  // same rule: battle-wide default for newly
+                       // spawned units (per-type `default_snipe` overrides).
+                       // A sniping ranged unit holds fire until ordered to
+                       // attack explicitly.
+    "mixed_ranged_default": "volley", // what a mixed-selection VOLLEY/CHARGE
+    "mixed_snipe_default": "snipe"    // toggle press unifies to
   },
+  // Note: `input.commands` also has "halt": "h" (cancel all orders in place,
+  // fire discipline untouched) and "formation": "o" (formation popup).
 
   "ui": {
     "click_pick_radius_px": 48.0,   // screen-space click tolerance for units

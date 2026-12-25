@@ -224,14 +224,64 @@ own setting (e.g. `battle.kite_on_volley`) plus stand-off retargeting in
 `Unit._process`, and should probably only apply to types with a speed advantage
 over their threat class.
 
+## Phase 9 (shipped): more units, snipe mode, selection-scoped toggles, squads
+
+The "more units" update plus three bonus command features. Suite: **154
+checks, all passing** (`TW_SELFTEST=1`; runs are deterministic again — the
+ammo/snipe firing tests now pin their target explicitly instead of racing the
+grid rebuild).
+
+- **Two new unit types** in `data/units.json`: **Javelins** (ranged throwers,
+  16 ammo, x1.5 vs pikes) and **Axemen** (heavy melee, x1.25 vs pikes). Spawn
+  keys now cover 7 types (`input.spawn_count: 7`). Optional per-type
+  `default_volley` / `default_snipe` fields override the battle-wide defaults
+  for newly spawned units.
+- **Snipe mode.** Per-unit `snipe_mode`: a sniping ranged unit holds its fire
+  completely until it is given an explicit attack order (then it fires once).
+  "Fire-at-will" is the inverse of the old Phase 8 toggle's meaning — the pane
+  now has two selection-scoped toggles: `Ranged orders: VOLLEY/CHARGE` and
+  `Snipe: AT WILL/SNIPE`.
+- **Selection-scoped toggles.** One press flips only the current selection;
+  with nothing selected it flips the battle-wide default used for new spawns
+  (`battle.default_snipe`, `battle.ranged_order_mode`). Mixed selections are
+  unified to the configured defaults (`battle.mixed_ranged_default` =
+  "volley", `battle.mixed_snipe_default` = "snipe"). `Settings.getb()` added.
+- **Squads.** A new command level between groups and single units: a unit
+  belongs to at most one squad; selecting any member selects all members; the
+  pane shows one summary row per squad (member count, HP%, volley/snipe state
+  tags) that commands the squad as one unit. Right-clicking a unit row opens
+  its membership menu (join / leave / "new squad from selection"); right-clicking
+  a squad row opens the full member manager with a Disband item. Squads move
+  and attack as single entities; dead members are pruned automatically.
+- **Halt command (`H`).** Cancels every active order for the selection — move
+  and attack alike — and deliberately leaves volley/snipe fire discipline
+  untouched (`Unit.command_halt()`).
+- **Line-formation orders (long right-drag).** Dragging the right button more
+  than `ui.line_drag_min_px` (default 48) now forms the selection up ALONG the
+  dragged line instead of converging on a point; when the line runs out of room
+  the formation wraps onto parallel lines behind it. Squads are placed as rigid
+  blocks and **remember the shape**: later plain move orders reproduce it, while
+  attack orders make them forget it so units can reposition to fight
+  (`squad_shapes`, forgotten in `_issue_orders_to`'s attack branch and on
+  disband). The drag preview shows the exact layout the release will order.
+- **Formation commands (`O`).** A popup menu (Default block / Line / Column /
+  Square / Circle / Spread out) forms the current selection; squads remember the
+  resulting shape like above. Stat-affecting formations are deferred until the
+  bigger battle overhaul.
+- **Latent parallel-sim bug fixed.** Worker snapshots contain living units
+  only, but slots were indexed from `_all_units` (which still holds units whose
+  death tween is pending), so any death mid-battle could read out of bounds.
+  Slots now map back through reference arrays (`_par_src` / `_par_slot_of`).
+- **Godot 4.8 port verified** earlier this session: 112-check suite x2, editor
+  open/close, `bench_sim.gd` (grid 3x faster than brute force at 648 units,
+  parallel path 0 mismatches). `config/features` bumped to 4.8.
+
 ## Session handoff (pick this up next)
 
-State: `main` = `06ab1f9`; work branch `phase7-input-settings` = `5859499`
-(Phases 7, 7.1 and 8 plus docs). **Not merged — deliberately left for a manual
-merge.** No PR has been opened. Everything on the branch is user-verified as
-working: settings-driven camera bindings (WASD/Z/X/Q/E/R/F + middle-drag orbit +
-wheel, all composable), the top-right unit panel, order arrows, ranged range
-bands, ammunition counts and the Ranged orders VOLLEY/CHARGE toggle.
+State: single clean `main` on GitHub — the `phase7-input-settings` branch was
+fully merged into local `main` and deleted (remote + local); `190f8e4` bumped
+the project to Godot 4.8 and `7acac39`+ shipped Phase 9 and the bonus features.
+Everything is covered by the 154-check headless suite.
 
 Next, in rough order of value:
 
@@ -247,8 +297,7 @@ Next, in rough order of value:
 4. **RMB-drag to extend a friendly line**, then **special abilities** as buttons
    under each unit-panel row.
 
-Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 112-check
-suite (run it twice — one check was flaky until the target-rescan fix),
-`TW_MARKER_SHOT=1` screenshots both order-marker states, `TW_DRAGTEST=1` does the
-drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
+Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 154-check
+suite (deterministic across repeated runs), `TW_MARKER_SHOT=1` screenshots both
+order-marker states, `TW_DRAGTEST=1` does the drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
 found" for scripts that use the autoload; it is not a real error.

@@ -87,6 +87,9 @@ var _speed_lbl: Label
 var _rmb_dragging := false
 var _last_mouse_pos := Vector2.ZERO
 var _preview_root: Node2D
+# Ground point where the current right-drag started; a long right-drag becomes
+# a LINE order (units form up along the dragged line) instead of a move order.
+var _line_start := Vector3.ZERO
 # Right button doubles as the camera-pan button when settings say so; then a
 # right-drag pans instead of issuing an order.
 var _right_is_pan_button := false
@@ -112,7 +115,14 @@ var default_snipe := false # battle-wide default snipe mode for new units
 var _ui_layer: CanvasLayer # popup menus live here (screen-space coordinates)
 var _popup_menu = null # currently open membership popup (or null)
 var _popup_units: Array = [] # unit/squad-id entries backing the open popup
+var _popup_mode := "" # "" = membership popup; "formation" = formation menu
 var _popup_reposition := Rect2i() # where to (re-)open the membership popup
+
+# Squad shape memory (Phase 9 bonus): sid -> {unit: offset-from-squad-anchor}.
+# A squad remembers the shape a line-formation order put it in and keeps that
+# shape on later plain move orders; an attack order makes it forget (so its
+# units can reposition freely to fight).
+var squad_shapes := {}
 var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
@@ -320,8 +330,9 @@ func _build_ui() -> void:
 	help.add_theme_font_size_override("font_size", 13)
 	help.modulate = Color(1, 1, 1, 0.75)
 	help.text = "LMB: select   Drag LMB: box select   Tab: all\n" \
-		+ "Drag RMB: move order (formation preview)\n" \
+		+ "RMB drag: move   long RMB drag: line up along it\n" \
 		+ "Click RMB on enemy: attack order   Esc: deselect\n" \
+		+ "H: halt selection   O: formations menu\n" \
 		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
 		+ "Shift+1-7: spawn unit   F12: screenshot\n" \
 		+ "Space: pause   , / .: battle speed -/+\n" \
@@ -642,6 +653,10 @@ func _handle_key(event: InputEventKey) -> void:
 		_change_speed(speed_step)
 	elif Settings.command_matches(event, str(commands.get("select_all", "tab"))):
 		_select_all()
+	elif Settings.command_matches(event, str(commands.get("halt", "h"))):
+		_halt_selected()
+	elif Settings.command_matches(event, str(commands.get("formation", "o"))):
+		_open_formation_popup()
 	elif Settings.command_matches(event, str(commands.get("deselect", "escape"))):
 		if _popup_menu != null and is_instance_valid(_popup_menu) \
 				and (_popup_menu as PopupMenu).visible:
@@ -706,6 +721,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
 			_drag_start = mb.position
 			_rmb_dragging = true
+			_line_start = _ground_point_from_screen(mb.position)
 			_update_order_preview()
 		elif not mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and _rmb_dragging:
 			_rmb_dragging = false
@@ -715,7 +731,15 @@ func _unhandled_input(event: InputEvent) -> void:
 			var was_pan := _right_is_pan_button \
 					and mb.position.distance_to(_drag_start) > drag_click_threshold_px
 			if selection.size() > 0 and not was_pan:
-				_issue_move_order(mb.position)
+				# A long right-drag is a LINE order: the selection forms up along
+				# the dragged line instead of converging on a single point.
+				var line_min_px := Settings.getf("ui.line_drag_min_px", 48.0)
+				if mb.position.distance_to(_drag_start) > line_min_px \
+						and selection.size() > 1:
+					_issue_line_order(_line_start,
+							_ground_point_from_screen(mb.position))
+				else:
+					_issue_move_order(mb.position)
 
 	elif event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
@@ -911,6 +935,7 @@ func _disband_squad(sid: int) -> void:
 		if is_instance_valid(u):
 			u.squad_id = -1
 	squads.erase(sid)
+	squad_shapes.erase(sid)
 
 func _prune_squads() -> void:
 	for sid in squads.keys():
@@ -921,8 +946,17 @@ func _prune_squads() -> void:
 				keep.append(u)
 		if keep.is_empty():
 			squads.erase(sid)
+			squad_shapes.erase(sid)
 		elif keep.size() != g.size():
 			squads[sid] = keep
+		# Drop remembered-shape entries for members that died.
+		if squad_shapes.has(sid):
+			var sh: Dictionary = squad_shapes[sid]
+			for u in sh.keys():
+				if not is_instance_valid(u) or u.dead:
+					sh.erase(u)
+			if sh.is_empty():
+				squad_shapes.erase(sid)
 
 # Squads act as a single unit on the map: selecting any member (click or box)
 # pulls the whole squad into the selection.
@@ -1200,6 +1234,7 @@ func _close_popup() -> void:
 		_popup_menu.queue_free()
 	_popup_menu = null
 	_popup_units.clear()
+	_popup_mode = ""
 
 # Right-click on ANY unit row opens the membership menu for it; right-click on
 # a squad row opens that squad's full member manager.
@@ -1520,15 +1555,30 @@ func _issue_orders_to(point: Vector3) -> void:
 				# according to the unit's OWN per-unit mode (Phase 9: set by the
 				# pane toggles per unit / per selection / per squad).
 				u.command_attack(target, bool(u.volley_mode))
+		# Attack orders make squads forget their remembered shape so its units
+		# can reposition freely to fight (the shape returns on the next
+		# line-formation order).
+		for u in selection:
+			if _alive(u) and int(u.squad_id) >= 0:
+				squad_shapes.erase(int(u.squad_id))
 		return
 
 	# Arrange selected units in a grid around the click point so they don't stack.
+	# Squads that remember a shape keep it: every member moves to its saved
+	# offset from the destination, preserving the formation they were given.
 	var slots := _formation_slots(point)
 	var idx := 0
 	for u in selection:
 		if not _alive(u):
 			continue
-		u.command_move(point, slots[idx] - point)
+		var off: Vector3 = slots[idx] - point
+		if int(u.squad_id) >= 0 and squad_shapes.has(int(u.squad_id)):
+			var saved: Dictionary = squad_shapes[int(u.squad_id)]
+			if saved.has(u):
+				off = saved[u]
+			else:
+				squad_shapes.erase(int(u.squad_id)) # shape lost members: forget it
+		u.command_move(point, off)
 		idx += 1
 
 
@@ -1554,6 +1604,291 @@ func _formation_slots(origin: Vector3) -> Array:
 	return slots
 
 
+# --- Line-formation orders (long right-drag) -------------------------------
+#
+# A long right-drag draws a line; on release the selection forms up ALONG that
+# line (multiple parallel lines when space runs out). Squads keep their shape:
+# each squad is placed as one rigid block at its own anchor and the block's
+# member offsets are remembered in `squad_shapes`, so later plain move orders
+# reproduce the same shape. Attack orders forget it (see _issue_orders_to).
+
+func _halt_selected() -> void:
+	var n := 0
+	for u in selection:
+		if _alive(u):
+			u.command_halt()
+			n += 1
+	_status_label.text = ("Halt: %d unit(s) stopping in place" % n) \
+			if n > 0 else "Nothing selected to halt"
+
+
+# Split the current selection into movable entries, in selection order:
+# consecutive members of the same squad form one rigid entry; lone units
+# (squad_id < 0) are single-unit entries.
+func _order_entries() -> Array:
+	var entries: Array = []
+	for u in selection:
+		if not _alive(u):
+			continue
+		var sid := int(u.squad_id)
+		if sid >= 0 and not entries.is_empty():
+			var last: Dictionary = entries[entries.size() - 1]
+			if int(last["squad"]) == sid:
+				(last["units"] as Array).append(u)
+				continue
+		entries.append({"squad": sid, "units": [u]})
+	return entries
+
+
+# Centered grid of k offsets (the default squad block shape), spaced by s.
+func _block_offsets(k: int, s: float) -> Array:
+	var cols := maxi(1, int(ceil(sqrt(float(k)))))
+	var rows := int(ceil(float(k) / float(cols)))
+	var offs: Array = []
+	var idx := 0
+	for r in rows:
+		for c in cols:
+			if idx >= k:
+				break
+			offs.append(Vector3(
+				(float(c) - float(cols - 1) * 0.5) * s, 0.0,
+				(float(r) - float(rows - 1) * 0.5) * s))
+			idx += 1
+	return offs
+
+
+# How many line slots an entry occupies.
+func _entry_slot_count(e: Dictionary) -> int:
+	var k := (e["units"] as Array).size()
+	if int(e["squad"]) < 0:
+		return 1
+	# A squad block is about ceil(sqrt(k)) units wide; +1 keeps a gap to the
+	# next entry on the line.
+	return maxi(2, int(ceil(sqrt(float(k)))) + 1)
+
+
+# Place one entry at its line anchor. issue=false collects the per-unit target
+# positions into `out` instead of issuing orders (the drag preview uses this so
+# it always matches what the release would actually order).
+func _place_line_entry(e: Dictionary, anchor: Vector3, issue: bool,
+		out: Array) -> void:
+	var units: Array = e["units"]
+	var sid := int(e["squad"])
+	if sid < 0 or units.size() == 1:
+		for u in units:
+			out.append(anchor)
+			if issue:
+				u.command_move(anchor, Vector3.ZERO)
+		return
+	# Squad entry: a rigid block around the anchor. Reuse a remembered shape
+	# when every member still has one; otherwise fall back to the default block
+	# and remember THAT as the squad's new shape.
+	var offs: Array = []
+	if squad_shapes.has(sid):
+		var saved: Dictionary = squad_shapes[sid]
+		var complete := saved.size() == units.size()
+		for u in units:
+			if complete and not saved.has(u):
+				complete = false
+		if complete:
+			for u in units:
+				offs.append(saved[u])
+	if offs.is_empty():
+		offs = _block_offsets(units.size(), formation_spacing)
+	var new_shape := {}
+	for i in units.size():
+		var off: Vector3 = offs[i]
+		new_shape[units[i]] = off
+		out.append(anchor + off)
+		if issue:
+			units[i].command_move(anchor + off, Vector3.ZERO)
+	squad_shapes[sid] = new_shape
+
+
+# Shared layout: place every selected entry along the a->b line, wrapping to a
+# new parallel line when the current one runs out of room ("multiple lines may
+# form if space is cramped"). Squads stay rigid blocks and remember their shape.
+func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> void:
+	out.clear()
+	var entries := _order_entries()
+	if entries.is_empty():
+		return
+	var dir := b - a
+	dir.y = 0.0
+	if dir.length() < 1.5:
+		# Degenerate "line": just converge on the point.
+		for e in entries:
+			for u in e["units"]:
+				out.append(b)
+				if issue:
+					u.command_move(b, Vector3.ZERO)
+		return
+	dir = dir.normalized()
+	var side := Vector3(-dir.z, 0.0, dir.x) # left-hand perpendicular
+	var s := formation_spacing
+	var bound := GameWorld.map_half - 4.0
+	var cap := int(floor(dir.length() / maxf(s, 0.5))) + 1
+	var row := 0
+	var col := 0
+	for e in entries:
+		var need := _entry_slot_count(e)
+		if col + need > cap:
+			row += 1
+			col = 0
+		var anchor := a + side * (s * float(row)) \
+				+ dir * ((float(col) + float(need) * 0.5) * s)
+		anchor.x = clampf(anchor.x, -bound, bound)
+		anchor.z = clampf(anchor.z, -bound, bound)
+		col += need
+		_place_line_entry(e, anchor, issue, out)
+
+
+func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
+	var out: Array = []
+	_line_place_entries(a, b, false, out)
+	return out
+
+
+func _issue_line_order(a: Vector3, b: Vector3) -> void:
+	var out: Array = []
+	_line_place_entries(a, b, true, out)
+	_status_label.text = "Line up: %d unit(s) forming along the dragged line" \
+			% out.size()
+
+
+# --- Formation commands (O key popup) ---------------------------------------
+
+const FORMATION_POPUP_NAME := "FormationMenu"
+const FORMATION_KINDS := ["default", "line", "column", "square", "circle", "spread"]
+
+
+func _open_formation_popup() -> void:
+	if selection.is_empty():
+		_status_label.text = "Nothing selected — select units first (LMB)"
+		return
+	var menu := _new_popup(FORMATION_POPUP_NAME)
+	_popup_mode = "formation"
+	for i in FORMATION_KINDS.size():
+		menu.add_item(FORMATION_KINDS[i].capitalize(), i)
+	menu.id_pressed.connect(_on_formation_item)
+	var pos := _last_mouse_pos
+	if pos == Vector2.ZERO:
+		pos = Vector2(60.0, 60.0)
+	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(190, 220))
+	menu.popup(_popup_reposition)
+
+
+func _on_formation_item(idx: int) -> void:
+	var kind := "default"
+	if idx >= 0 and idx < FORMATION_KINDS.size():
+		kind = str(FORMATION_KINDS[idx])
+	_apply_formation(kind)
+	_close_popup()
+
+
+func _apply_formation(kind: String) -> void:
+	var alive: Array = []
+	for u in selection:
+		if _alive(u):
+			alive.append(u)
+	if alive.is_empty():
+		return
+	var center := Vector3.ZERO
+	for u in alive:
+		center += u.global_position
+	center /= float(alive.size())
+	center.y = 0.0
+	# Line/column formations face away from the camera (same convention as
+	# spawning), so "forward" is the on-screen up direction.
+	var cam := get_viewport().get_camera_3d()
+	var fwd := Vector3(0.0, 0.0, -1.0)
+	if cam != null:
+		fwd = -cam.global_basis.z
+		fwd.y = 0.0
+		if fwd.length_squared() < 0.01:
+			fwd = Vector3(0.0, 0.0, -1.0)
+		fwd = fwd.normalized()
+	var side := Vector3(-fwd.z, 0.0, fwd.x)
+	var s := formation_spacing
+	var n := alive.size()
+	var rels: Array = []
+	match kind:
+		"line", "column":
+			var along := fwd if kind == "line" else side
+			var cap := maxi(12, int((GameWorld.map_half * 2.0 - 8.0)
+					/ maxf(s, 0.5)))
+			var first_row_len := mini(n, cap)
+			for i in n:
+				var row := int(float(i) / float(cap))
+				var col := int(fmod(float(i), float(cap))) \
+						- int(float(first_row_len - 1) * 0.5)
+				rels.append(along * (float(col) * s) + side * (float(row) * s))
+		"square":
+			var cols := maxi(1, int(ceil(sqrt(float(n)))))
+			var rows2 := int(ceil(float(n) / float(cols)))
+			for i in n:
+				var col2 := int(fmod(float(i), float(cols))) \
+						- int(float(cols - 1) * 0.5)
+				var row2 := int(float(i) / float(cols)) \
+						- int(float(rows2 - 1) * 0.5)
+				rels.append(Vector3(float(col2) * s, 0.0, float(row2) * s))
+		"circle":
+			var radius := maxf(s * 0.75, float(n) * s / (2.0 * PI))
+			for i in n:
+				var ang := TAU * float(i) / float(n)
+				rels.append(Vector3(cos(ang) * radius, 0.0, sin(ang) * radius))
+		"spread":
+			for i in n:
+				var rel: Vector3 = (alive[i].global_position - center)
+				rel.y = 0.0
+				if rel.length() < s * 0.5:
+					# Stacked units get a deterministic outward nudge.
+					var ang2 := TAU * float(i) / 3.0
+					rel = Vector3(cos(ang2), 0.0, sin(ang2)) * (s * 0.75)
+				else:
+					rel *= 1.6
+				rels.append(rel)
+		_:
+			var cols3 := maxi(1, int(ceil(sqrt(float(n)))))
+			var rows3 := int(ceil(float(n) / float(cols3)))
+			for i in n:
+				var col3 := int(fmod(float(i), float(cols3))) \
+						- int(float(cols3 - 1) * 0.5)
+				var row3 := int(float(i) / float(cols3)) \
+						- int(float(rows3 - 1) * 0.5)
+				rels.append(Vector3(float(col3) * s, 0.0, float(row3) * s))
+	var bound := GameWorld.map_half - 4.0
+	var targets: Array = []
+	for i in n:
+		var t: Vector3 = center + rels[i]
+		t.x = clampf(t.x, -bound, bound)
+		t.z = clampf(t.z, -bound, bound)
+		targets.append(t)
+		alive[i].command_move(alive[i].global_position,
+				t - alive[i].global_position)
+	# Squads remember the shape they were just formed into (same mechanism as
+	# line orders): later move orders keep it, attack orders drop it.
+	var groups := {}
+	for i in n:
+		var sid := int(alive[i].squad_id)
+		if sid < 0:
+			continue
+		if not groups.has(sid):
+			groups[sid] = []
+		(groups[sid] as Array).append([alive[i], targets[i]])
+	for sid in groups.keys():
+		var pairs_: Array = groups[sid]
+		var anchor := Vector3.ZERO
+		for p in pairs_:
+			anchor += p[1]
+		anchor /= float(pairs_.size())
+		var shape := {}
+		for p in pairs_:
+			shape[p[0]] = p[1] - anchor
+		squad_shapes[sid] = shape
+	_status_label.text = "Formation: %s (%d units)" % [kind.capitalize(), n]
+
+
 func _update_order_preview() -> void:
 	_clear_order_preview()
 	if not _rmb_dragging or selection.is_empty():
@@ -1569,7 +1904,22 @@ func _update_order_preview() -> void:
 	point.z = clampf(point.z, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
 	var over_enemy := _enemy_near(point, 4.0) != null
 	var col := Color(1.0, 0.45, 0.45, 0.9) if over_enemy else Color(0.6, 1.0, 0.7, 0.9)
-	for slot: Vector3 in _formation_slots(point):
+	# A long right-drag previews a LINE formation along the dragged line;
+	# anything shorter previews the normal grid around the destination.
+	var line_min_px := Settings.getf("ui.line_drag_min_px", 48.0)
+	var slots: Array
+	if selection.size() > 1 \
+			and _last_mouse_pos.distance_to(_drag_start) > line_min_px:
+		var pline := Line2D.new()
+		pline.width = 3.0
+		pline.default_color = col
+		pline.add_point(cam.unproject_position(_line_start))
+		pline.add_point(cam.unproject_position(point))
+		_preview_root.add_child(pline)
+		slots = _line_preview_slots(_line_start, point)
+	else:
+		slots = _formation_slots(point)
+	for slot: Vector3 in slots:
 		var line := Line2D.new()
 		line.width = 2.0
 		line.default_color = col

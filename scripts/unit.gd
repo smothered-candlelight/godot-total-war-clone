@@ -155,6 +155,15 @@ func command_attack(target, p_ranged: bool = false) -> void:
 	order_ranged = p_ranged and bool(UnitData.get_data(type_id)["ranged"])
 
 
+# Halt: cancel every active order and stand put. Deliberately does NOT touch
+# volley_mode / snipe_mode - a halt stops movement, not fire discipline.
+func command_halt() -> void:
+	has_move_order = false
+	target_pos = global_position
+	attack_target = null
+	order_ranged = false
+
+
 # Battle speed / pause control (item: battle speed bar). The manager owns the
 # authoritative speed; units simply scale their simulated delta by it.
 func _sim_scale() -> float:
