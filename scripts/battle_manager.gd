@@ -24,6 +24,13 @@ var spawn_types: Array = ["archer", "sword", "spear", "pike", "cavalry"]
 # 1-9 recalls a group, Ctrl+1-9 assigns/ungroups the current selection.
 var unit_groups := {}
 
+# Squads (Phase 9): squad number -> Array of Unit. Unlike groups, a unit
+# belongs to AT MOST ONE squad, and a squad is commanded as a single unit on
+# the map (clicking any member selects all members) and shown as one summary
+# row in the pane. Membership is managed from popup menus (right-click a row).
+var squads := {}
+var _squad_counter := 0
+
 # --- Simulation performance (MD-inspired) ---------------------------------
 # A linked-cell grid (scripts/sim_grid.gd) replaces per-unit O(n^2) scans
 # with local cutoff-radius queries. The grid is rebuilt on an interval, not
@@ -42,6 +49,13 @@ var par_min_units := 40 # below this size, direct grid queries are cheaper
 var _par_running := false
 var _par_flags: Array = [] # SimFlag refs, one per worker chunk
 var _par_out := PackedInt32Array()
+# Parallel-scan snapshots contain LIVING units only, so the workers' slots do
+# not line up with _all_units indices once anything has died (dead units are
+# freed after their death tween and filtered out of _all_units). _par_src holds
+# direct unit REFERENCES per slot (immune to index drift); _par_slot_of maps
+# sim_index -> slot for staggered single-unit queries.
+var _par_src: Array = []
+var _par_slot_of := {}
 var _par_timer := 0.0
 var par_applies := 0 # completed parallel passes (bench/self-test hook)
 
@@ -92,18 +106,30 @@ var _pane: VBoxContainer
 var _pane_panel: PanelContainer
 var _markers = null # OrderMarkers: order arrows + range rings
 var _ranged_toggle: Button # permanent pane control: melee charge vs volley
-var ranged_order_mode := "range" # what a right-click attack order means
+var _snipe_toggle: Button # permanent pane control: fire at will vs snipe
+var ranged_order_mode := "range" # battle-wide default order mode for new units
+var default_snipe := false # battle-wide default snipe mode for new units
+var _ui_layer: CanvasLayer # popup menus live here (screen-space coordinates)
+var _popup_menu = null # currently open membership popup (or null)
+var _popup_units: Array = [] # unit/squad-id entries backing the open popup
+var _popup_reposition := Rect2i() # where to (re-)open the membership popup
 var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
 var formation_spacing := 3.5
 const PANE_TITLE_NAME := "PaneTitle"
 const PANE_TOGGLE_NAME := "RangedOrderToggle"
+const PANE_SNIPE_TOGGLE_NAME := "SnipeToggle"
+# Popup-menu item ids that are not row indices.
+const SQUAD_MENU_DISBAND_ID := 900001
+const UNIT_MENU_NEW_SQUAD_ID := 900101
+const POPUP_CLOSE_ID := 900201
 
 # Pane visuals: selected rows get a filled accent background, a bright border
 # and white text (the old "slightly darker text" cue was nearly invisible).
 const PANE_SELECTED_PREFIX := "\u25b6 " # ▶
 const PANE_GROUP_COLOR := Color(0.55, 0.75, 1.0)
+const PANE_SQUAD_COLOR := Color(0.95, 0.8, 0.4)
 const PANE_PLAIN_TEXT := Color(0.86, 0.88, 0.92)
 
 
@@ -152,6 +178,7 @@ func _load_settings() -> void:
 	formation_spacing = maxf(Settings.getf("ui.formation_spacing", formation_spacing), 0.5)
 	var rom := str(Settings.gets("battle.ranged_order_mode", "range")).to_lower()
 	ranged_order_mode = "melee" if rom == "melee" else "range"
+	default_snipe = Settings.getb("battle.default_snipe", default_snipe)
 	_pane_refresh = maxf(Settings.getf("ui.pane_refresh", _pane_refresh), 0.05)
 	battle_speed = clampf(battle_speed, speed_min, speed_max)
 	# If the configured pan gesture uses the right button, a right-drag pans
@@ -280,6 +307,7 @@ func _debug_projection() -> void:
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
+	_ui_layer = layer
 
 	_status_label = Label.new()
 	_status_label.position = Vector2(16, 12)
@@ -291,17 +319,19 @@ func _build_ui() -> void:
 	help.position = Vector2(16, 40)
 	help.add_theme_font_size_override("font_size", 13)
 	help.modulate = Color(1, 1, 1, 0.75)
-	help.text = "LMB: select   Drag LMB: box select\n" \
+	help.text = "LMB: select   Drag LMB: box select   Tab: all\n" \
 		+ "Drag RMB: move order (formation preview)\n" \
-		+ "Click RMB on enemy: attack order   Tab: all\n" \
+		+ "Click RMB on enemy: attack order   Esc: deselect\n" \
 		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
-		+ "Shift+1-5: spawn unit   F12: screenshot\n" \
+		+ "Shift+1-7: spawn unit   F12: screenshot\n" \
 		+ "Space: pause   , / .: battle speed -/+\n" \
 		+ "Pane row: click = only this, Ctrl+click = add\n" \
+		+ "Squad row: click = whole squad\n" \
+		+ "RMB pane row: squad membership menu\n" \
 		+ "WASD: move   Z/X: height   QEF/R: rotate\n" \
 		+ "Wheel: scroll up/down   MMB-drag: orbit view\n" \
 		+ "Arrows: orders   Rings: ranged range\n" \
-		+ "Units panel: toggle volley/charge, ammo shown"
+		+ "Panel toggles act on the current selection"
 	layer.add_child(help)
 	_build_speed_bar(layer)
 
@@ -361,10 +391,11 @@ func _build_ui() -> void:
 	_pane_panel.clip_contents = true
 	var pane_title := Label.new()
 	pane_title.name = PANE_TITLE_NAME
-	pane_title.text = "Units\nrow: click = only this unit\n" \
+	pane_title.text = "Units / Squads\nrow: click = only this unit\n" \
 			+ "Ctrl+click = add to selection\n" \
+			+ "Squad row: whole squad; RMB = manage\n" \
 			+ "Groups: 1-9 recall, Ctrl+1-9 assign\n" \
-			+ "Toggle below: volley or charge"
+			+ "Toggles below act on the selection"
 	pane_title.add_theme_font_size_override("font_size", 11)
 	pane_title.add_theme_color_override("font_color", Color(0.7, 0.78, 0.9))
 	pane_body.add_child(pane_title)
@@ -378,7 +409,21 @@ func _build_ui() -> void:
 			Settings.geti("ui.pane_row_font", 12))
 	_ranged_toggle.pressed.connect(_on_ranged_toggle)
 	pane_body.add_child(_ranged_toggle)
+	# Snipe mode (Phase 9): ranged units fire only on an explicit attack order
+	# instead of firing at anything that enters weapon range. Same selection
+	# semantics as the volley/charge toggle above.
+	_snipe_toggle = Button.new()
+	_snipe_toggle.name = PANE_SNIPE_TOGGLE_NAME
+	_snipe_toggle.focus_mode = Control.FOCUS_NONE
+	_snipe_toggle.add_theme_font_size_override("font_size",
+			Settings.geti("ui.pane_row_font", 12))
+	_snipe_toggle.tooltip_text = "Ranged fire mode for the current selection:\n" \
+			+ "AT WILL = fires at anything in weapon range\n" \
+			+ "SNIPE = fires only on an explicit attack order"
+	_snipe_toggle.pressed.connect(_on_snipe_toggle)
+	pane_body.add_child(_snipe_toggle)
 	_update_ranged_toggle()
+	_update_snipe_toggle()
 	# Row list scrolls when the army outgrows the panel; the title and toggle
 	# stay pinned above it.
 	var pane_scroll := ScrollContainer.new()
@@ -536,6 +581,7 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	u.setup(type_id, team)
 	u.global_position = pos
 	u.add_to_group("units")
+	_apply_ranged_defaults(u)
 	if team == 0:
 		player_units.append(u)
 	else:
@@ -597,7 +643,11 @@ func _handle_key(event: InputEventKey) -> void:
 	elif Settings.command_matches(event, str(commands.get("select_all", "tab"))):
 		_select_all()
 	elif Settings.command_matches(event, str(commands.get("deselect", "escape"))):
-		_clear_selection()
+		if _popup_menu != null and is_instance_valid(_popup_menu) \
+				and (_popup_menu as PopupMenu).visible:
+			_close_popup() # Esc closes an open membership popup first
+		else:
+			_clear_selection()
 	elif _handle_group_key(event):
 		pass
 
@@ -637,6 +687,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		if OS.get_environment("TW_INPUT_DEBUG") != "":
 			print("[BH] mouse btn pressed=%s index=%d pos=%s" % [mb.pressed, mb.button_index, mb.position])
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			# Clicking anywhere outside an open membership popup closes it.
+			if _popup_menu != null and is_instance_valid(_popup_menu) \
+					and (_popup_menu as PopupMenu).visible:
+				_close_popup()
 			_drag_active = true
 			_drag_start = mb.position
 			_drag_end = mb.position
@@ -724,6 +778,8 @@ func _click_select(screen_pos: Vector2) -> void:
 	if best:
 		best.set_selected(true)
 		selection.append(best)
+		# Squads act as a single unit: clicking any member selects them all.
+		_select_squad_members(best)
 
 
 # Keeps the drag rectangle an axis-aligned, closed quad regardless of drag
@@ -760,6 +816,7 @@ func _box_select() -> void:
 		if rect.has_point(sp):
 			u.set_selected(true)
 			selection.append(u)
+			_select_squad_members(u)
 
 
 func _select_all() -> void:
@@ -806,6 +863,98 @@ func _select_group(n: int) -> void:
 
 
 # ---------------------------------------------------------------------------
+# Squads (Phase 9)
+# ---------------------------------------------------------------------------
+
+func _squad_alive(sid: int) -> Array:
+	var out: Array = []
+	if squads.has(sid):
+		for u in squads[sid]:
+			if _alive(u):
+				out.append(u)
+	return out
+
+func _create_squad(members: Array) -> int:
+	_squad_counter += 1
+	var sid := _squad_counter
+	squads[sid] = []
+	for m in members:
+		if _alive(m):
+			_squad_assign(sid, m)
+	return sid
+
+# Adds `u` to a squad. Single-squad rule (unlike groups): the unit is first
+# removed from whatever squad it already belonged to.
+func _squad_assign(sid: int, u) -> void:
+	if not _alive(u):
+		return
+	_squad_unassign(u)
+	if not squads.has(sid):
+		squads[sid] = []
+	var g: Array = squads[sid]
+	if not g.has(u):
+		g.append(u)
+	u.squad_id = sid
+
+func _squad_unassign(u) -> void:
+	var old := int(u.squad_id)
+	if old >= 0 and squads.has(old):
+		squads[old].erase(u)
+		if (squads[old] as Array).is_empty():
+			squads.erase(old)
+	u.squad_id = -1
+
+func _disband_squad(sid: int) -> void:
+	if not squads.has(sid):
+		return
+	for u in squads[sid]:
+		if is_instance_valid(u):
+			u.squad_id = -1
+	squads.erase(sid)
+
+func _prune_squads() -> void:
+	for sid in squads.keys():
+		var g: Array = squads[sid]
+		var keep: Array = []
+		for u in g:
+			if is_instance_valid(u) and not u.dead:
+				keep.append(u)
+		if keep.is_empty():
+			squads.erase(sid)
+		elif keep.size() != g.size():
+			squads[sid] = keep
+
+# Squads act as a single unit on the map: selecting any member (click or box)
+# pulls the whole squad into the selection.
+func _select_squad_members(u) -> void:
+	if u == null or not _alive(u) or int(u.squad_id) < 0:
+		return
+	for m in _squad_alive(int(u.squad_id)):
+		if not selection.has(m):
+			m.set_selected(true)
+			selection.append(m)
+
+# Ranged units inside the current selection. Squads are covered automatically
+# because selecting any member selects them all.
+func _selection_ranged() -> Array:
+	var out: Array = []
+	for u in selection:
+		if _alive(u) and bool(UnitData.get_data(u.type_id)["ranged"]):
+			out.append(u)
+	return out
+
+# Per-unit ranged defaults for a freshly spawned unit: the type's own
+# default_volley/default_snipe (units.json) win, otherwise the battle-wide
+# settings values.
+func _apply_ranged_defaults(u) -> void:
+	var d: Dictionary = UnitData.get_data(str(u.type_id))
+	if not bool(d.get("ranged", false)):
+		return
+	u.volley_mode = bool(d.get("default_volley", ranged_order_mode != "melee"))
+	u.snipe_mode = bool(d.get("default_snipe", default_snipe))
+
+
+# ---------------------------------------------------------------------------
 # Selection pane
 #
 # Layout rules (phase 7):
@@ -820,11 +969,25 @@ func _select_group(n: int) -> void:
 # ---------------------------------------------------------------------------
 func _pane_sections() -> Array:
 	var sections: Array = []
+	# Squad members fold into ONE summary row each, so a big battle stays
+	# navigable; they are skipped by the group/ungrouped listings below.
+	var in_squad := {} # unit instance id -> true
+	var sids: Array = squads.keys()
+	sids.sort()
+	for sid in sids:
+		var smembers: Array = _squad_alive(int(sid))
+		if smembers.is_empty():
+			continue
+		squads[int(sid)] = smembers
+		for u in smembers:
+			in_squad[u.get_instance_id()] = true
+		sections.append({"header": "Squad %d" % int(sid),
+				"squad": int(sid), "units": smembers})
 	var lowest_group := {} # unit instance id -> smallest group number it belongs to
 	for g in unit_groups:
 		var gi: int = int(g)
 		for u in unit_groups[g]:
-			if not _alive(u):
+			if not _alive(u) or in_squad.has(u.get_instance_id()):
 				continue
 			var key: int = u.get_instance_id()
 			if not lowest_group.has(key) or int(lowest_group[key]) > gi:
@@ -834,13 +997,15 @@ func _pane_sections() -> Array:
 	for g in sorted_keys:
 		var members: Array = []
 		for u in unit_groups[g]:
-			if _alive(u) and int(lowest_group.get(u.get_instance_id(), -1)) == int(g):
+			if _alive(u) and not in_squad.has(u.get_instance_id()) \
+					and int(lowest_group.get(u.get_instance_id(), -1)) == int(g):
 				members.append(u)
 		if not members.is_empty():
 			sections.append({"header": "Group %d" % int(g), "units": members})
 	var loose: Array = []
 	for u in player_units:
-		if _alive(u) and not lowest_group.has(u.get_instance_id()):
+		if _alive(u) and not lowest_group.has(u.get_instance_id()) \
+				and not in_squad.has(u.get_instance_id()):
 			loose.append(u)
 	sections.append({"header": "", "units": loose})
 	return sections
@@ -864,7 +1029,8 @@ func _refresh_pane() -> void:
 			hdr.text = "\u2014 %s \u2014" % header
 			hdr.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 			hdr.add_theme_font_size_override("font_size", 10)
-			hdr.add_theme_color_override("font_color", PANE_GROUP_COLOR)
+			hdr.add_theme_color_override("font_color",
+					PANE_SQUAD_COLOR if sec.has("squad") else PANE_GROUP_COLOR)
 			_pane.add_child(hdr)
 			var box := PanelContainer.new()
 			box.name = "GroupBox_%s" % header.validate_node_name().to_lower()
@@ -872,8 +1038,12 @@ func _refresh_pane() -> void:
 			var inner := VBoxContainer.new()
 			inner.add_theme_constant_override("separation", 1)
 			box.add_child(inner)
-			for u in sec["units"]:
-				inner.add_child(_make_row(u))
+			if sec.has("squad"):
+				# One summary row stands in for the whole squad.
+				inner.add_child(_make_squad_row(int(sec["squad"]), sec["units"]))
+			else:
+				for u in sec["units"]:
+					inner.add_child(_make_row(u))
 			_pane.add_child(box)
 		else:
 			if sections.size() > 1:
@@ -886,21 +1056,62 @@ func _refresh_pane() -> void:
 				_pane.add_child(div)
 			for u in sec["units"]:
 				_pane.add_child(_make_row(u))
-
-
-# Flips whether right-click attack orders make ranged units volley or charge.
-func _on_ranged_toggle() -> void:
-	ranged_order_mode = "melee" if ranged_order_mode == "range" else "range"
 	_update_ranged_toggle()
+	_update_snipe_toggle()
 
+
+# ---------------------------------------------------------------------------
+# Selection-scoped order toggles (Phase 9)
+#
+# Both toggles act on the CURRENT SELECTION, never globally per press:
+#   * select one unit (pane row click)            -> flips just that unit
+#   * select a group/squad/boxful of units        -> applies to them all
+#   * nothing selected                            -> flips the battle-wide
+#     default used for newly spawned units
+# When the selection is MIXED (units do not all share a value) the press does
+# not flip each unit individually — it unifies everyone to the configured
+# result: battle.mixed_ranged_default ("volley"/"charge") and
+# battle.mixed_snipe_default ("snipe"/"will") in settings.json.
+# ---------------------------------------------------------------------------
+
+# What pressing the ranged toggle would set RIGHT NOW (true => volley).
+func _ranged_will_apply() -> bool:
+	var ts := _selection_ranged()
+	if ts.is_empty():
+		# No selection: a press flips the battle-wide default, so the value
+		# it would apply is the OPPOSITE of the current default.
+		return ranged_order_mode == "melee"
+	var first := bool(ts[0].volley_mode)
+	var all_same := true
+	for t in ts:
+		if bool(t.volley_mode) != first:
+			all_same = false
+			break
+	if all_same:
+		return not first
+	return str(Settings.gets("battle.mixed_ranged_default", "volley")).to_lower() == "volley"
+
+func _on_ranged_toggle() -> void:
+	var v := _ranged_will_apply()
+	for t in _selection_ranged():
+		t.volley_mode = v
+	if _selection_ranged().is_empty():
+		# No selection: flip the battle-wide default for new units.
+		ranged_order_mode = "range" if v else "melee"
+	_update_ranged_toggle()
 
 func _update_ranged_toggle() -> void:
 	if _ranged_toggle == null:
 		return
 	# Kept short: the panel column is a fixed width, and a wide label would push
 	# the whole panel past the right edge of the screen.
-	var volley := ranged_order_mode != "melee"
+	# The label shows the CURRENT state of the selection (what its units are
+	# set to right now), not what the next press would change them to.
+	var volley := _ranged_state_now()
 	_ranged_toggle.text = ("Ranged orders: VOLLEY" if volley else "Ranged orders: CHARGE")
+	_ranged_toggle.tooltip_text = "Right-click attack orders for the current selection:\n" \
+			+ "VOLLEY = hold at weapon range and fire\n" \
+			+ "CHARGE  = close in to melee"
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.12, 0.34, 0.22, 0.9) if volley else Color(0.34, 0.2, 0.12, 0.9)
 	sb.border_color = Color(0.5, 0.8, 0.6) if volley else Color(0.8, 0.6, 0.45)
@@ -908,6 +1119,218 @@ func _update_ranged_toggle() -> void:
 	sb.set_content_margin_all(4.0)
 	_ranged_toggle.add_theme_stylebox_override("normal", sb)
 	_ranged_toggle.add_theme_color_override("font_color", Color.WHITE)
+
+# What pressing the snipe toggle would set RIGHT NOW (true => snipe mode).
+func _snipe_will_apply() -> bool:
+	var ts := _selection_ranged()
+	if ts.is_empty():
+		return not default_snipe
+	var first := bool(ts[0].snipe_mode)
+	var all_same := true
+	for t in ts:
+		if bool(t.snipe_mode) != first:
+			all_same = false
+			break
+	if all_same:
+		return not first
+	return str(Settings.gets("battle.mixed_snipe_default", "snipe")).to_lower() == "snipe"
+
+# Current snipe state for the LABEL (true => snipe). Mixed selections display
+# the configured unification target.
+func _snipe_state_now() -> bool:
+	var ts := _selection_ranged()
+	if ts.is_empty():
+		return default_snipe
+	var first := bool(ts[0].snipe_mode)
+	var mixed := false
+	for t in ts:
+		if bool(t.snipe_mode) != first:
+			mixed = true
+			break
+	if not mixed:
+		return first
+	return str(Settings.gets("battle.mixed_snipe_default", "snipe")).to_lower() == "snipe"
+
+# Current volley/charge state for the LABEL (true => volleying). Mixed
+# selections display the configured unification target.
+func _ranged_state_now() -> bool:
+	var ts := _selection_ranged()
+	if ts.is_empty():
+		return ranged_order_mode != "melee"
+	var first := bool(ts[0].volley_mode)
+	var mixed := false
+	for t in ts:
+		if bool(t.volley_mode) != first:
+			mixed = true
+			break
+	if not mixed:
+		return first
+	return str(Settings.gets("battle.mixed_ranged_default", "volley")).to_lower() == "volley"
+
+func _on_snipe_toggle() -> void:
+	var v := _snipe_will_apply()
+	for t in _selection_ranged():
+		t.snipe_mode = v
+	if _selection_ranged().is_empty():
+		default_snipe = v
+	_update_snipe_toggle()
+
+func _update_snipe_toggle() -> void:
+	if _snipe_toggle == null:
+		return
+	var snipe := _snipe_state_now()
+	_snipe_toggle.text = ("Ranged fire: SNIPE" if snipe else "Ranged fire: AT WILL")
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.14, 0.26, 0.42, 0.9) if snipe else Color(0.3, 0.24, 0.12, 0.9)
+	sb.border_color = Color(0.55, 0.75, 1.0) if snipe else Color(0.85, 0.7, 0.45)
+	sb.set_border_width_all(1)
+	sb.set_content_margin_all(4.0)
+	_snipe_toggle.add_theme_stylebox_override("normal", sb)
+	_snipe_toggle.add_theme_color_override("font_color", Color.WHITE)
+
+# ---------------------------------------------------------------------------
+# Squad membership popups (right-click a pane row)
+# ---------------------------------------------------------------------------
+
+func _close_popup() -> void:
+	if _popup_menu != null and is_instance_valid(_popup_menu):
+		# Hide IMMEDIATELY: a popup Window that is merely queued for deletion
+		# still swallows Esc (ui_cancel) before it propagates to _input().
+		_popup_menu.hide()
+		_popup_menu.queue_free()
+	_popup_menu = null
+	_popup_units.clear()
+
+# Right-click on ANY unit row opens the membership menu for it; right-click on
+# a squad row opens that squad's full member manager.
+# Connected via .bind(button): gui_input passes the event first and the bound
+# row is appended AFTER it.
+func _on_row_gui_input(event: InputEvent, row: Button) -> void:
+	var mb := event as InputEventMouseButton
+	if mb == null or not mb.pressed or mb.button_index != MOUSE_BUTTON_RIGHT:
+		return
+	get_viewport().set_input_as_handled() # never fall through to a move order
+	if row.has_meta("squad_id"):
+		_open_squad_menu(int(row.get_meta("squad_id")), mb.global_position)
+	elif row.has_meta("row_unit"):
+		var u = row.get_meta("row_unit")
+		if u != null and is_instance_valid(u):
+			_open_unit_squad_menu(u, mb.global_position)
+
+func _new_popup(menu_name: String) -> PopupMenu:
+	_close_popup()
+	var menu := PopupMenu.new()
+	menu.name = menu_name
+	# NOTE: Godot 4.x PopupMenus auto-hide when an item is selected (no
+	# hide_on_select property); the membership handler re-pops the menu to
+	# allow editing several members before dismissing it.
+	_ui_layer.add_child(menu)
+	_popup_menu = menu
+	return menu
+
+func _open_unit_squad_menu(u, pos: Vector2) -> void:
+	var menu := _new_popup("UnitMenu")
+	for sid in squads.keys():
+		if int(sid) == int(u.squad_id):
+			continue # already a member of this one
+		var idx := menu.item_count
+		_popup_units.append(int(sid))
+		menu.add_item("Join Squad %d" % int(sid), idx)
+	if int(u.squad_id) >= 0:
+		var idx := menu.item_count
+		_popup_units.append(-1) # -1 marker: leave the current squad
+		menu.add_item("Leave Squad %d" % int(u.squad_id), idx)
+	menu.add_separator()
+	# Creating from the whole selection is the common flow (select units, then
+	# right-click any of them); falls back to just this unit.
+	var live_sel: Array = []
+	for su in selection:
+		if _alive(su):
+			live_sel.append(su)
+	menu.add_item("New squad from %s" % ("selection (%d)" % live_sel.size()
+			if not live_sel.is_empty() else "this unit"), UNIT_MENU_NEW_SQUAD_ID)
+	menu.add_item("Close", POPUP_CLOSE_ID)
+	menu.id_pressed.connect(func(idx): _on_unit_menu_item(u, idx))
+	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 360))
+	menu.popup(_popup_reposition)
+
+func _on_unit_menu_item(u, idx: int) -> void:
+	if idx == POPUP_CLOSE_ID:
+		_close_popup()
+		return
+	if idx == UNIT_MENU_NEW_SQUAD_ID:
+		var members: Array = []
+		for su in selection:
+			if _alive(su):
+				members.append(su)
+		if members.is_empty() or not members.has(u):
+			members.append(u)
+		var sid := _create_squad(members)
+		_status_label.text = "Created Squad %d (%d units)" % [sid, members.size()]
+		_close_popup()
+		_refresh_pane()
+		return
+	if idx < 0 or idx >= _popup_units.size():
+		return
+	var entry := int(_popup_units[idx])
+	if entry == -1:
+		_squad_unassign(u)
+		_status_label.text = "Removed from squad"
+	else:
+		_squad_assign(entry, u)
+		_status_label.text = "Joined Squad %d" % entry
+	_close_popup()
+	_refresh_pane()
+
+func _open_squad_menu(sid: int, pos: Vector2) -> void:
+	var menu := _new_popup("SquadMenu")
+	for u in player_units:
+		if not _alive(u):
+			continue
+		var idx := menu.item_count
+		_popup_units.append(u)
+		var d: Dictionary = UnitData.get_data(u.type_id)
+		menu.add_item(str(d["display"]), idx)
+		menu.set_item_checked(idx, int(u.squad_id) == sid)
+	menu.add_separator()
+	menu.add_item("Disband Squad", SQUAD_MENU_DISBAND_ID)
+	menu.add_item("Close", POPUP_CLOSE_ID)
+	menu.id_pressed.connect(func(idx): _on_squad_menu_item(sid, idx))
+	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 360))
+	menu.popup(_popup_reposition)
+
+func _on_squad_menu_item(sid: int, idx: int) -> void:
+	if idx == POPUP_CLOSE_ID:
+		_close_popup()
+		return
+	if idx == SQUAD_MENU_DISBAND_ID:
+		_disband_squad(sid)
+		_status_label.text = "Disbanded Squad %d" % sid
+		_close_popup()
+		_refresh_pane()
+		return
+	if idx < 0 or idx >= _popup_units.size():
+		return
+	var u = _popup_units[idx]
+	if not _alive(u):
+		return
+	if int(u.squad_id) == sid:
+		_squad_unassign(u)
+		_status_label.text = "Removed from Squad %d" % sid
+	else:
+		_squad_assign(sid, u) # single-squad rule: leaves its old squad
+		_status_label.text = "Squad %d membership updated" % sid
+	# Keep the menu open for multi-editing; refresh its checkmarks in place
+	# and re-show it (4.x menus auto-hide after an item selection).
+	var menu = _popup_menu
+	if menu != null and is_instance_valid(menu):
+		for i in range(menu.item_count):
+			if i < _popup_units.size():
+				var uu = _popup_units[i]
+				if uu != null and is_instance_valid(uu):
+					menu.set_item_checked(i, int(uu.squad_id) == sid)
+		menu.popup(_popup_reposition)
+	_refresh_pane()
 
 
 func _group_box_style() -> StyleBoxFlat:
@@ -935,8 +1358,77 @@ func _make_row(u) -> Button:
 	if sel:
 		b.text = PANE_SELECTED_PREFIX + b.text
 	_apply_row_style(b, accent, font_color_for(sel), sel)
+	b.set_meta("row_unit", u)
+	b.gui_input.connect(_on_row_gui_input.bind(b))
 	b.pressed.connect(_on_pane_row.bind(u))
 	return b
+
+
+# One summary row standing in for a whole squad: name, member count, average
+# HP and the ranged orders state ([V/C/?] volley-charge, [S/W/?] snipe-will,
+# ? = mixed). Click selects every member; RMB manages membership.
+func _make_squad_row(sid: int, members: Array) -> Button:
+	var b := Button.new()
+	b.name = "SquadRow_%d" % sid
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
+	b.set_meta("squad_id", sid)
+	var hp_sum := 0.0
+	var any_ranged := false
+	var volley_base := true
+	var volley_same := true
+	var snipe_base := true
+	var snipe_same := true
+	for m in members:
+		hp_sum += clampf(float(m.hp) / float(m.max_hp), 0.0, 1.0)
+		if not bool(UnitData.get_data(m.type_id)["ranged"]):
+			continue
+		var v := bool(m.volley_mode)
+		var s := bool(m.snipe_mode)
+		if not any_ranged:
+			# The first ranged member seeds the comparison.
+			any_ranged = true
+			volley_base = v
+			snipe_base = s
+		else:
+			if volley_same and v != volley_base:
+				volley_same = false
+			if snipe_same and s != snipe_base:
+				snipe_same = false
+	var avg := int(roundf(hp_sum / maxf(float(members.size()), 1.0) * 100.0))
+	b.text = "Squad %d  (%d)  %d%%" % [sid, members.size(), avg]
+	if any_ranged:
+		var tag := ("V" if volley_base else "C") if volley_same else "?"
+		tag += "/" + (("S" if snipe_base else "W") if snipe_same else "?")
+		b.text += "  [%s]" % tag
+	var accent: Color = Color(0.6, 0.72, 0.9)
+	if not members.is_empty():
+		accent = UnitData.get_data(members[0].type_id)["color"]
+		accent.a = 1.0
+	var sel := false
+	for m in members:
+		if m.selected:
+			sel = true
+	if sel:
+		b.text = PANE_SELECTED_PREFIX + b.text
+	_apply_row_style(b, accent, font_color_for(sel), sel)
+	b.tooltip_text = ("Squad %d — click: select all members   RMB: manage members\n" \
+			+ "[V/C/?] volley-charge  [S/W/?] snipe-will  ? = mixed") % sid
+	b.gui_input.connect(_on_row_gui_input.bind(b))
+	b.pressed.connect(_on_squad_row.bind(sid))
+	return b
+
+func _on_squad_row(sid: int) -> void:
+	var members := _squad_alive(sid)
+	if members.is_empty():
+		return
+	var ctrl := _ctrl_held_at_press or Input.is_key_pressed(KEY_CTRL)
+	if not ctrl:
+		_clear_selection()
+	for m in members:
+		if not selection.has(m):
+			m.set_selected(true)
+			selection.append(m)
 
 
 static func font_color_for(selected: bool) -> Color:
@@ -982,6 +1474,8 @@ func _on_pane_row(u) -> void:
 		_clear_selection()
 		u.set_selected(true)
 		selection.append(u)
+	_update_ranged_toggle()
+	_update_snipe_toggle()
 
 
 func _clear_selection() -> void:
@@ -989,6 +1483,8 @@ func _clear_selection() -> void:
 		if is_instance_valid(u):
 			u.set_selected(false)
 	selection.clear()
+	_update_ranged_toggle()
+	_update_snipe_toggle()
 
 
 func _enemy_near(point: Vector3, radius: float):
@@ -1021,8 +1517,9 @@ func _issue_orders_to(point: Vector3) -> void:
 		for u in selection:
 			if _alive(u):
 				# Ranged types either hold at weapon range and volley, or charge,
-				# according to the mode selected in the Units panel.
-				u.command_attack(target, ranged_order_mode == "range")
+				# according to the unit's OWN per-unit mode (Phase 9: set by the
+				# pane toggles per unit / per selection / per squad).
+				u.command_attack(target, bool(u.volley_mode))
 		return
 
 	# Arrange selected units in a grid around the click point so they don't stack.
@@ -1112,6 +1609,7 @@ func _process(delta: float) -> void:
 	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
 	_all_units = _all_units.filter(func(u): return is_instance_valid(u))
+	_prune_squads()
 
 	_maintain_sim(delta)
 
@@ -1256,14 +1754,16 @@ func grid_separation_impulse(u) -> Vector3:
 # batch; otherwise answers directly from the grid (already O(n*k), but this
 # avoids thread dispatch overhead when scans are staggered).
 func scan_nearest_for(u, chase_range: float):
-	if not _par_running and u.sim_index >= 0 and u.sim_index < _par_out.size():
-		var id: int = _par_out[u.sim_index]
-		if id >= 0 and id < _all_units.size():
-			var t = _all_units[id]
-			if t != null and is_instance_valid(t) and t != u \
-					and not t.dead and t.team != u.team \
-					and u.global_position.distance_to(t.global_position) <= chase_range:
-				return t
+	if not _par_running:
+		var slot: int = _par_slot_of.get(u.sim_index, -1)
+		if slot >= 0 and slot < _par_out.size():
+			var pid: int = _par_out[slot]
+			if pid >= 0 and pid < _all_units.size():
+				var t = _all_units[pid]
+				if t != null and is_instance_valid(t) and t != u \
+						and not t.dead and t.team != u.team \
+						and u.global_position.distance_to(t.global_position) <= chase_range:
+					return t
 	if sim_grid != null and sim_grid.count > 0 and u.sim_index >= 0:
 		var id: int = sim_grid.nearest_enemy(u.global_position, u.team, chase_range)
 		if id >= 0 and id < _all_units.size():
@@ -1290,23 +1790,33 @@ func scan_nearest_for(u, chase_range: float):
 func dispatch_parallel_scan() -> void:
 	if _par_running:
 		return
-	var n := _all_units.size()
-	if n == 0:
-		return
-	_par_out.resize(n)
-	for i in n:
-		_par_out[i] = -1
+	_par_src.clear()
+	_par_slot_of.clear()
 	var p := PackedVector3Array()
 	var t := PackedInt32Array()
 	var ids := PackedInt32Array()
 	var ranges := PackedFloat32Array()
-	for u in _all_units:
-		if u.dead:
+	for iu in range(_all_units.size()):
+		var u = _all_units[iu]
+		if u == null or not is_instance_valid(u) or u.dead:
 			continue
+		# NOTE: sim_index is NOT the live array index — dead units are freed
+		# after their death tween, so entries can drop out and indices drift.
+		# That is exactly why _par_src holds references, not indices.
+		_par_src.append(u)
+		_par_slot_of[u.sim_index] = p.size()
 		p.append(u.global_position)
 		t.append(u.team)
 		ids.append(u.sim_index)
 		ranges.append(float(u.chase_range()))
+	var n := p.size()
+	if n == 0:
+		_par_src.clear()
+		_par_slot_of.clear()
+		return
+	_par_out.resize(n)
+	for i in n:
+		_par_out[i] = -1
 	var snap := SimGrid.new()
 	snap.build(p, t, ids)
 	var threads := clampi(OS.get_processor_count() - 1, 1, 4)
@@ -1326,8 +1836,12 @@ func dispatch_parallel_scan() -> void:
 # Serial apply: results land in index order so thread scheduling never
 # changes which unit fights which — deterministic behaviour.
 func _apply_parallel_results() -> void:
-	for i in min(_all_units.size(), _par_out.size()):
-		var u = _all_units[i]
+	for i in min(_par_src.size(), _par_out.size()):
+		var u = _par_src[i]
+		# The unit may have died (and been freed) between dispatch and apply;
+		# its scan result is simply dropped.
+		if u == null or not is_instance_valid(u):
+			continue
 		if u == null or not is_instance_valid(u) or u.dead:
 			continue
 		var id: int = _par_out[i]

@@ -1,6 +1,7 @@
 extends Node
 
 const UnitDataRef := preload("res://scripts/unit_data.gd")
+const SettingsRef := preload("res://scripts/settings.gd")
 
 # Phase 2 regression test: terrain data, mod overlays, groups, selection pane.
 # Launched by battle_manager when the TW_SELFTEST env var is set:
@@ -47,13 +48,16 @@ func _ready() -> void:
 		if u.type_id == "scout":
 			scout_spawned = true
 	check("modded unit auto-spawned", scout_spawned)
-	check("army scaled to 6 types (18)", mgr.player_units.size() == 18 and mgr.enemy_units.size() == 18)
+	# Army size scales with the number of loaded unit types (baseline + mods).
+	var expected_army: int = ud.TYPES.size() * mgr.units_per_column
+	check("army scaled to %d types (%d)" % [ud.TYPES.size(), expected_army],
+			mgr.player_units.size() == expected_army and mgr.enemy_units.size() == expected_army)
 
 	# --- groups ----------------------------------------------------------
 	mgr._select_all()
-	check("select all = 18", mgr.selection.size() == 18)
+	check("select all = %d" % expected_army, mgr.selection.size() == expected_army)
 	mgr._assign_group(1)
-	check("group 1 created", mgr.unit_groups.has(1) and mgr.unit_groups[1].size() == 18)
+	check("group 1 created", mgr.unit_groups.has(1) and mgr.unit_groups[1].size() == expected_army)
 	mgr._clear_selection()
 	check("deselect", mgr.selection.size() == 0)
 	mgr._select_group(1)
@@ -61,7 +65,7 @@ func _ready() -> void:
 	for u in mgr.selection:
 		if not u.selected:
 			all_sel = false
-	check("recall group 1", mgr.selection.size() == 18 and all_sel)
+	check("recall group 1", mgr.selection.size() == expected_army and all_sel)
 	mgr._assign_group(1) # same key again -> ungroup
 	check("ungrouped on repeat", not mgr.unit_groups.has(1))
 	mgr._select_group(1)
@@ -507,10 +511,15 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 8: order markers, ammunition and ranged orders ---------------
 	await _run_phase8_feature_tests(mgr, cam)
 
+	# --- Phase 9: squads, snipe mode, selection-scoped toggles --------------
+	await _run_phase9_tests(mgr, cam)
+
 	# --- Esc / group keys still work through _input ------------------------
+	await get_tree().process_frame # let any queued popup-window teardown finish
 	mgr._select_all()
 	var n_sel: int = mgr.selection.size()
 	vp.push_input(_key(KEY_ESCAPE))
+	await get_tree().process_frame
 	await get_tree().process_frame
 	check("Esc deselects", mgr.selection.size() == 0 and n_sel > 0)
 	mgr.unit_groups.clear()
@@ -634,11 +643,11 @@ func _run_phase8_feature_tests(mgr, cam) -> void:
 		shooter.global_position = foe.global_position + Vector3(5.0, 0.0, 0.0)
 		shooter.ammo_left = 1
 		shooter._attack_cd = 0.0
-		# Drop the cached target: the MD-style neighbour list can legitimately
-		# still point at a distant enemy, and a stale cache within chase range
-		# would suppress the shot for up to TARGET_REFRESH seconds of sim time.
-		shooter.cached_enemy = null
-		shooter._tgt_timer = 0.0
+		# Pin the target explicitly: the spatial grid may be one rebuild stale
+		# after the teleport below, and a stale grid query would randomly miss
+		# the foe (the grid-vs-brute-force test covers acquisition separately).
+		shooter.cached_enemy = foe
+		shooter._tgt_timer = 999.0
 		var hp_before: float = foe.hp
 		shooter._process(0.2)
 		check("firing consumes ammunition", shooter.ammo_left == 0)
@@ -684,6 +693,8 @@ func _run_phase8_feature_tests(mgr, cam) -> void:
 
 	# --- the panel toggle flips the order mode -------------------------------
 	if mgr._ranged_toggle != null:
+		# No selection: the toggle flips the battle-wide default mode.
+		mgr._clear_selection()
 		var before_mode: String = mgr.ranged_order_mode
 		var before_text: String = mgr._ranged_toggle.text
 		mgr._on_ranged_toggle()
@@ -694,6 +705,243 @@ func _run_phase8_feature_tests(mgr, cam) -> void:
 		mgr._on_ranged_toggle()
 		check("the panel toggle flips back", mgr.ranged_order_mode == before_mode)
 
+
+func _run_phase9_tests(mgr, cam) -> void:
+	# --- new unit types ----------------------------------------------------
+	check("javelin type loaded", UnitDataRef.TYPES.has("javelin"))
+	check("axemen type loaded", UnitDataRef.TYPES.has("axemen"))
+	check("javelin is a ranged type",
+			UnitDataRef.TYPES.has("javelin") and bool(UnitDataRef.get_data("javelin")["ranged"]))
+	var javelin_spawned := false
+	for u in mgr.player_units:
+		if u.type_id == "javelin":
+			javelin_spawned = true
+	check("javelins spawned in the armies", javelin_spawned)
+
+	# Find two player ranged units for the toggle/squad tests below.
+	var r1 = null
+	var r2 = null
+	for u in mgr.player_units:
+		if not is_instance_valid(u) or u.dead:
+			continue
+		if not bool(UnitDataRef.get_data(u.type_id)["ranged"]):
+			continue
+		if r1 == null:
+			r1 = u
+		elif r2 == null:
+			r2 = u
+			break
+
+	# --- snipe mode: hold fire without an order ----------------------------
+	var foe = _first_enemy(mgr)
+	if r1 != null and foe != null:
+		r1.snipe_mode = true
+		r1.ammo_left = 20
+		r1._attack_cd = 0.0
+		r1.cached_enemy = null
+		r1._tgt_timer = 0.0
+		r1.attack_target = null
+		r1.has_move_order = false
+		r1.global_position = foe.global_position + Vector3(5.0, 0.0, 0.0)
+		var hp0: float = foe.hp
+		r1._process(0.2)
+		check("a sniping unit holds its fire in weapon range",
+				foe.hp >= hp0 and r1.ammo_left == 20)
+		# The same unit fires once it is given an explicit attack order.
+		r1.command_attack(foe, bool(r1.volley_mode))
+		r1._attack_cd = 0.0
+		var hp1: float = foe.hp
+		r1._process(0.2)
+		check("a sniping unit fires on an attack order", foe.hp < hp1)
+		# Fire-at-will resumes with no order at all.
+		r1.snipe_mode = false
+		r1.attack_target = null
+		# Pin the target (same grid-staleness reason as the ammunition test).
+		r1.cached_enemy = foe
+		r1._tgt_timer = 999.0
+		r1._attack_cd = 0.0
+		var hp2: float = foe.hp
+		r1._process(0.2)
+		check("fire-at-will shoots without an order", foe.hp < hp2)
+		r1.command_move(r1.global_position + Vector3(0.0, 0.0, 30.0), Vector3.ZERO)
+
+	# --- the snipe toggle is per-unit and selection-scoped ------------------
+	if r1 != null and r2 != null:
+		r1.snipe_mode = false
+		r2.snipe_mode = false
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr._on_snipe_toggle()
+		check("snipe toggle flips only the selected unit",
+				r1.snipe_mode and not r2.snipe_mode)
+		check("snipe toggle label follows the selection",
+				mgr._snipe_toggle.text.ends_with("SNIPE"))
+		# Mixed selection: one sniping, one at will -> press unifies to the
+		# configured default (battle.mixed_snipe_default).
+		var mixed_unified: bool = \
+				str(SettingsRef.gets("battle.mixed_snipe_default", "snipe")).to_lower() == "snipe"
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		mgr._on_snipe_toggle()
+		check("mixed snipe selection unifies to the configured default",
+				r1.snipe_mode == mixed_unified and r2.snipe_mode == mixed_unified)
+		# Uniform selection: the group flips together.
+		var both := not mixed_unified
+		r1.snipe_mode = both
+		r2.snipe_mode = both
+		mgr._on_snipe_toggle()
+		check("uniform snipe selection flips together",
+				r1.snipe_mode == not both and r2.snipe_mode == not both)
+		# --- the volley toggle is per-unit and selection-scoped too ---------
+		r1.volley_mode = true
+		r2.volley_mode = false
+		var mixed_volley: bool = \
+				str(SettingsRef.gets("battle.mixed_ranged_default", "volley")).to_lower() == "volley"
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		mgr._on_ranged_toggle()
+		check("mixed volley selection unifies to the configured default",
+				r1.volley_mode == mixed_volley and r2.volley_mode == mixed_volley)
+		mgr._clear_selection()
+
+	# --- squads -------------------------------------------------------------
+	if r1 != null and r2 != null:
+		mgr.squads.clear()
+		mgr._squad_counter = 0
+		r1.squad_id = -1
+		r2.squad_id = -1
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		var sid: int = mgr._create_squad(mgr.selection.duplicate())
+		check("squad created with both members",
+				mgr.squads.has(sid) and mgr.squads[sid].size() == 2)
+		check("members carry the squad id",
+				int(r1.squad_id) == sid and int(r2.squad_id) == sid)
+		# Single-squad rule: joining another squad pulls the unit out.
+		var other_sid: int = mgr._create_squad([r1])
+		check("joining a second squad removes from the first",
+				int(r1.squad_id) == other_sid and mgr.squads[sid].size() == 1
+				and not mgr.squads[sid].has(r1))
+		mgr._disband_squad(other_sid)
+		check("disbanding clears membership", r1.squad_id == -1 or mgr.squads.has(other_sid) == false)
+
+		# Rebuild a clean two-member squad for the behaviour tests.
+		mgr.squads.clear()
+		r1.squad_id = -1
+		r2.squad_id = -1
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		sid = mgr._create_squad(mgr.selection.duplicate())
+
+		# Map selection: clicking one member selects the whole squad.
+		r1.global_position = Vector3(0.0, 0.0, -60.0)
+		r2.global_position = Vector3(3.5, 0.0, -60.0)
+		if cam != null:
+			cam.global_position = Vector3(0.0, 50.0, 60.0)
+			cam.look_at(Vector3.ZERO, Vector3.UP)
+			await get_tree().process_frame
+			var sp: Vector2 = cam.unproject_position(
+					(r1.global_position + r2.global_position) * 0.5 + Vector3(0, 1.2, 0))
+			mgr._clear_selection()
+			mgr._click_select(sp)
+			check("clicking a squad member selects the whole squad",
+					mgr.selection.size() == 2 and mgr.selection.has(r1) and mgr.selection.has(r2))
+
+		# Squad move order: both members converge on the destination.
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		mgr._issue_orders_to(Vector3(0.0, 0.0, -40.0))
+		check("a move order reaches both squad members",
+				r1.has_move_order and r2.has_move_order)
+		for i in 120:
+			r1._process(0.1)
+			r2._process(0.1)
+		check("squad members move together toward the order",
+				r1.global_position.distance_to(Vector3(0.0, 0.0, -40.0)) < 15.0
+				and r2.global_position.distance_to(Vector3(0.0, 0.0, -40.0)) < 15.0)
+
+		# Squad attack order: every member focuses the same enemy.
+		mgr._clear_selection()
+		mgr.selection.append(r1)
+		mgr.selection.append(r2)
+		r1.attack_target = null
+		r2.attack_target = null
+		if foe != null and not foe.dead:
+			mgr._issue_orders_to(foe.global_position)
+			check("an attack order focuses the whole squad",
+					r1.attack_target == foe and r2.attack_target == foe)
+		r1.attack_target = null
+		r2.attack_target = null
+
+		# Pane: the squad shows as ONE row; clicking it selects the squad.
+		mgr._refresh_pane()
+		var srow := _find_squad_row(mgr, sid)
+		check("squad row shown in the pane", srow != null)
+		if srow != null:
+			check("squad row names and counts the squad",
+					str(srow.text).contains("Squad %d" % sid) and str(srow.text).contains("(2)"))
+			mgr._clear_selection()
+			srow.pressed.emit()
+			check("squad row click selects all members",
+					mgr.selection.size() == 2 and mgr.selection.has(r1) and mgr.selection.has(r2))
+			# RMB on the squad row opens the membership popup.
+			var ev := InputEventMouseButton.new()
+			ev.button_index = MOUSE_BUTTON_RIGHT
+			ev.pressed = true
+			ev.global_position = srow.global_position + Vector2(5.0, 5.0)
+			srow.gui_input.emit(ev)
+			check("RMB on a squad row opens its membership menu",
+					mgr._popup_menu != null and str(mgr._popup_menu.name) == "SquadMenu"
+					and mgr._popup_menu.item_count >= 3)
+			# Uncheck the second member through the popup handler.
+			var idx := -1
+			for i in mgr._popup_units.size():
+				if mgr._popup_units[i] == r2:
+					idx = i
+					break
+			if idx >= 0:
+				mgr._on_squad_menu_item(sid, idx)
+			check("popup removes a member from the squad",
+					r2.squad_id == -1 and mgr.squads.has(sid) and mgr.squads[sid].size() == 1)
+			mgr._close_popup()
+			# Squad-scoped toggles: with the whole squad selected, one press
+			# flips every member together. The pane was rebuilt when the popup
+			# edited membership, so re-fetch the squad row (the old reference
+			# was freed by _refresh_pane).
+			mgr._squad_assign(sid, r2)
+			var sn0 := bool(r1.snipe_mode)
+			mgr._clear_selection()
+			var srow2 := _find_squad_row(mgr, sid)
+			if srow2 != null:
+				srow2.pressed.emit()
+			check("re-fetched squad row selects the re-formed squad",
+					mgr.selection.size() == 2)
+			mgr._on_snipe_toggle()
+			check("squad toggle flips all members together",
+					bool(r1.snipe_mode) == not sn0 and bool(r2.snipe_mode) == not sn0)
+
+		# Disbanding removes the squad row from the pane again.
+		mgr._clear_selection()
+		mgr._disband_squad(sid)
+		check("disband clears squad membership",
+				bool(not mgr.squads.has(sid)) and r1.squad_id == -1 and r2.squad_id == -1)
+		mgr._refresh_pane()
+		check("no squad row after disband", _find_squad_row(mgr, sid) == null)
+
+
+func _find_squad_row(n: Node, sid: int) -> Button:
+	for c in n.get_children():
+		if c.name == "SquadRow_%d" % sid and c is Button:
+			return c
+		var f = _find_squad_row(c, sid)
+		if f != null:
+			return f
+	return null
 
 
 func _first_ranged(mgr_node):

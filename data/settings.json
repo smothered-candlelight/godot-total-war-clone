@@ -21,7 +21,7 @@
     "group_first_key": "1",
     "group_count": 9,
     "spawn_first_key": "1",
-    "spawn_count": 5,
+    "spawn_count": 7,
     "group_assign_modifier": "ctrl",
     "spawn_modifier": "shift",
     "commands": {
@@ -73,12 +73,17 @@
       "sword",
       "spear",
       "pike",
-      "cavalry"
+      "cavalry",
+      "javelin",
+      "axemen"
     ],
     "speed_min": 0.25,
     "speed_max": 4.0,
     "speed_step": 0.25,
-    "ranged_order_mode": "range"
+    "ranged_order_mode": "range",
+    "default_snipe": false,
+    "mixed_ranged_default": "volley",
+    "mixed_snipe_default": "snipe"
   },
   "ui": {
     "click_pick_radius_px": 48.0,

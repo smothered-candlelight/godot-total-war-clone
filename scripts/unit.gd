@@ -40,8 +40,21 @@ var selected: bool = false
 # fire instead of swishing empty bows at point-blank range.
 var ammo_left: int = -1
 # Set by a "fire at range" attack order: the unit stops at its weapon range and
-# shoots instead of closing to melee. See BattleManager.ranged_order_mode.
+# shoots instead of closing to melee. Derived from volley_mode when the order
+# is issued (see BattleManager._issue_orders_to).
 var order_ranged: bool = false
+
+# Per-unit ranged orders (Phase 9). volley_mode: true = hold at weapon range
+# and fire, false = close in for melee. snipe_mode: fire ONLY on an explicit
+# attack order — a sniping unit holds its fire even inside weapon range.
+# Defaults come from the unit type's "default_volley" / "default_snipe" fields
+# in units.json, or the battle-wide settings when the type omits them.
+var volley_mode: bool = true
+var snipe_mode: bool = false
+
+# Squad membership (Phase 9): squad number, -1 = unassigned. Unlike groups,
+# a unit belongs to AT MOST ONE squad; squads are commanded as a single unit.
+var squad_id: int = -1
 
 var _attack_cd := 0.0
 var _label_timer := 0.0
@@ -68,6 +81,10 @@ func setup(p_type_id: String, p_team: int) -> void:
 	max_hp = float(data["max_hp"])
 	hp = max_hp
 	ammo_left = int(data.get("ammo", -1))
+	if data.has("default_volley"):
+		volley_mode = bool(data["default_volley"])
+	if data.has("default_snipe"):
+		snipe_mode = bool(data["default_snipe"])
 	_build_visuals(data)
 
 
@@ -167,6 +184,12 @@ func chase_range() -> float:
 
 
 func _resolve_enemy(chase_range: float):
+	# Snipe mode (Phase 9): without an explicit attack order the unit ignores
+	# everything — it holds its fire even with enemies inside weapon range and
+	# does not chase. The order itself still works via attack_target below.
+	if snipe_mode and attack_target == null:
+		return null
+
 	# A focused attack order overrides nearest-enemy targeting and lets the
 	# unit pursue its target anywhere on the field.
 	if attack_target != null:

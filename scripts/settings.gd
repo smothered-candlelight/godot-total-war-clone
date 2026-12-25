@@ -44,10 +44,22 @@ static var DATA := {
 	"battle": {
 		"units_per_column": 3,
 		"column_gap": 4.0,
-		"spawn_types": ["archer", "sword", "spear", "pike", "cavalry"],
+		"spawn_types": ["archer", "sword", "spear", "pike", "cavalry",
+				"javelin", "axemen"],
 		"speed_min": 0.25,
 		"speed_max": 4.0,
 		"speed_step": 0.25,
+		# Default ranged-order mode for newly spawned units (per-type
+		# "default_volley" in units.json wins over this).
+		"ranged_order_mode": "range",
+		# Default snipe mode for newly spawned ranged units (per-type
+		# "default_snipe" wins over this).
+		"default_snipe": false,
+		# What the panel toggles resolve a MIXED selection to: pressing the
+		# toggle on units that do not all share a value unifies them to the
+		# configured result instead of flipping each unit individually.
+		"mixed_ranged_default": "volley", # "volley" | "charge"
+		"mixed_snipe_default": "snipe",  # "snipe"  | "will"
 	},
 	"ui": {
 		"click_pick_radius_px": 48.0,
@@ -125,6 +137,22 @@ static func getf(path: String, fallback: float) -> float:
 
 static func geti(path: String, fallback: int) -> int:
 	return int(getf(path, float(fallback)))
+
+
+# Boolean lookup: accepts JSON true/false as well as 1/0 numbers.
+static func getb(path: String, fallback: bool) -> bool:
+	ensure_loaded()
+	var node = DATA
+	for part in path.split("."):
+		if node is Dictionary and (node as Dictionary).has(part):
+			node = (node as Dictionary)[part]
+		else:
+			return fallback
+	if typeof(node) == TYPE_BOOL:
+		return node
+	if typeof(node) in [TYPE_FLOAT, TYPE_INT]:
+		return float(node) > 0.5
+	return fallback
 
 
 static func gets(path: String, fallback: String) -> String:
