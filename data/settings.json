@@ -15,7 +15,9 @@
     "pan_button": "none",
     "pan_speed": 1.0,
     "min_height": 2.0,
-    "max_height": 120.0
+    "max_height": 120.0,
+    "orbit_warp_enabled": true,
+    "orbit_recenter_px": 240.0
   },
   "input": {
     "group_first_key": "1",
@@ -32,7 +34,8 @@
       "deselect": "escape",
       "halt": "h",
       "formation": "o",
-      "screenshot": "f12"
+      "screenshot": "f12",
+      "toggle_help": "f8"
     },
     "camera_bindings": {
       "camera_forward": [
@@ -85,7 +88,8 @@
     "ranged_order_mode": "range",
     "default_snipe": false,
     "mixed_ranged_default": "volley",
-    "mixed_snipe_default": "snipe"
+    "mixed_snipe_default": "snipe",
+    "separation_push": 2.5
   },
   "ui": {
     "click_pick_radius_px": 48.0,
@@ -96,7 +100,8 @@
     "pane_refresh": 0.3,
     "formation_spacing": 3.5,
     "order_preview_clamp": 46.0,
-    "pane_margin": 16.0
+    "pane_margin": 16.0,
+    "language": "en"
   },
   "markers": {
     "enabled": true,

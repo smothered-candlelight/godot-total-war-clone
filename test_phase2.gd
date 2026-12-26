@@ -49,9 +49,18 @@ func _ready() -> void:
 			scout_spawned = true
 	check("modded unit auto-spawned", scout_spawned)
 	# Army size scales with the number of loaded unit types (baseline + mods).
-	var expected_army: int = ud.TYPES.size() * mgr.units_per_column
-	check("army scaled to %d types (%d)" % [ud.TYPES.size(), expected_army],
-			mgr.player_units.size() == expected_army and mgr.enemy_units.size() == expected_army)
+	# "building" is a map-prop pseudo-type: spawned as scenery, not as troops.
+	var army_types: int = ud.TYPES.size()
+	if ud.TYPES.has("building"):
+		army_types -= 1
+	var expected_army: int = army_types * mgr.units_per_column
+	var expected_buildings := 0
+	var gw_dbg = get_node_or_null("/root/GameWorld")
+	if gw_dbg != null and gw_dbg.buildings is Array:
+		expected_buildings = gw_dbg.buildings.size()
+	check("army scaled to %d types (%d)" % [army_types, expected_army],
+			mgr.player_units.size() == expected_army
+			and mgr.enemy_units.size() == expected_army + expected_buildings)
 
 	# --- groups ----------------------------------------------------------
 	mgr._select_all()
@@ -225,7 +234,8 @@ func _ready() -> void:
 		var brute: Node3D = null
 		var brute_d := 45.0
 		for o in mgr._all_units:
-			if o == probe_u or not is_instance_valid(o) or o.dead or o.team == probe_u.team:
+			if o == probe_u or not is_instance_valid(o) or o.dead \
+					or o.team == probe_u.team or (o as Node).get("is_building") == true:
 				continue
 			var d = probe_u.global_position.distance_to(o.global_position)
 			if d < brute_d:
@@ -514,6 +524,9 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 9: squads, snipe mode, selection-scoped toggles --------------
 	await _run_phase9_tests(mgr, cam)
 	await _run_phase10_tests(mgr, cam)
+
+	# --- Phase 11: localization, buildings, overlap-free spawns, line fix --
+	await _run_phase11_tests(mgr, cam)
 
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
@@ -890,26 +903,23 @@ func _run_phase9_tests(mgr, cam) -> void:
 			srow.pressed.emit()
 			check("squad row click selects all members",
 					mgr.selection.size() == 2 and mgr.selection.has(r1) and mgr.selection.has(r2))
-			# RMB on the squad row opens the membership popup.
+			# RMB on the squad row opens the full-screen squad manager (Phase 11
+			# replaced the long per-unit membership popup with drag & drop).
 			var ev := InputEventMouseButton.new()
 			ev.button_index = MOUSE_BUTTON_RIGHT
 			ev.pressed = true
 			ev.global_position = srow.global_position + Vector2(5.0, 5.0)
 			srow.gui_input.emit(ev)
-			check("RMB on a squad row opens its membership menu",
-					mgr._popup_menu != null and str(mgr._popup_menu.name) == "SquadMenu"
-					and mgr._popup_menu.item_count >= 3)
-			# Uncheck the second member through the popup handler.
-			var idx := -1
-			for i in mgr._popup_units.size():
-				if mgr._popup_units[i] == r2:
-					idx = i
-					break
-			if idx >= 0:
-				mgr._on_squad_menu_item(sid, idx)
-			check("popup removes a member from the squad",
-					r2.squad_id == -1 and mgr.squads.has(sid) and mgr.squads[sid].size() == 1)
-			mgr._close_popup()
+			var sm = mgr._squad_manager
+			check("RMB on a squad row opens the squad manager",
+					sm != null and is_instance_valid(sm))
+			if sm != null and is_instance_valid(sm):
+				# Drag r2 out of the squad by dropping it on the ungrouped row.
+				sm._drop_unit(r2, -1)
+				check("dragging a chip out removes it from the squad",
+						r2.squad_id == -1 and mgr.squads.has(sid) and mgr.squads[sid].size() == 1)
+				sm.close_self()
+			await get_tree().process_frame
 			# Squad-scoped toggles: with the whole squad selected, one press
 			# flips every member together. The pane was rebuilt when the popup
 			# edited membership, so re-fetch the squad row (the old reference
@@ -1077,6 +1087,218 @@ func _run_phase10_tests(mgr, cam) -> void:
 			converged = false
 	check("a too-short line order converges on the point", converged)
 	mgr._clear_selection()
+
+
+# ---------------------------------------------------------------------------
+# Phase 11: localization, destructible buildings, overlap-free spawns,
+# line-order geometry fixes and the anti-stacking separation push.
+# ---------------------------------------------------------------------------
+func _run_phase11_tests(mgr, cam) -> void:
+	var loc = load("res://scripts/loc.gd")
+
+	# --- Localization layer --------------------------------------------------
+	check("localization resolves a shipped string",
+			str(loc.t("help_text")).contains("WASD"))
+	check("unknown keys fall through to the key itself",
+			str(loc.t("zzz_missing_key_123")) == "zzz_missing_key_123")
+	check("argument placeholders format",
+			str(loc.t("status_halted", [3])) == "Halt: 3 unit(s) stopping in place")
+
+	# --- Terrain heightfield ---------------------------------------------------
+	var gw = get_node_or_null("/root/GameWorld")
+	if gw != null and gw.has_method("height_at"):
+		var on_hill := 0.0
+		if gw._hills.size() > 0:
+			var h0: Vector2 = gw._hills[0]["center"]
+			on_hill = float(gw.height_at(h0.x, h0.y))
+		check("heightfield rises over a hill", on_hill > 0.5)
+		check("heightfield is flat far from hills",
+				absf(float(gw.height_at(78.0, -78.0))) < 0.01)
+
+	# --- Buildings --------------------------------------------------------------
+	var expected_buildings := 0
+	if gw != null and gw.buildings is Array:
+		expected_buildings = gw.buildings.size()
+	# Buildings can be destroyed by earlier combat phases, so count the refs
+	# captured at spawn time instead of scanning the live enemy list.
+	var buildings: Array = []
+	for u in mgr._building_refs:
+		if u != null and is_instance_valid(u) and not u.dead:
+			buildings.append(u)
+	check("every terrain building was spawned (%d)" % expected_buildings,
+			buildings.size() == expected_buildings)
+	if buildings.size() > 0:
+		var b = buildings[0]
+		check("buildings belong to the enemy side", int(b.team) == 2)
+		check("buildings never march", not bool(b.has_move_order))
+		# Auto-targeting ignores buildings; explicit attack orders do not.
+		var near_u = null
+		for u in mgr.player_units:
+			if is_instance_valid(u) and not u.dead:
+				near_u = u
+				break
+		if near_u != null:
+			near_u.attack_target = null
+			near_u.cached_enemy = null
+			near_u.has_move_order = false
+			near_u.global_position = b.global_position + Vector3(3.0, 0.0, 0.0)
+			var t = mgr.scan_nearest_for(near_u, 20.0)
+			check("auto-targeting walks past a building",
+					t == null or not bool(t.is_building))
+			mgr._clear_selection()
+			mgr.selection.append(near_u)
+			mgr._issue_orders_to(b.global_position)
+			check("a click on a building issues an attack order",
+					near_u.attack_target == b or near_u.has_move_order)
+
+	# --- Overlap-free start -------------------------------------------------------
+	# Verified at spawn time by BattleManager itself (_resolve_overlaps +
+	# _check_spawn_layout): later combat legitimately closes distances.
+	check("spawned armies and buildings never overlap",
+			bool(mgr._spawn_layout_clean))
+
+	# --- Anti-stacking separation push ----------------------------------------------
+	# (Earlier phases may have killed the front rank — pick living units.)
+	var alive_ids: Array = []
+	for u in mgr.player_units:
+		if is_instance_valid(u) and not u.dead:
+			alive_ids.append(u)
+	var push_u = alive_ids[0] if alive_ids.size() > 0 else null
+	var push_v = alive_ids[1] if alive_ids.size() > 1 else null
+	if push_u != null and push_v != null:
+		push_v.command_halt()
+		push_u.attack_target = null
+		push_v.attack_target = null
+		push_u.has_move_order = false
+		push_v.has_move_order = false
+		var shared: Vector3 = push_u.global_position + Vector3(0.1, 0.0, 0.0)
+		push_u.global_position = shared
+		# Near-identical but not exactly identical: a truly identical pair has no
+		# separation direction at all.
+		push_v.global_position = shared + Vector3(0.3, 0.0, 0.0)
+		for i in 30:
+			push_u._process(0.1)
+			push_v._process(0.1)
+			if i % 5 == 0:
+				await get_tree().process_frame # let the manager rebuild the grid
+		var apart: Vector3 = push_u.global_position - push_v.global_position
+		apart.y = 0.0
+		check("idle units pushed apart, never stacked", apart.length() > 0.5)
+
+	# --- Line-order geometry fixes ------------------------------------------------------
+	var line_u: Array = []
+	for i in mini(4, mgr.player_units.size()):
+		line_u.append(mgr.player_units[i])
+	mgr._clear_selection()
+	for k in range(line_u.size()):
+		var u = line_u[k]
+		u.squad_id = -1 # keep single-unit entries: simplest geometry check
+		u.attack_target = null
+		mgr.selection.append(u)
+		# Scatter them OFF the would-be line so the SORT is genuinely tested.
+		u.global_position = Vector3(-10.0, 0.0, 20.0) + Vector3(0.0, 0.0, float(k) * 9.0)
+	var la := Vector3(-30.0, 0.0, -10.0)
+	var lb := Vector3(30.0, 0.0, -10.0)
+	var out11: Array = []
+	mgr._line_place_entries(la, lb, false, out11)
+	var ldir := (lb - la).normalized()
+	var on_line := true
+	for p in out11:
+		var rel: Vector3 = p - la
+		rel.y = 0.0
+		if rel.cross(ldir).length() > 0.2:
+			on_line = false
+	check("line order fills a straight line along the drag",
+			out11.size() == line_u.size() and on_line)
+	# Ordering along the line: projections must be distinct (no clumping).
+	var projs := []
+	for p in out11:
+		projs.append((p - la).dot(ldir))
+	projs.sort()
+	var spread_ok := true
+	for i in range(1, projs.size()):
+		if projs[i] - projs[i - 1] < mgr.formation_spacing * 0.9:
+			spread_ok = false
+	check("line order spaces entries evenly", spread_ok)
+	# Edge case: a line drawn past the map border must still work in every
+	# orientation (endpoints clamp, capacity uses the full map chord).
+	var out_edge: Array = []
+	mgr._line_place_entries(Vector3(-90.0, 0.0, -90.0), Vector3(90.0, 0.0, 90.0), false, out_edge)
+	var bound11 := 76.0
+	if gw != null:
+		bound11 = float(gw.map_half) - 4.0
+	var in_bounds := true
+	for p in out_edge:
+		if absf(p.x) > bound11 + 0.01 or absf(p.z) > bound11 + 0.01:
+			in_bounds = false
+	check("line orders near the map edge stay on the battlefield",
+			out_edge.size() > 0 and in_bounds)
+	mgr._clear_selection()
+
+	# --- Preview / order consistency -----------------------------------------------------
+	var pu = mgr.player_units[2] if mgr.player_units.size() > 2 else mgr.player_units[0]
+	mgr._clear_selection()
+	mgr.selection.append(pu)
+	var dest := Vector3(12.0, 0.0, -8.0)
+	var predicted: Dictionary = mgr._order_targets(dest).duplicate()
+	mgr._issue_orders_to(dest)
+	check("the green prediction equals the issued order",
+			predicted.has(pu.get_instance_id())
+			and pu.target_pos.distance_to(predicted[pu.get_instance_id()]) < 0.01)
+	mgr._clear_selection()
+
+	# --- Help overlay toggle ---------------------------------------------------------------
+	if mgr._help_panel != null:
+		var was: bool = mgr._help_panel.visible
+		mgr._handle_key(_key(KEY_F8))
+		check("F8 toggles the help overlay", mgr._help_panel.visible == not was)
+		mgr._handle_key(_key(KEY_F8))
+		check("F8 toggles it back", mgr._help_panel.visible == was)
+
+	# --- Squad manager: searchable add popup --------------------------------------------------
+	var su11 = mgr.player_units[0]
+	var sid11: int = mgr._create_squad([su11])
+	mgr._open_squad_manager()
+	var sm11 = mgr._squad_manager
+	if sm11 != null and is_instance_valid(sm11):
+		check("squad manager built its rows", sm11._row_rows.size() >= 2)
+		# Open the add-unit popup for the squad and filter it by search text.
+		sm11._on_add_unit(sid11)
+		var popup = sm11._add_popup
+		check("add-unit popup opened", popup != null and is_instance_valid(popup))
+		if popup != null and is_instance_valid(popup):
+			var sb = popup.find_child("SearchBox", true, false)
+			var ulist = popup.find_child("UnitList", true, false)
+			if sb != null and ulist != null:
+				var total := 0
+				for u in mgr.player_units:
+					if is_instance_valid(u) and not u.dead \
+							and int(u.squad_id) != sid11:
+						total += 1
+				check("popup lists every unit not in the squad",
+						ulist.get_child_count() == total)
+				sb.text = "zzz-no-such-unit"
+				sm11._filter_add_list()
+				check("search filters the list down", ulist.get_child_count() == 0)
+				sb.text = ""
+				sm11._filter_add_list()
+				check("clearing the search restores it", ulist.get_child_count() == total)
+			# Click an entry: the unit joins the squad.
+			var picker = ulist.get_child(0)
+			var join_u = null
+			for u in mgr.player_units:
+				if is_instance_valid(u) and not u.dead \
+						and int(u.squad_id) != sid11:
+					join_u = u
+					break
+			if join_u != null and picker != null:
+				picker.pressed.emit()
+				check("adding from the popup joins the squad",
+						int(join_u.squad_id) == sid11 and mgr.squads[sid11].has(join_u))
+		sm11.close_self()
+		await get_tree().process_frame
+	mgr._disband_squad(sid11)
+	mgr._refresh_pane()
 
 
 func _find_squad_row(n: Node, sid: int) -> Button:

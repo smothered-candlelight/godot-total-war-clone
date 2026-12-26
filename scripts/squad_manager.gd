@@ -1,0 +1,405 @@
+class_name SquadManager
+extends Control
+
+# ---------------------------------------------------------------------------
+# Full-screen squad manager (Phase 11).
+#
+# Right-clicking a squad row used to open a PopupMenu listing EVERY unit in the
+# army — unusable once armies grew into the hundreds. This overlay replaces it:
+#   * one row per squad, each with its own "✖ Disband" and "+ Add unit" button;
+#   * every ungrouped / grouped unit appears as a draggable chip somewhere in
+#     the list — drag chips between rows (or out of a row) to reorganise squads;
+#   * "+ Add unit" opens a small searchable popup (type a few letters to filter
+#     hundreds of units) and clicking an entry moves that unit into the row;
+#   * the right-hand unit pane stays visible — the overlay is inset by its
+#     width so it never covers it.
+#
+# The manager talks back to BattleManager through `mgr` (duck-typed):
+# _squad_assign, _disband_squad, squad_shapes, refresh helpers.
+# ---------------------------------------------------------------------------
+
+const Loc := preload("res://scripts/loc.gd")
+const UnitData := preload("res://scripts/unit_data.gd")
+const Settings := preload("res://scripts/settings.gd")
+
+var mgr = null # BattleManager (set by whoever spawns this overlay)
+
+signal opened
+signal closed
+
+var _rows_vbox: VBoxContainer
+var _row_rows: Array = [] # [{ "panel": PanelContainer, "sid": int }]
+var _dragging = null # Unit currently being dragged (or null)
+var _ghost: Label # floating label following the cursor during a drag
+var _add_popup = null # Control overlay for the searchable add-unit popup
+var _add_target := -1 # squad id the open add popup belongs to (-1 = ungrouped)
+
+
+func _ready() -> void:
+	set_anchors_preset(Control.PRESET_FULL_RECT)
+	mouse_filter = Control.MOUSE_FILTER_STOP
+	_build()
+	rebuild()
+	opened.emit()
+
+
+# ---------------------------------------------------------------------------
+# UI construction
+# ---------------------------------------------------------------------------
+
+func _build() -> void:
+	var bg := ColorRect.new()
+	bg.color = Color(0.03, 0.05, 0.08, 0.92)
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(bg)
+	# Reserve the right-hand unit pane so it stays visible (Phase 11 design).
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_right", _pane_reserve())
+	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(margin)
+
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 6)
+	margin.add_child(col)
+
+	var title := Label.new()
+	title.name = "Title"
+	title.text = Loc.t("squad_manager_title")
+	title.add_theme_font_size_override("font_size", 18)
+	title.add_theme_color_override("font_color", Color(0.75, 0.85, 1.0))
+	col.add_child(title)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	col.add_child(scroll)
+	_rows_vbox = VBoxContainer.new()
+	_rows_vbox.add_theme_constant_override("separation", 8)
+	scroll.add_child(_rows_vbox)
+
+	var footer := HBoxContainer.new()
+	col.add_child(footer)
+	var close := Button.new()
+	close.name = "CloseButton"
+	close.text = Loc.t("squad_manager_close")
+	close.pressed.connect(close_self)
+	footer.add_child(close)
+
+	# Floating ghost label used while dragging a unit chip.
+	_ghost = Label.new()
+	_ghost.add_theme_font_size_override("font_size", 13)
+	_ghost.add_theme_color_override("font_color", Color(0.5, 1.0, 0.6))
+	_ghost.visible = false
+	_ghost.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_ghost)
+
+
+func _pane_reserve() -> int:
+	# Keep the right-hand unit pane visible: inset by its width plus margin.
+	return 40 + int(Settings.getf("ui.pane_width", 236))
+
+
+# ---------------------------------------------------------------------------
+# Row rebuilding — the manager reflects whatever membership the data holds, so
+# it stays correct after any drag-drop, add or disband.
+# ---------------------------------------------------------------------------
+
+func rebuild() -> void:
+	if _rows_vbox == null:
+		return
+	for c in _rows_vbox.get_children():
+		_rows_vbox.remove_child(c)
+		c.free()
+	_row_rows.clear()
+
+	if mgr == null or not is_instance_valid(mgr):
+		return
+
+	# One row per existing squad (sorted), then one "Ungrouped" row.
+	var sids: Array = mgr.squads.keys()
+	sids.sort()
+	for sid in sids:
+		var members: Array = []
+		for u in mgr.squads[sid]:
+			if u != null and is_instance_valid(u) and not u.dead:
+				members.append(u)
+		mgr.squads[int(sid)] = members
+		if members.is_empty():
+			continue
+		var row := _make_row(int(sid), members)
+		row.set_meta("sid", int(sid))
+		_row_rows.append(row)
+		_rows_vbox.add_child(row)
+
+	var ungrouped := _make_ungrouped_row()
+	ungrouped.set_meta("sid", -1)
+	_row_rows.append(ungrouped)
+	_rows_vbox.add_child(ungrouped)
+
+
+func _make_row(sid: int, members: Array) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.name = "SquadRow_%d" % sid
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.08, 0.11, 0.17, 0.95)
+	style.set_content_margin_all(6.0)
+	panel.add_theme_stylebox_override("panel", style)
+
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 6)
+	panel.add_child(h)
+
+	var lbl := Label.new()
+	lbl.name = "SquadLabel"
+	lbl.text = "Squad %d  (%d)" % [sid, members.size()] + _group_tag(members)
+	lbl.add_theme_font_size_override("font_size", 14)
+	lbl.add_theme_color_override("font_color", Color(0.85, 0.9, 1.0))
+	h.add_child(lbl)
+
+	var disband := Button.new()
+	disband.name = "DisbandButton"
+	disband.text = Loc.t("squad_manager_disband")
+	disband.pressed.connect(_on_disband.bind(sid))
+	h.add_child(disband)
+
+	var add := Button.new()
+	add.name = "AddButton"
+	add.text = Loc.t("squad_manager_add")
+	add.pressed.connect(_on_add_unit.bind(sid))
+	h.add_child(add)
+
+	for u in members:
+		h.add_child(_make_chip(u))
+	return panel
+
+
+func _make_ungrouped_row() -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.name = "UngroupedRow"
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.10, 0.09, 0.06, 0.95)
+	style.set_content_margin_all(6.0)
+	panel.add_theme_stylebox_override("panel", style)
+
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 6)
+	panel.add_child(h)
+
+	var lbl := Label.new()
+	lbl.name = "UngroupedLabel"
+	lbl.text = Loc.t("squad_manager_unassigned")
+	lbl.add_theme_font_size_override("font_size", 14)
+	lbl.add_theme_color_override("font_color", Color(1.0, 0.95, 0.7))
+	h.add_child(lbl)
+
+	var add := Button.new()
+	add.name = "AddButton"
+	add.text = Loc.t("squad_manager_add")
+	add.pressed.connect(_on_add_unit.bind(-1))
+	h.add_child(add)
+
+	for u in mgr.player_units:
+		if u == null or not is_instance_valid(u) or u.dead \
+				or int(u.squad_id) >= 0:
+			continue
+		h.add_child(_make_chip(u))
+	return panel
+
+
+func _group_tag(members: Array) -> String:
+	var gs := {}
+	for u in members:
+		for g in mgr.unit_groups:
+			if (mgr.unit_groups[g] as Array).has(u):
+				gs[int(g)] = true
+	if gs.is_empty():
+		return ""
+	var keys := gs.keys()
+	keys.sort()
+	return "  [%s]" % (str(int(keys[0])) + ("+%d" % (keys.size() - 1) if keys.size() > 1 else ""))
+
+
+func _make_chip(u) -> Button:
+	var chip := Button.new()
+	chip.name = "Chip_%d" % u.get_instance_id()
+	var d: Dictionary = UnitData.get_data(u.type_id)
+	chip.text = "%s (%d%%)" % [str(d["display"]), int(round(100.0 * u.hp / u.max_hp))]
+	chip.add_theme_font_size_override("font_size", 12)
+	chip.set_meta("chip_unit", u)
+	chip.gui_input.connect(_on_chip_input.bind(chip, u))
+	return chip
+
+
+# ---------------------------------------------------------------------------
+# Drag & drop: press a chip to pick it up, release anywhere over a row to drop.
+# ---------------------------------------------------------------------------
+
+func _on_chip_input(event: InputEvent, chip: Button, u) -> void:
+	var mb := event as InputEventMouseButton
+	if mb == null or not mb.pressed or mb.button_index != MOUSE_BUTTON_LEFT:
+		return
+	chip.accept_event()
+	mgr.get_viewport().set_input_as_handled()
+	_dragging = u
+	_ghost.text = str(chip.text)
+	_ghost.position = get_global_mouse_position() + Vector2(12, 12)
+	_ghost.visible = true
+
+
+func _gui_input(event: InputEvent) -> void:
+	if _dragging == null:
+		return
+	var mm := event as InputEventMouseMotion
+	if mm != null:
+		_ghost.global_position = get_global_mouse_position() + Vector2(12, 12)
+	elif event is InputEventMouseButton \
+			and (event as InputEventMouseButton).pressed \
+			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
+		var u = _dragging
+		_dragging = null
+		_ghost.visible = false
+		accept_event()
+		var drop = _row_under_mouse()
+		if drop != null:
+			_drop_unit(u, int(drop.get_meta("sid", -1)))
+
+
+# Returns the squad-row panel under the mouse (UngroupedRow => sid -1).
+func _row_under_mouse():
+	var pos := get_global_mouse_position()
+	for row in _row_rows:
+		if is_instance_valid(row) and row.get_global_rect().has_point(pos):
+			return row
+	return null
+
+
+func _drop_unit(u, sid: int) -> void:
+	if u == null or not is_instance_valid(u):
+		return
+	if sid >= 0:
+		if mgr.squads.has(sid):
+			mgr._squad_assign(sid, u) # pulls the unit out of its old squad too
+		else:
+			u.squad_id = sid
+			mgr.squads[sid] = [u]
+	else:
+		if int(u.squad_id) >= 0:
+			mgr._squad_unassign(u) # drop it out into the ungrouped section
+	rebuild()
+	mgr._refresh_pane()
+
+
+# ---------------------------------------------------------------------------
+# Row buttons
+# ---------------------------------------------------------------------------
+
+func _on_disband(sid: int) -> void:
+	mgr._disband_squad(sid)
+	rebuild()
+	mgr._refresh_pane()
+
+
+func _on_add_unit(sid: int) -> void:
+	if _add_popup != null and is_instance_valid(_add_popup):
+		_add_popup.queue_free()
+	_add_target = sid
+	var popup := PanelContainer.new()
+	popup.name = "AddUnitPopup"
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.05, 0.08, 0.13, 0.98)
+	style.set_content_margin_all(8.0)
+	style.set_border_width_all(2)
+	style.border_color = Color(0.4, 0.6, 0.9, 1.0)
+	popup.add_theme_stylebox_override("panel", style)
+	add_child(popup)
+	_add_popup = popup
+
+	var col := VBoxContainer.new()
+	col.custom_minimum_size = Vector2(320, 420)
+	popup.add_child(col)
+
+	var title := Label.new()
+	title.text = Loc.t("squad_manager_add_title",
+			["Ungrouped" if sid < 0 else "Squad %d" % sid])
+	title.add_theme_font_size_override("font_size", 14)
+	col.add_child(title)
+
+	var search := LineEdit.new()
+	search.name = "SearchBox"
+	search.placeholder_text = "search units…"
+	search.text_changed.connect(func(t: String): _filter_add_list())
+	col.add_child(search)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	col.add_child(scroll)
+	var list := VBoxContainer.new()
+	list.name = "UnitList"
+	scroll.add_child(list)
+
+	var close := Button.new()
+	close.text = Loc.t("squad_manager_close")
+	close.pressed.connect(func(): popup.queue_free(); _add_popup = null)
+	col.add_child(close)
+
+	popup.size = Vector2(340, 460)
+	popup.position = (size - popup.size) * 0.5
+	_filter_add_list()
+	search.grab_focus()
+
+
+func _filter_add_list() -> void:
+	if _add_popup == null or not is_instance_valid(_add_popup):
+		return
+	var list = _add_popup.find_child("UnitList", true, false)
+	if list == null:
+		return
+	var search = _add_popup.find_child("SearchBox", true, false)
+	var q := ""
+	if search != null:
+		q = str(search.text).strip_edges().to_lower()
+	for c in list.get_children():
+		list.remove_child(c)
+		c.free()
+	if mgr == null or not is_instance_valid(mgr):
+		return
+	var unit_data = UnitData
+	for u in mgr.player_units:
+		if u == null or not is_instance_valid(u) or u.dead:
+			continue
+		if _add_target >= 0 and (int(u.squad_id) == _add_target):
+			continue # already in that squad
+		var d: Dictionary = unit_data.get_data(u.type_id)
+		var name_s := str(d["display"])
+		if not q.is_empty() and not name_s.to_lower().contains(q):
+			continue
+		var b := Button.new()
+		b.text = "%s  (%d%%)" % [name_s, int(round(100.0 * u.hp / u.max_hp))]
+		b.add_theme_font_size_override("font_size", 12)
+		var uu = u
+		b.pressed.connect(func():
+				_on_add_pick(uu)
+				if _add_popup != null and is_instance_valid(_add_popup):
+					_add_popup.queue_free()
+				_add_popup = null)
+		list.add_child(b)
+
+
+func _on_add_pick(u) -> void:
+	if u == null or not is_instance_valid(u):
+		return
+	if _add_target >= 0 and mgr.squads.has(_add_target):
+		mgr._squad_assign(_add_target, u)
+	elif _add_target >= 0:
+		u.squad_id = _add_target
+		mgr.squads[_add_target] = [u]
+	else:
+		mgr._squad_unassign(u)
+	rebuild()
+	mgr._refresh_pane()
+
+
+func close_self() -> void:
+	if _add_popup != null and is_instance_valid(_add_popup):
+		_add_popup.queue_free()
+	closed.emit()
+	queue_free()

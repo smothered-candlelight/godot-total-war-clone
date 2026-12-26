@@ -276,12 +276,70 @@ grid rebuild).
   open/close, `bench_sim.gd` (grid 3x faster than brute force at 648 units,
   parallel path 0 mismatches). `config/features` bumped to 4.8.
 
+## Phase 11 (shipped): localization, 3D terrain heightfield, destructible buildings, UX fixes
+
+- **String database + language switch.** `scripts/loc.gd` (`Loc.t(key, args)`)
+  loads `data/strings.json` and deep-merges `res://mods/strings.json` on top;
+  the active table is chosen by the new `ui.language` setting (English → any
+  other shipped language is a data change only). Missing keys fall back to the
+  English table, then to the raw key; `%s`/`%d` args are formatted at the call
+  site. Help overlay, pane titles, toggle labels, every status message and the
+  squad-manager UI all read through `Loc.t` now.
+- **3D terrain heightfield.** `data/terrain.json` gained a `"hills"` list
+  (x/z/radius/height); `GameWorld.height_at(x, z)` sums smoothstep bumps and
+  the ground mesh displaces every vertex by it. `"patches"` entries may now be
+  explicit single blobs (`x`/`z`/`type`) so a map can be authored cell-by-cell
+  instead of trusting random generation — the first step toward fully
+  database-driven terrain. Units and buildings sample the heightfield every
+  frame, so troops sit on slopes.
+- **Destructible buildings.** New `"building"` unit type +
+  `scripts/building.gd`: static team-2 props with a wider collision disc
+  (`sep_radius` 2.4) that troops slide around, excluded from all auto-targeting
+  (grid scans fall through past them), never counted for victory/defeat, and
+  only engageable by explicit attack orders. Spawned from the `"buildings"`
+  list in terrain.json; HP there overrides the type default (900).
+- **Overlap-free starts.** `_resolve_overlaps()` iteratively pushes any pair
+  closer than `MIN_START_SPACING` (2.6 m) apart after spawning (buildings stay
+  put), snaps everyone onto the heightfield, and records
+  `_spawn_layout_clean` for the test suite. `Shift+N` respawn probes candidate
+  offsets so it can never drop a unit on top of another.
+- **Anti-stacking separation.** Idle units (no move order, no attack target) are
+  pushed apart directly at `battle.separation_push` m/s (default 2.5) via the
+  separation grid, so parked blobs can no longer collapse into one spot.
+- **Line-formation fixes.** Drag endpoints clamp to the map, entries sort by
+  projection along the drawn line (units fill ALONG the drag, never forming a
+  perpendicular line), capacity is measured along the full map chord so lines
+  near the border work in every orientation, and wrapped rows use precomputed
+  in-map lateral offsets. The green preview now draws exactly `_order_targets()`
+  — the same function that issues the order — fixing the misaligned prediction
+  for shape-remembering squads.
+- **Middle-drag orbit warp.** While a rotate-drag is held, the OS cursor is
+  warped back to viewport centre once it drifts past `camera.orbit_recenter_px`
+  (with echo suppression so our own warp isn't double-counted), making orbit
+  range effectively unlimited (`camera.orbit_warp_enabled`).
+- **Squad manager (RMB on a squad row).** Full-screen overlay inset by the unit
+  pane width so the right-hand column stays visible: one row per squad plus an
+  ungrouped row, each with Disband / "+ Add unit" and draggable unit chips;
+  drag a chip onto any row to reassign. "+ Add unit" opens a centred popup with
+  a search box filtering every living unit not already in the squad — usable
+  with hundreds of units. Group tags (`[G4]`) now show on squad rows in both the
+  pane and the manager so it is visible which groups squads join.
+- **Help overlay readability + F8.** The control-explanation panel got a dark
+  background (StyleBoxFlat) and a `toggle_help` command (default F8) that works
+  even after the battle ends; it is click-through (MOUSE_FILTER_IGNORE) so it
+  never eats battlefield input. Any focused LineEdit (the squad search box)
+  swallows hotkeys while typing.
+- **Suite extended to 178 checks** covering all of the above (localization
+  fallback/args, heightfield, building spawn/targeting rules, spawn overlap,
+  separation push, line-order geometry incl. the map-edge case, preview==order
+  consistency, F8 toggle, squad-manager rows + searchable add popup).
+
 ## Session handoff (pick this up next)
 
 State: single clean `main` on GitHub — the `phase7-input-settings` branch was
 fully merged into local `main` and deleted (remote + local); `190f8e4` bumped
-the project to Godot 4.8 and `7acac39`+ shipped Phase 9 and the bonus features.
-Everything is covered by the 154-check headless suite.
+the project to Godot 4.8 and `7acac39`+ shipped Phase 9, the bonus features and
+Phase 11. Everything is covered by the 178-check headless suite.
 
 Next, in rough order of value:
 
@@ -297,7 +355,7 @@ Next, in rough order of value:
 4. **RMB-drag to extend a friendly line**, then **special abilities** as buttons
    under each unit-panel row.
 
-Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 154-check
+Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 178-check
 suite (deterministic across repeated runs), `TW_MARKER_SHOT=1` screenshots both
 order-marker states, `TW_DRAGTEST=1` does the drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
 found" for scripts that use the autoload; it is not a real error.

@@ -47,6 +47,15 @@ var _pan_button_index: int = MOUSE_BUTTON_NONE
 var _pan_mod: int = 0
 var _pan_enabled := true
 var _rotate_sens := 0.2 # degrees of view rotation per pixel of drag
+
+# Orbit cursor-lock (Phase 11): while a rotate-drag is held, the OS cursor is
+# warped back to the screen centre whenever it drifts past `_orbit_recenter_px`
+# from the centre. Long orbits then never run out of mouse travel — the cursor
+# is temporarily "locked" to the middle and keeps orbiting infinitely.
+var _orbit_warp := true
+var _orbit_recenter_px := 240.0
+var _warp_echo := false # swallow the synthetic motion our own warp generates
+var _warp_echo_rel := Vector2.ZERO
 var _pitch_min_deg := -85.0
 var _pitch_max_deg := 25.0
 
@@ -82,6 +91,8 @@ func _apply_settings() -> void:
 			str(Settings.gets("camera.pan_button", "none")))
 	_pan_button_index = int(pb.get("button", MOUSE_BUTTON_NONE))
 	_pan_mod = int(pb.get("mask", 0))
+	_orbit_warp = bool(Settings.getf("camera.orbit_warp_enabled", true))
+	_orbit_recenter_px = maxf(Settings.getf("camera.orbit_recenter_px", 240.0), 32.0)
 
 
 # ---------------------------------------------------------------------------
@@ -111,8 +122,18 @@ func _unhandled_input(event: InputEvent) -> void:
 					and _drag_active and _drag_mode == "pan":
 				_end_drag()
 	elif event is InputEventMouseMotion and _drag_active:
-		# Accumulate screen-space travel; applied smoothly in _process().
-		_drag_target += event.relative
+		_feed_drag_motion(event)
+
+
+# Feed one motion's relative travel into the drag accumulator, ignoring the
+# single synthetic echo produced when we warp the cursor back to centre.
+func _feed_drag_motion(event: InputEventMouseMotion) -> void:
+	if _warp_echo and event.relative.length_squared() > 0.0 \
+			and (event.relative - _warp_echo_rel).length() < 8.0:
+		_warp_echo = false # our own warp's jump, not player motion
+		return
+	# Accumulate screen-space travel; applied smoothly in _process().
+	_drag_target += event.relative
 
 
 func _begin_drag(mode: String) -> void:
@@ -180,6 +201,7 @@ func _process(delta: float) -> void:
 	if direction.y != 0.0:
 		global_position.y += direction.y * move_speed * delta
 
+	_apply_orbit_warp()
 	_apply_drag(delta)
 	_apply_wheel(delta)
 
@@ -201,6 +223,26 @@ func _process(delta: float) -> void:
 
 	var rotation_step := deg_to_rad(rotation_speed) * delta
 	_rotate_by(rotation_amounts.x * rotation_step, rotation_amounts.y * rotation_step)
+
+
+# Temporarily lock the cursor to screen centre during a rotate-drag: whenever
+# it drifts past the recenter radius, warp it straight back so the orbit keeps
+# accumulating motion no matter how far the user sweeps.
+func _apply_orbit_warp() -> void:
+	if not _drag_active or _drag_mode != "rotate" or not _orbit_warp:
+		return
+	var vp := get_viewport()
+	if vp == null:
+		return
+	var size := vp.get_visible_rect().size
+	if size.x < 32.0 or size.y < 32.0:
+		return # headless / tiny viewports: nothing to warp
+	var center := size * 0.5
+	var cursor := DisplayServer.mouse_get_position()
+	if Vector2(cursor).distance_to(center) > _orbit_recenter_px:
+		_warp_echo = true
+		_warp_echo_rel = center - Vector2(cursor)
+		DisplayServer.warp_mouse(Vector2i(roundi(center.x), roundi(center.y)))
 
 
 func _apply_drag(delta: float) -> void:

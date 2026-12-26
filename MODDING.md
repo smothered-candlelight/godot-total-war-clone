@@ -77,6 +77,14 @@ to a generic melee squad with a warning in the console instead of crashing.
   "patches": [        // random blobs of a terrain type
     { "count": 8, "radius_min": 8.0, "radius_max": 16.0, "type": "rough" },
     { "count": 7, "radius_min": 6.0, "radius_max": 14.0, "type": "forest" }
+  ],
+
+  "hills": [          // smooth height bumps (Phase 11): real 3D elevation
+    { "x": 20.0, "z": -30.0, "radius": 18.0, "height": 4.0 }
+  ],
+
+  "buildings": [      // destructible static props (Phase 11)
+    { "x": 16.0, "z": -14.0, "hp": 900 }
   ]
 }
 ```
@@ -84,6 +92,21 @@ to a generic melee squad with a warning in the console instead of crashing.
 You can add your own terrain type (e.g. `"swamp"`), reference it from a
 patch entry, and units will automatically be slowed/speeded by it. Remove
 the `river` or `road` keys entirely to delete those features.
+
+A patch entry may also be an **explicit single patch**: give it `x`, `z` and
+`type` (optionally `radius`) instead of `count` + radius ranges, and the blob
+is placed exactly there — this lets you author a map cell-by-cell instead of
+trusting random blobs. The ground mesh is a real heightfield: every vertex is
+elevated by `GameWorld.height_at(x, z)`, which sums smoothstep hills from the
+`hills` list; units and buildings sample the same function so they sit on the
+slope instead of floating.
+
+**Buildings** are destructible team-2 scenery (`scripts/building.gd`):
+they block movement (their wider collision disc makes troops slide around
+them), are ignored by all auto-targeting, never count toward victory/defeat,
+and can only be destroyed by explicit attack orders. Their stats come from the
+`"building"` entry in `data/units.json`; per-instance HP overrides come from
+the `hp` field above.
 
 ## `data/settings.json` — gameplay, UI and input settings
 
@@ -108,6 +131,12 @@ keys are ignored with a console warning rather than a crash). A
     "drag_rotate_sensitivity": 0.2, // degrees of view rotation per pixel dragged
     "pitch_min_deg": -85.0,    // how far down the camera may tilt
     "pitch_max_deg": 25.0,     // how far up (past the horizon) it may tilt
+
+    // Phase 11: while a rotate-drag is held, the OS cursor is warped back to
+    // the screen centre once it drifts past the recenter radius, so long orbit
+    // sweeps are limited only by how far you drag, not by the screen edge.
+    "orbit_warp_enabled": true,
+    "orbit_recenter_px": 240.0,
 
     "pan_enabled": true,       // master switch for drag-panning
     "pan_button": "none",      // "none" | "middle" | "right" | "shift+middle"...
@@ -145,7 +174,9 @@ keys are ignored with a console warning rather than a crash). A
                        // A sniping ranged unit holds fire until ordered to
                        // attack explicitly.
     "mixed_ranged_default": "volley", // what a mixed-selection VOLLEY/CHARGE
-    "mixed_snipe_default": "snipe"    // toggle press unifies to
+    "mixed_snipe_default": "snipe",   // toggle press unifies to
+    "separation_push": 2.5            // m/s at which idle units shove each
+                                     // other apart so they never stack
   },
   // Note: `input.commands` also has "halt": "h" (cancel all orders in place,
   // fire discipline untouched) and "formation": "o" (formation popup).
@@ -159,7 +190,8 @@ keys are ignored with a console warning rather than a crash). A
     "pane_row_font": 12,
     "pane_refresh": 0.3,            // s between unit-panel refreshes
     "formation_spacing": 3.5,       // spacing of grid formations
-    "order_preview_clamp": 46.0     // how far an order preview may extend (m)
+    "order_preview_clamp": 46.0,    // how far an order preview may extend (m)
+    "language": "en"                // string table to use (see strings.json)
   },
 
   "markers": {                // ground overlays for the current selection
@@ -186,7 +218,8 @@ keys are ignored with a console warning rather than a crash). A
       "speed_up": "period",
       "select_all": "tab",
       "deselect": "escape",
-      "screenshot": "f12"
+      "screenshot": "f12",
+      "toggle_help": "f8"   // shows/hides the control-explanation overlay
     },
 
     // Camera keys. Each action takes a LIST of bindings (any one works), so you
@@ -222,6 +255,34 @@ Notes:
   and the wheel keeps scrolling mid-drag.
 - The unit panel lists grouped units adjacent to each other inside a bordered
   box; its width/height/font come from the `ui.*` keys above.
+
+## `data/strings.json` — localization (Phase 11)
+
+User-facing text lives in a swappable string database instead of being baked
+into scripts:
+
+```jsonc
+{
+  "en": {
+    "help_text": "WASD move ... (F8 hides this panel)",
+    "status_halted": "Halt: %d unit(s) stopping in place",
+    "...": "..."
+  }
+}
+```
+
+* `scripts/loc.gd` loads `data/strings.json`, then deep-merges
+  `res://mods/strings.json` over it (mods may add a second language or replace
+  individual keys).
+* The active language is the `ui.language` setting in `data/settings.json`
+  (`"en"`, or any other table key you ship, e.g. `"zh"`).
+* Missing translations fall back to the English table, then to the raw key —
+  a typo can never crash the UI.
+* `%s` / `%d` placeholders are formatted with the arguments passed at the call
+  site: `Loc.t("status_halted", [3])`.
+
+To add a language: create another top-level key in your mod's `strings.json`
+with the same structure, then set `ui.language` to it.
 
 ## Terrain rules of engagement
 

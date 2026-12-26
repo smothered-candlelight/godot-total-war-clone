@@ -56,6 +56,12 @@ var snipe_mode: bool = false
 # a unit belongs to AT MOST ONE squad; squads are commanded as a single unit.
 var squad_id: int = -1
 
+# Destructible buildings (Phase 11): static, team-2 obstacles that both armies
+# can order attacks against but which auto-targeting ignores. They block
+# movement through their `sep_radius` and fight back with their own attack.
+var is_building: bool = false
+var sep_radius: float = SEPARATION_RADIUS # collision radius for separation
+
 var _attack_cd := 0.0
 var _label_timer := 0.0
 var _fighting := false
@@ -93,6 +99,11 @@ func _ready() -> void:
 
 
 func _build_visuals(data: Dictionary) -> void:
+	if is_building:
+		_build_building_visuals(data)
+		_build_ring_and_label(data)
+		_refresh_label()
+		return
 	# Blob body: a colored box standing on the ground.
 	var mesh := BoxMesh.new()
 	mesh.size = Vector3(1.6, 1.4, 1.6)
@@ -105,6 +116,34 @@ func _build_visuals(data: Dictionary) -> void:
 	_blob.material_override = mat
 	add_child(_blob)
 
+	_build_ring_and_label(data)
+	_refresh_label()
+
+
+func _build_building_visuals(data: Dictionary) -> void:
+	# Buildings are houses: a wall box plus a darker roof slab on top.
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = data["color"] as Color
+	_base_material = mat
+	var walls := BoxMesh.new()
+	walls.size = Vector3(2.8, 2.6, 2.8)
+	_blob = MeshInstance3D.new()
+	_blob.mesh = walls
+	_blob.position = Vector3(0, 1.3, 0)
+	_blob.material_override = mat
+	add_child(_blob)
+	var roof_mat := StandardMaterial3D.new()
+	roof_mat.albedo_color = (data["color"] as Color).darkened(0.35)
+	var roof := BoxMesh.new()
+	roof.size = Vector3(3.2, 0.7, 3.2)
+	var roof_mi := MeshInstance3D.new()
+	roof_mi.mesh = roof
+	roof_mi.position = Vector3(0, 2.95, 0)
+	roof_mi.material_override = roof_mat
+	add_child(roof_mi)
+
+
+func _build_ring_and_label(data: Dictionary) -> void:
 	# Selection ring (hidden until selected).
 	var ring_mesh := CylinderMesh.new()
 	ring_mesh.top_radius = 1.3
@@ -124,10 +163,9 @@ func _build_visuals(data: Dictionary) -> void:
 	_label = Label3D.new()
 	_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	_label.font_size = 40
-	_label.position = Vector3(0, 2.4, 0)
+	_label.position = Vector3(0, 4.2 if is_building else 2.4, 0)
 	_label.modulate = Color(0.85, 0.85, 0.85) if team == 0 else Color(1.0, 0.7, 0.7)
 	add_child(_label)
-	_refresh_label()
 
 
 func _team_tint(c: Color) -> Color:
@@ -231,7 +269,8 @@ func _nearest_enemy(max_range: float):
 	var best_dist := max_range
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
-		if other == null or not is_instance_valid(other) or other.dead or other.team == team:
+		if other == null or not is_instance_valid(other) or other.dead \
+				or other.team == team or other.is_building:
 			continue
 		var d := global_position.distance_to(other.global_position)
 		if d < best_dist:
@@ -282,7 +321,20 @@ func _process(delta: float) -> void:
 	if enemy != null and in_weapon_range and not has_move_order:
 		_face_towards(enemy.global_position)
 
+	# --- Anti-stacking (Phase 11) ----------------------------------------
+	# Separation normally steers MOVING units around each other, but stationary
+	# blobs (fighting at a chokepoint, parked after an order) could pile into the
+	# exact same spot. Idle units therefore also get a direct positional push so
+	# they can never overlap.
+	if not is_building and not has_move_order and attack_target == null:
+		var push := _separation_impulse() * separation_push_speed() * sim_delta
+		if push.length_squared() > 0.0001:
+			global_position.x = clampf(global_position.x + push.x, -_bound(), _bound())
+			global_position.z = clampf(global_position.z + push.z, -_bound(), _bound())
+
 	# --- Movement -------------------------------------------------------
+	if is_building:
+		return # buildings are static: they shoot, they do not march
 	if has_move_order and global_position.distance_to(target_pos) > 0.4:
 		_move_towards(target_pos, float(data["speed"]), sim_delta)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
@@ -317,6 +369,17 @@ func _face_towards(p: Vector3) -> void:
 		global_basis = global_basis.looking_at(target, Vector3.UP)
 
 
+func _bound() -> float:
+	var gw := get_node_or_null("/root/GameWorld")
+	if gw != null:
+		return float(gw.map_half) - 4.0
+	return 76.0
+
+func separation_push_speed() -> float:
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("get_separation_push"):
+		return float(_mgr.get_separation_push())
+	return 2.5
+
 func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	var dir := p - global_position
 	dir.y = 0.0
@@ -332,13 +395,15 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	# Node lookup (not the autoload identifier) so headless -s test runs work too.
 	var gw := get_node_or_null("/root/GameWorld")
 	var terrain_mult := 1.0
-	var bound := 76.0
+	var bound := _bound()
 	if gw != null:
 		terrain_mult = float(gw.speed_mult_at(global_position))
-		bound = float(gw.map_half) - 4.0
 	global_position += dir * speed * terrain_mult * delta
 	global_position.x = clampf(global_position.x, -bound, bound)
 	global_position.z = clampf(global_position.z, -bound, bound)
+	if gw != null and gw.has_method("height_at"):
+		# Sit on the 3D heightfield (Phase 11) instead of floating over slopes.
+		global_position.y = float(gw.height_at(global_position.x, global_position.z))
 
 
 func _separation_impulse() -> Vector3:
@@ -353,8 +418,9 @@ func _separation_impulse() -> Vector3:
 		var offset := global_position - other.global_position
 		offset.y = 0.0
 		var d := offset.length()
-		if d < SEPARATION_RADIUS and d > 0.01:
-			imp += (offset / d) * (SEPARATION_RADIUS - d)
+		var r := maxf(SEPARATION_RADIUS, other.sep_radius)
+		if d < r and d > 0.01:
+			imp += (offset / d) * (r - d)
 	return imp
 
 

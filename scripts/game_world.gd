@@ -15,6 +15,12 @@ var terrain_types := {} # type_id -> { "color": Color, "speed_mult": float }
 var _river := {}
 var _road := {}
 var _patches := [] # [{center: Vector2, radius: float, type: String}]
+# Hills: [{center: Vector2, radius: float, height: float}] — the terrain is a
+# real heightfield; units sample height_at() to sit on slopes (Phase 11).
+var _hills := []
+# Buildings from the terrain file: [{pos: Vector3, hp: float}]. BattleManager
+# spawns them as destructible Building nodes at battle start.
+var buildings := []
 var _ready_done := false
 
 
@@ -39,6 +45,8 @@ func _ready() -> void:
 	_road = cfg.get("road", {}) if cfg.get("road") is Dictionary else {}
 
 	_generate_patches(cfg, seed_val)
+	_generate_hills(cfg)
+	_load_buildings(cfg)
 	_ready_done = true
 
 
@@ -57,6 +65,20 @@ func _generate_patches(cfg: Dictionary, seed_val: int) -> void:
 		if not (p is Dictionary):
 			continue
 		var count := int(p.get("count", 0))
+		if count <= 0 and (p.has("x") or p.has("center")):
+			# Explicit single patch: {"x": .., "z": .., "radius": .., "type": ..}
+			# — terrain can be authored cell-by-cell in the file instead of
+			# being auto-generated from a seed (MODDING.md).
+			var ex := float(p.get("x", 0.0))
+			var ez := float(p.get("z", 0.0))
+			var cc = p.get("center", null)
+			if cc is Array and cc.size() == 2:
+				ex = float(cc[0])
+				ez = float(cc[1])
+			_patches.append({"center": Vector2(ex, ez),
+					"radius": float(p.get("radius", 8.0)),
+					"type": str(p.get("type", "rough"))})
+			continue
 		var rmin := float(p.get("radius_min", 8.0))
 		var rmax := maxf(float(p.get("radius_max", 16.0)), rmin)
 		var ptype := str(p.get("type", "rough"))
@@ -66,6 +88,40 @@ func _generate_patches(cfg: Dictionary, seed_val: int) -> void:
 			if absf(cx) < spawn_x - 8.0:
 				continue # keep the spawn columns clean
 			_patches.append({"center": Vector2(cx, cz), "radius": rng.randf_range(rmin, rmax), "type": ptype})
+
+
+func _generate_hills(cfg: Dictionary) -> void:
+	_hills.clear()
+	for h in cfg.get("hills", []):
+		if not (h is Dictionary):
+			continue
+		var radius := maxf(float(h.get("radius", 12.0)), 1.0)
+		_hills.append({"center": Vector2(float(h.get("x", 0.0)), float(h.get("z", 0.0))),
+				"radius": radius, "height": float(h.get("height", 2.0))})
+
+
+func _load_buildings(cfg: Dictionary) -> void:
+	buildings.clear()
+	for b in cfg.get("buildings", []):
+		if not (b is Dictionary):
+			continue
+		var bx := clampf(float(b.get("x", 0.0)), -map_half + 4.0, map_half - 4.0)
+		var bz := clampf(float(b.get("z", 0.0)), -map_half + 4.0, map_half - 4.0)
+		buildings.append({"pos": Vector3(bx, 0.0, bz), "hp": float(b.get("hp", 150.0))})
+
+
+# Ground elevation at a world XZ position (metres). Smooth cosine-ish bumps;
+# flat ground returns 0. Units and buildings sample this to sit on the 3D
+# terrain instead of floating over / sinking into slopes.
+func height_at(x: float, z: float) -> float:
+	var h := 0.0
+	for hill in _hills:
+		var d := Vector2(x, z).distance_to(hill["center"]) # float distance
+		var r := float(hill["radius"])
+		if d < r:
+			var t := 1.0 - (d / r) # 1 at the centre, 0 at the rim
+			h += float(hill["height"]) * (t * t * (3.0 - 2.0 * t)) # smoothstep
+	return h
 
 
 # Terrain type at a world position. Priority: road (bridges the river),
@@ -120,11 +176,13 @@ func build_terrain_mesh(parent: Node) -> void:
 			var j := rng.randf_range(0.90, 1.10)
 			col = Color(clampf(col.r * j, 0.0, 1.0), clampf(col.g * j, 0.0, 1.0), clampf(col.b * j, 0.0, 1.0), 1.0)
 			var base := verts.size()
+			# Per-corner heights make the mesh a real 3D heightfield; shared
+			# corners are re-sampled per cell (cheap) instead of being stitched.
 			for v in [
-				Vector3(x0, 0.0, z0),
-				Vector3(x0 + cell_size, 0.0, z0),
-				Vector3(x0 + cell_size, 0.0, z0 + cell_size),
-				Vector3(x0, 0.0, z0 + cell_size)]:
+				Vector3(x0, height_at(x0, z0), z0),
+				Vector3(x0 + cell_size, height_at(x0 + cell_size, z0), z0),
+				Vector3(x0 + cell_size, height_at(x0 + cell_size, z0 + cell_size), z0 + cell_size),
+				Vector3(x0, height_at(x0, z0 + cell_size), z0 + cell_size)]:
 				verts.append(v)
 				normals.append(Vector3.UP)
 				colors.append(col)

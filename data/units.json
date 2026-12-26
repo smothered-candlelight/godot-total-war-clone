@@ -110,5 +110,19 @@
     "bonus": {
       "pike": 1.25
     }
+  },
+  "building": {
+    "display": "Building",
+    "color": [
+      0.62,
+      0.5,
+      0.38
+    ],
+    "max_hp": 900,
+    "atk": 8,
+    "atk_range": 3.5,
+    "ranged": false,
+    "speed": 0.0,
+    "bonus": {}
   }
 }

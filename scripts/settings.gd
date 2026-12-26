@@ -35,6 +35,10 @@ static var DATA := {
 		"pan_speed": 1.0, # screen-space pan multiplier
 		"min_height": 2.0,
 		"max_height": 120.0,
+		# Orbit warping: while a rotate-drag is held, the OS cursor is warped
+		# back to the screen centre so long orbits never run out of mouse travel.
+		"orbit_warp_enabled": true,
+		"orbit_recenter_px": 240.0, # re-warp once the cursor drifts this far
 	},
 	"sim": {
 		"grid_rebuild_interval": 0.15,
@@ -60,6 +64,9 @@ static var DATA := {
 		# configured result instead of flipping each unit individually.
 		"mixed_ranged_default": "volley", # "volley" | "charge"
 		"mixed_snipe_default": "snipe",  # "snipe"  | "will"
+		# Direct positional push (m/s per unit of overlap) applied to idle units
+		# so stationary blobs never stack on top of each other.
+		"separation_push": 2.5,
 	},
 	"ui": {
 		"click_pick_radius_px": 48.0,
@@ -71,6 +78,8 @@ static var DATA := {
 		"formation_spacing": 3.5,
 		"order_preview_clamp": 46.0,
 		"line_drag_min_px": 48.0,
+		# Active UI language for data/strings.json (falls back to "en").
+		"language": "en",
 	},
 	"input": {
 		"group_first_key": "1",
@@ -88,6 +97,7 @@ static var DATA := {
 			"halt": "h",
 			"formation": "o",
 			"screenshot": "f12",
+			"toggle_help": "f8",
 		},
 		"camera_bindings": {
 			"camera_forward": ["w"],

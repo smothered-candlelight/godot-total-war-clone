@@ -5,6 +5,11 @@ const UnitData := preload("res://scripts/unit_data.gd")
 const SimGrid := preload("res://scripts/sim_grid.gd")
 const Settings := preload("res://scripts/settings.gd")
 const OrderMarkers := preload("res://scripts/order_markers.gd")
+const Loc := preload("res://scripts/loc.gd")
+const BuildingScript := preload("res://scripts/building.gd")
+const SquadManagerScript := preload("res://scripts/squad_manager.gd")
+
+var _building_refs: Array = [] # every spawned building, kept for tests/diagnostics
 
 const ARMY_LAYOUT := {
 	# type_id -> column offset from army center (z axis)
@@ -70,6 +75,7 @@ var _drag_end := Vector2.ZERO
 var _drag_fill: Polygon2D
 var _drag_border: Line2D
 var _status_label: Label
+var _help_panel: PanelContainer # control explanation overlay (F8 toggles it)
 
 # Battle speed control (bottom bar): pause toggle, 0.5x/1x/2x presets and a
 # fine slider. `get_sim_scale()` is read by every Unit each frame.
@@ -117,6 +123,9 @@ var _popup_menu = null # currently open membership popup (or null)
 var _popup_units: Array = [] # unit/squad-id entries backing the open popup
 var _popup_mode := "" # "" = membership popup; "formation" = formation menu
 var _popup_reposition := Rect2i() # where to (re-)open the membership popup
+# Full-screen squad manager (drag & drop rows, Phase 11). Opened by right-click
+# on a squad row; closed with Esc or its Close button.
+var _squad_manager = null # SquadManager Control (or null)
 
 # Squad shape memory (Phase 9 bonus): sid -> {unit: offset-from-squad-anchor}.
 # A squad remembers the shape a line-formation order put it in and keeps that
@@ -127,6 +136,12 @@ var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
 var formation_spacing := 3.5
+# Direct positional push for idle (non-moving) units so stationary blobs never
+# stack on top of each other (see Unit._process anti-stacking block).
+var separation_push := 2.5
+
+func get_separation_push() -> float:
+	return separation_push
 const PANE_TITLE_NAME := "PaneTitle"
 const PANE_TOGGLE_NAME := "RangedOrderToggle"
 const PANE_SNIPE_TOGGLE_NAME := "SnipeToggle"
@@ -172,6 +187,7 @@ func _ready() -> void:
 # Pulls every tunable out of data/settings.json (mods/ overlay wins). Missing
 # keys keep the built-in defaults, so a partial file is safe.
 func _load_settings() -> void:
+	separation_push = maxf(Settings.getf("battle.separation_push", separation_push), 0.0)
 	units_per_column = maxi(Settings.geti("battle.units_per_column", units_per_column), 1)
 	column_gap = Settings.getf("battle.column_gap", column_gap)
 	var st: Array = Settings.getarr("battle.spawn_types", spawn_types)
@@ -325,25 +341,28 @@ func _build_ui() -> void:
 	_status_label.text = ""
 	layer.add_child(_status_label)
 
+	# Control explanation overlay (Phase 11): a dark background panel so the
+	# text stays readable over bright terrain, toggled with the F8 command.
+	# The text itself lives in data/strings.json and can be translated.
+	var help_style := StyleBoxFlat.new()
+	help_style.bg_color = Color(0.04, 0.06, 0.10, 0.85)
+	help_style.border_color = Color(0.35, 0.45, 0.6, 0.9)
+	help_style.set_border_width_all(1)
+	help_style.set_content_margin_all(8.0)
+	var help_panel := PanelContainer.new()
+	help_panel.name = "HelpOverlay"
+	help_panel.add_theme_stylebox_override("panel", help_style)
+	# Click-through: the overlay must never eat a selection click, drag box or
+	# right-click command aimed at the battlefield underneath it.
+	help_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(help_panel)
+	_help_panel = help_panel
 	var help := Label.new()
-	help.position = Vector2(16, 40)
 	help.add_theme_font_size_override("font_size", 13)
-	help.modulate = Color(1, 1, 1, 0.75)
-	help.text = "LMB: select   Drag LMB: box select   Tab: all\n" \
-		+ "RMB drag: move   long RMB drag: line up along it\n" \
-		+ "Click RMB on enemy: attack order   Esc: deselect\n" \
-		+ "H: halt selection   O: formations menu\n" \
-		+ "1-9: recall group   Ctrl+1-9: group/ungroup\n" \
-		+ "Shift+1-7: spawn unit   F12: screenshot\n" \
-		+ "Space: pause   , / .: battle speed -/+\n" \
-		+ "Pane row: click = only this, Ctrl+click = add\n" \
-		+ "Squad row: click = whole squad\n" \
-		+ "RMB pane row: squad membership menu\n" \
-		+ "WASD: move   Z/X: height   QEF/R: rotate\n" \
-		+ "Wheel: scroll up/down   MMB-drag: orbit view\n" \
-		+ "Arrows: orders   Rings: ranged range\n" \
-		+ "Panel toggles act on the current selection"
-	layer.add_child(help)
+	help.modulate = Color(1, 1, 1, 0.9)
+	help.text = Loc.t("help_text")
+	help_panel.add_child(help)
+	_help_panel.position = Vector2(16, 40)
 	_build_speed_bar(layer)
 
 	# Selection drag box: a translucent filled rectangle plus an outline.
@@ -407,6 +426,7 @@ func _build_ui() -> void:
 			+ "Squad row: whole squad; RMB = manage\n" \
 			+ "Groups: 1-9 recall, Ctrl+1-9 assign\n" \
 			+ "Toggles below act on the selection"
+	pane_title.text = Loc.t("pane_title")
 	pane_title.add_theme_font_size_override("font_size", 11)
 	pane_title.add_theme_color_override("font_color", Color(0.7, 0.78, 0.9))
 	pane_body.add_child(pane_title)
@@ -567,10 +587,13 @@ func _refresh_speed_ui() -> void:
 func _spawn_armies() -> void:
 	var player_x := -GameWorld.spawn_x
 	var enemy_x := GameWorld.spawn_x
-	# Auto-column any modded unit types missing from the layout.
+	# Auto-column any modded unit types missing from the layout. "building" is
+	# spawned separately by _spawn_buildings(), not as an army column.
 	var layout := ARMY_LAYOUT.duplicate()
 	var extra_z := 22.0
 	for type_id in UnitData.TYPES.keys():
+		if type_id == "building":
+			continue
 		if not layout.has(type_id):
 			layout[type_id] = extra_z
 			extra_z += column_gap
@@ -579,6 +602,85 @@ func _spawn_armies() -> void:
 			var z := float(layout[type_id]) + (i - 1) * column_gap
 			_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
 			_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
+	_spawn_buildings()
+	# Guarantee the starting scenario has no overlapping units even with exotic
+	# mod layouts: iteratively push anything closer than MIN_START_SPACING apart.
+	_resolve_overlaps()
+
+
+const MIN_START_SPACING := 2.6 # units may never start closer than this (m)
+
+func _resolve_overlaps(iterations: int = 12) -> void:
+	for it in iterations:
+		var moved := false
+		for iu in range(_all_units.size()):
+			var u = _all_units[iu]
+			if u == null or not is_instance_valid(u) or u.dead or u.is_building:
+				continue
+			for ju in range(iu + 1, _all_units.size()):
+				var v = _all_units[ju]
+				if v == null or not is_instance_valid(v) or v.dead:
+					continue
+				var d: Vector3 = u.global_position - v.global_position
+				d.y = 0.0
+				var dist := d.length()
+				if dist >= MIN_START_SPACING:
+					continue # far enough apart already
+				if dist < 0.01:
+					d = Vector3(1.0, 0.0, 0.0) # perfectly stacked: pick a side
+				else:
+					d /= dist
+				var push := (MIN_START_SPACING - dist) * 0.5 + 0.05
+				u.global_position += d * push
+				if v.is_building:
+					continue # buildings stay put; the unit yields instead
+				v.global_position -= d * push
+				moved = true
+		if not moved:
+			break
+	# Snap everything onto the 3D heightfield after the separation pass.
+	for u in _all_units:
+		if u != null and is_instance_valid(u) and GameWorld.has_method("height_at"):
+			u.global_position.y = float(GameWorld.height_at(
+					u.global_position.x, u.global_position.z))
+	_spawn_layout_clean = _check_spawn_layout()
+
+var _spawn_layout_clean := false # set by _resolve_overlaps; read by self-tests
+
+func _check_spawn_layout() -> bool:
+	for i in range(_all_units.size()):
+		var a = _all_units[i]
+		if a == null or not is_instance_valid(a) or a.dead:
+			continue
+		for j in range(i + 1, _all_units.size()):
+			var c = _all_units[j]
+			if c == null or not is_instance_valid(c) or c.dead:
+				continue
+			var d: Vector3 = a.global_position - c.global_position
+			d.y = 0.0
+			if d.length() < MIN_START_SPACING - 0.01:
+				return false
+	return true
+
+
+func _spawn_buildings() -> void:
+	for spec in GameWorld.buildings:
+		var p: Vector3 = spec["pos"]
+		var b = BuildingScript.new()
+		b.name = "building_%d" % (_all_units.size())
+		add_child(b)
+		b.sim_index = _all_units.size()
+		_all_units.append(b)
+		b.setup("building", 2)
+		var hp := float(spec.get("hp", b.max_hp))
+		b.max_hp = hp
+		b.hp = hp
+		b.sep_radius = 2.4 # footprint + unit half-width clearance
+		p.y = float(GameWorld.height_at(p.x, p.z)) if GameWorld.has_method("height_at") else 0.0
+		b.global_position = p
+		b.add_to_group("units")
+		enemy_units.append(b)
+		_building_refs.append(b)
 
 
 func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
@@ -636,11 +738,21 @@ func _handle_key(event: InputEventKey) -> void:
 		return # key auto-repeat must not spam-toggle pause / speed etc.
 	if not event.pressed:
 		return
+	# While a LineEdit (e.g. the squad manager's unit search box) has focus,
+	# keys belong to it: no hotkeys, no camera polling conflicts.
+	var focus = get_viewport().gui_get_focus_owner()
+	if focus is LineEdit:
+		return
 
 	var commands: Dictionary = Settings.section("input").get("commands", {})
 	# Screenshots stay available even after the battle ends.
 	if Settings.command_matches(event, str(commands.get("screenshot", "f12"))):
 		_capture_screenshot("manual")
+		return
+	# The help overlay toggles even after the battle ends (it is pure UI).
+	if Settings.command_matches(event, str(commands.get("toggle_help", "f8"))):
+		if _help_panel != null:
+			_help_panel.visible = not _help_panel.visible
 		return
 	if battle_over:
 		return
@@ -658,7 +770,10 @@ func _handle_key(event: InputEventKey) -> void:
 	elif Settings.command_matches(event, str(commands.get("formation", "o"))):
 		_open_formation_popup()
 	elif Settings.command_matches(event, str(commands.get("deselect", "escape"))):
-		if _popup_menu != null and is_instance_valid(_popup_menu) \
+		if _squad_manager != null and is_instance_valid(_squad_manager) \
+				and _squad_manager.visible:
+			_close_squad_manager() # Esc closes the squad manager first
+		elif _popup_menu != null and is_instance_valid(_popup_menu) \
 				and (_popup_menu as PopupMenu).visible:
 			_close_popup() # Esc closes an open membership popup first
 		else:
@@ -1015,7 +1130,20 @@ func _pane_sections() -> Array:
 		squads[int(sid)] = smembers
 		for u in smembers:
 			in_squad[u.get_instance_id()] = true
-		sections.append({"header": "Squad %d" % int(sid),
+		# Show which group(s) the squad's units are assigned to ("Squad 2 [G4]"
+		# or "Squad 2 [G1+3]") so it is visible what each squad joins — squads
+		# and groups are independent membership systems.
+		var gs := {}
+		for u in smembers:
+			for g in unit_groups:
+				if (unit_groups[g] as Array).has(u):
+					gs[int(g)] = true
+		var gtag := ""
+		if not gs.is_empty():
+			var gkeys := gs.keys()
+			gkeys.sort()
+			gtag = "  [%s]" % (str(int(gkeys[0])) + ("+%d" % (gkeys.size() - 1) if gkeys.size() > 1 else ""))
+		sections.append({"header": "Squad %d%s" % [int(sid), gtag],
 				"squad": int(sid), "units": smembers})
 	var lowest_group := {} # unit instance id -> smallest group number it belongs to
 	for g in unit_groups:
@@ -1142,7 +1270,7 @@ func _update_ranged_toggle() -> void:
 	# The label shows the CURRENT state of the selection (what its units are
 	# set to right now), not what the next press would change them to.
 	var volley := _ranged_state_now()
-	_ranged_toggle.text = ("Ranged orders: VOLLEY" if volley else "Ranged orders: CHARGE")
+	_ranged_toggle.text = Loc.t("toggle_volley") if volley else Loc.t("toggle_charge")
 	_ranged_toggle.tooltip_text = "Right-click attack orders for the current selection:\n" \
 			+ "VOLLEY = hold at weapon range and fire\n" \
 			+ "CHARGE  = close in to melee"
@@ -1213,7 +1341,7 @@ func _update_snipe_toggle() -> void:
 	if _snipe_toggle == null:
 		return
 	var snipe := _snipe_state_now()
-	_snipe_toggle.text = ("Ranged fire: SNIPE" if snipe else "Ranged fire: AT WILL")
+	_snipe_toggle.text = Loc.t("toggle_snipe") if snipe else Loc.t("toggle_will")
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.14, 0.26, 0.42, 0.9) if snipe else Color(0.3, 0.24, 0.12, 0.9)
 	sb.border_color = Color(0.55, 0.75, 1.0) if snipe else Color(0.85, 0.7, 0.45)
@@ -1237,7 +1365,7 @@ func _close_popup() -> void:
 	_popup_mode = ""
 
 # Right-click on ANY unit row opens the membership menu for it; right-click on
-# a squad row opens that squad's full member manager.
+# a squad row opens the full-screen squad manager (drag & drop rows).
 # Connected via .bind(button): gui_input passes the event first and the bound
 # row is appended AFTER it.
 func _on_row_gui_input(event: InputEvent, row: Button) -> void:
@@ -1246,7 +1374,7 @@ func _on_row_gui_input(event: InputEvent, row: Button) -> void:
 		return
 	get_viewport().set_input_as_handled() # never fall through to a move order
 	if row.has_meta("squad_id"):
-		_open_squad_menu(int(row.get_meta("squad_id")), mb.global_position)
+		_open_squad_manager()
 	elif row.has_meta("row_unit"):
 		var u = row.get_meta("row_unit")
 		if u != null and is_instance_valid(u):
@@ -1301,7 +1429,7 @@ func _on_unit_menu_item(u, idx: int) -> void:
 		if members.is_empty() or not members.has(u):
 			members.append(u)
 		var sid := _create_squad(members)
-		_status_label.text = "Created Squad %d (%d units)" % [sid, members.size()]
+		_status_label.text = Loc.t("status_created_squad", [sid, members.size()])
 		_close_popup()
 		_refresh_pane()
 		return
@@ -1313,26 +1441,32 @@ func _on_unit_menu_item(u, idx: int) -> void:
 		_status_label.text = "Removed from squad"
 	else:
 		_squad_assign(entry, u)
-		_status_label.text = "Joined Squad %d" % entry
+		_status_label.text = Loc.t("status_joined", [entry])
 	_close_popup()
 	_refresh_pane()
 
-func _open_squad_menu(sid: int, pos: Vector2) -> void:
-	var menu := _new_popup("SquadMenu")
-	for u in player_units:
-		if not _alive(u):
-			continue
-		var idx := menu.item_count
-		_popup_units.append(u)
-		var d: Dictionary = UnitData.get_data(u.type_id)
-		menu.add_item(str(d["display"]), idx)
-		menu.set_item_checked(idx, int(u.squad_id) == sid)
-	menu.add_separator()
-	menu.add_item("Disband Squad", SQUAD_MENU_DISBAND_ID)
-	menu.add_item("Close", POPUP_CLOSE_ID)
-	menu.id_pressed.connect(func(idx): _on_squad_menu_item(sid, idx))
-	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 360))
-	menu.popup(_popup_reposition)
+# ---------------------------------------------------------------------------
+# Squad manager (Phase 11): right-clicking a squad row used to pop a menu with
+# EVERY unit in the army — unusable once armies grew. It now opens a full-screen
+# overlay (scripts/squad_manager.gd): one row per squad, drag & drop units
+# between rows or into/out of the ungrouped section, and a searchable add-unit
+# popup per row. The right-hand unit pane stays visible beside it.
+# ---------------------------------------------------------------------------
+
+func _open_squad_manager() -> void:
+	_close_squad_manager()
+	var sm = SquadManagerScript.new()
+	sm.name = "SquadManager"
+	sm.mgr = self
+	_ui_layer.add_child(sm)
+	_squad_manager = sm
+	sm.opened.connect(func(): _refresh_pane())
+	sm.closed.connect(func(): _squad_manager = null; _refresh_pane())
+
+func _close_squad_manager() -> void:
+	if _squad_manager != null and is_instance_valid(_squad_manager):
+		_squad_manager.queue_free()
+	_squad_manager = null
 
 func _on_squad_menu_item(sid: int, idx: int) -> void:
 	if idx == POPUP_CLOSE_ID:
@@ -1340,7 +1474,7 @@ func _on_squad_menu_item(sid: int, idx: int) -> void:
 		return
 	if idx == SQUAD_MENU_DISBAND_ID:
 		_disband_squad(sid)
-		_status_label.text = "Disbanded Squad %d" % sid
+		_status_label.text = Loc.t("status_disbanded", [sid])
 		_close_popup()
 		_refresh_pane()
 		return
@@ -1351,10 +1485,10 @@ func _on_squad_menu_item(sid: int, idx: int) -> void:
 		return
 	if int(u.squad_id) == sid:
 		_squad_unassign(u)
-		_status_label.text = "Removed from Squad %d" % sid
+		_status_label.text = Loc.t("status_removed", [sid])
 	else:
 		_squad_assign(sid, u) # single-squad rule: leaves its old squad
-		_status_label.text = "Squad %d membership updated" % sid
+		_status_label.text = Loc.t("status_membership", [sid])
 	# Keep the menu open for multi-editing; refresh its checkmarks in place
 	# and re-show it (4.x menus auto-hide after an item selection).
 	var menu = _popup_menu
@@ -1563,9 +1697,27 @@ func _issue_orders_to(point: Vector3) -> void:
 				squad_shapes.erase(int(u.squad_id))
 		return
 
-	# Arrange selected units in a grid around the click point so they don't stack.
-	# Squads that remember a shape keep it: every member moves to its saved
-	# offset from the destination, preserving the formation they were given.
+	# Arrange selected units around the click point via the SAME per-unit target
+	# computation the live drag preview draws (_order_targets), so what the
+	# player saw while dragging is exactly where the units are ordered to go —
+	# including squads that remember a formation shape.
+	var targets := _order_targets(point)
+	for u in selection:
+		if not _alive(u):
+			continue
+		var id: int = u.get_instance_id()
+		if not targets.has(id):
+			continue
+		u.command_move(point, targets[id] - point)
+
+
+# Per-unit move targets for a plain move order to `point` (unit instance id ->
+# world target). Squads that remember a formation shape place their members at
+# the saved offsets from the destination. THIS is the single source of truth:
+# _issue_orders_to issues these targets and _update_order_preview draws them,
+# so the green prediction can never drift away from the actual order again.
+func _order_targets(point: Vector3) -> Dictionary:
+	var out := {}
 	var slots := _formation_slots(point)
 	var idx := 0
 	for u in selection:
@@ -1578,8 +1730,9 @@ func _issue_orders_to(point: Vector3) -> void:
 				off = saved[u]
 			else:
 				squad_shapes.erase(int(u.squad_id)) # shape lost members: forget it
-		u.command_move(point, off)
+		out[u.get_instance_id()] = point + off
 		idx += 1
+	return out
 
 
 # Grid formation slots around an origin. Shared by the live RMB drag preview
@@ -1618,8 +1771,8 @@ func _halt_selected() -> void:
 		if _alive(u):
 			u.command_halt()
 			n += 1
-	_status_label.text = ("Halt: %d unit(s) stopping in place" % n) \
-			if n > 0 else "Nothing selected to halt"
+	_status_label.text = Loc.t("status_halted", [n]) \
+			if n > 0 else Loc.t("status_halt_none")
 
 
 # Split the current selection into movable entries, in selection order:
@@ -1708,14 +1861,71 @@ func _place_line_entry(e: Dictionary, anchor: Vector3, issue: bool,
 # Shared layout: place every selected entry along the a->b line, wrapping to a
 # new parallel line when the current one runs out of room ("multiple lines may
 # form if space is cramped"). Squads stay rigid blocks and remember their shape.
+#
+# Phase 11 fixes:
+#   * entries are sorted by their projection on the drawn line, so units fill
+#     the line starting at the drag origin — a coherent line along the drag
+#     instead of an unsorted clump that reads as "perpendicular";
+#   * both endpoints are clamped to the battlefield and capacity is measured
+#     along the FULL map chord through the line, so lines drawn near a map edge
+#     work in every orientation instead of degenerating/converging early;
+#   * wrapped rows come from precomputed lateral offsets that all fit inside
+#     the map (line first, then alternating toward whichever side has more
+#     room), so parallel rows never clamp onto each other into a pile.
+func _clamp_map_point(p: Vector3) -> Vector3:
+	var bound := GameWorld.map_half - 4.0
+	p.x = clampf(p.x, -bound, bound)
+	p.z = clampf(p.z, -bound, bound)
+	return p
+
+# Ray length from `a` along unit `dir` until it leaves the [-bound, bound]^2 map.
+func _chord_length(a: Vector3, dir: Vector3, bound: float) -> float:
+	var tmax := 1000.0
+	for axis in [0, 2]: # x and z
+		var d := dir[axis]
+		if absf(d) < 0.0001:
+			continue
+		var edge := bound if d > 0.0 else -bound
+		var t := (edge - float(a[axis])) / d
+		if t > 0.0:
+			tmax = minf(tmax, t)
+	return maxf(tmax, 0.0)
+
+# Candidate lateral row offsets for a wrapped line formation: 0 is the drawn
+# line itself; further rows alternate to whichever side has more room. Every
+# offset keeps its row inside the map, so wrapping never clamps into a pile.
+func _lateral_offsets(a: Vector3, side: Vector3, bound: float, s: float) -> Array:
+	var a_lat := a.dot(side)
+	var pos_room := int(floor((bound - a_lat) / maxf(s, 0.5)))
+	var neg_room := int(floor((bound + a_lat) / maxf(s, 0.5)))
+	var offs := [0]
+	for i in range(1, mini(maxi(pos_room, neg_room), 48) + 1):
+		if i <= pos_room:
+			offs.append(i)
+		if i <= neg_room:
+			offs.append(-i)
+	return offs
+
+func _entry_center(e: Dictionary) -> Vector3:
+	var c := Vector3.ZERO
+	var n := 0
+	for u in e["units"]:
+		if u != null and is_instance_valid(u):
+			c += u.global_position
+			n += 1
+	return c / float(maxi(n, 1))
+
 func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> void:
 	out.clear()
 	var entries := _order_entries()
 	if entries.is_empty():
 		return
-	var dir := b - a
-	dir.y = 0.0
-	if dir.length() < 1.5:
+	var bound := GameWorld.map_half - 4.0
+	a = _clamp_map_point(a)
+	b = _clamp_map_point(b)
+	var seg := b - a
+	seg.y = 0.0
+	if seg.length() < 1.5:
 		# Degenerate "line": just converge on the point.
 		for e in entries:
 			for u in e["units"]:
@@ -1723,23 +1933,43 @@ func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> voi
 				if issue:
 					u.command_move(b, Vector3.ZERO)
 		return
-	dir = dir.normalized()
+	var dir := seg.normalized()
 	var side := Vector3(-dir.z, 0.0, dir.x) # left-hand perpendicular
 	var s := formation_spacing
-	var bound := GameWorld.map_half - 4.0
-	var cap := int(floor(dir.length() / maxf(s, 0.5))) + 1
-	var row := 0
-	var col := 0
+
+	# Sort entries by projection on the drawn line so the line fills from the
+	# drag start; merge split members of the same squad back together.
+	var scored: Array = []
+	for e in entries:
+		scored.append({"e": e, "p": _entry_center(e).dot(dir)})
+	scored.sort_custom(func(x, y): return float(x["p"]) < float(y["p"]))
+	entries.clear()
+	for item in scored:
+		var e: Dictionary = item["e"]
+		if int(e["squad"]) >= 0 and not entries.is_empty():
+			var last: Dictionary = entries[entries.size() - 1]
+			if int(last["squad"]) == int(e["squad"]):
+				for u in e["units"]:
+					(last["units"] as Array).append(u)
+				continue
+		entries.append(e)
+
+	# Capacity along the full map chord, not just the dragged segment.
+	var cap := int(floor(_chord_length(a, dir, bound) / maxf(s, 0.5))) + 1
+	var row_offs := _lateral_offsets(a, side, bound, s)
+
+	var line_i := 0
+	var col := 0.0
 	for e in entries:
 		var need := _entry_slot_count(e)
-		if col + need > cap:
-			row += 1
-			col = 0
-		var anchor := a + side * (s * float(row)) \
-				+ dir * ((float(col) + float(need) * 0.5) * s)
+		if col + float(need) > float(cap):
+			line_i = mini(line_i + 1, row_offs.size() - 1)
+			col = 0.0
+		var anchor := a + side * (float(row_offs[line_i]) * s) \
+				+ dir * ((col + float(need) * 0.5) * s)
 		anchor.x = clampf(anchor.x, -bound, bound)
 		anchor.z = clampf(anchor.z, -bound, bound)
-		col += need
+		col += float(need)
 		_place_line_entry(e, anchor, issue, out)
 
 
@@ -1752,8 +1982,7 @@ func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
 func _issue_line_order(a: Vector3, b: Vector3) -> void:
 	var out: Array = []
 	_line_place_entries(a, b, true, out)
-	_status_label.text = "Line up: %d unit(s) forming along the dragged line" \
-			% out.size()
+	_status_label.text = Loc.t("status_line_up", [out.size()])
 
 
 # --- Formation commands (O key popup) ---------------------------------------
@@ -1764,7 +1993,7 @@ const FORMATION_KINDS := ["default", "line", "column", "square", "circle", "spre
 
 func _open_formation_popup() -> void:
 	if selection.is_empty():
-		_status_label.text = "Nothing selected — select units first (LMB)"
+		_status_label.text = Loc.t("status_nothing_selected")
 		return
 	var menu := _new_popup(FORMATION_POPUP_NAME)
 	_popup_mode = "formation"
@@ -1886,7 +2115,7 @@ func _apply_formation(kind: String) -> void:
 		for p in pairs_:
 			shape[p[0]] = p[1] - anchor
 		squad_shapes[sid] = shape
-	_status_label.text = "Formation: %s (%d units)" % [kind.capitalize(), n]
+	_status_label.text = Loc.t("status_formation", [kind.capitalize(), n])
 
 
 func _update_order_preview() -> void:
@@ -1896,12 +2125,9 @@ func _update_order_preview() -> void:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		return
-	var point := _ground_point_from_screen(_last_mouse_pos)
-	var prev_clamp := Settings.getf("ui.order_preview_clamp", 46.0)
-	point.x = clampf(point.x, -prev_clamp, prev_clamp)
-	point.z = clampf(point.z, -prev_clamp, prev_clamp)
-	point.x = clampf(point.x, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
-	point.z = clampf(point.z, -(GameWorld.map_half - 4.0), GameWorld.map_half - 4.0)
+	# Clamp exactly like the issued order does, so the prediction on screen and
+	# the command on release always refer to the same ground point.
+	var point := _clamp_map_point(_ground_point_from_screen(_last_mouse_pos))
 	var over_enemy := _enemy_near(point, 4.0) != null
 	var col := Color(1.0, 0.45, 0.45, 0.9) if over_enemy else Color(0.6, 1.0, 0.7, 0.9)
 	# A long right-drag previews a LINE formation along the dragged line;
@@ -1916,9 +2142,11 @@ func _update_order_preview() -> void:
 		pline.add_point(cam.unproject_position(_line_start))
 		pline.add_point(cam.unproject_position(point))
 		_preview_root.add_child(pline)
-		slots = _line_preview_slots(_line_start, point)
+		slots = _line_preview_slots(_clamp_map_point(_line_start), point)
 	else:
-		slots = _formation_slots(point)
+		# Draw the EXACT targets a release would order — including squads that
+		# remember a formation shape (fixes the misaligned green prediction).
+		slots = _order_targets(point).values()
 	for slot: Vector3 in slots:
 		var line := Line2D.new()
 		line.width = 2.0
@@ -1946,7 +2174,23 @@ func _spawn_friendly_at_camera(type_id: String) -> void:
 	var bound := GameWorld.map_half - 4.0
 	pos.x = clampf(pos.x, -bound, bound)
 	pos.z = clampf(pos.z, -bound, bound)
-	pos.y = 0.0
+	# Never spawn on top of an existing unit: probe a few offsets first.
+	for off in [Vector3.ZERO, Vector3(2.6, 0, 0), Vector3(-2.6, 0, 0),
+			Vector3(0, 0, 2.6), Vector3(0, 0, -2.6), Vector3(5.2, 0, 5.2)]:
+		var tp: Vector3 = pos + off
+		tp.x = clampf(tp.x, -bound, bound)
+		tp.z = clampf(tp.z, -bound, bound)
+		var clear := true
+		for o in _all_units:
+			if o != null and is_instance_valid(o) \
+					and o.global_position.distance_to(tp) < 2.6:
+				clear = false
+				break
+		if clear:
+			pos = tp
+			break
+	if GameWorld.has_method("height_at"):
+		pos.y = float(GameWorld.height_at(pos.x, pos.z))
 	_spawn_unit(type_id, 0, pos)
 
 
@@ -1983,10 +2227,22 @@ func _process(delta: float) -> void:
 	if battle_over:
 		return
 
-	if player_units.is_empty():
-		_end_battle("DEFEAT — your army was wiped out")
-	elif enemy_units.is_empty():
-		_end_battle("VICTORY — the enemy army is destroyed")
+	# Buildings are static obstacles, not army: they never count toward the
+	# win/loss check (a map with buildings must still be winnable).
+	var fighters_left := 0
+	for u in enemy_units:
+		if is_instance_valid(u) and not u.dead and not u.is_building:
+			fighters_left += 1
+			break
+	var players_left := 0
+	for u in player_units:
+		if is_instance_valid(u) and not u.dead and not u.is_building:
+			players_left += 1
+			break
+	if players_left == 0 and player_units.is_empty():
+		_end_battle(Loc.t("status_defeat"))
+	elif fighters_left == 0:
+		_end_battle(Loc.t("status_victory"))
 
 
 var _headless_probe := false
@@ -2028,8 +2284,12 @@ func _physics_process(_delta: float) -> void:
 	var paused_tag := "   [PAUSED]" if battle_paused else ""
 	if battle_over:
 		return
+	var ecount := 0
+	for u in enemy_units:
+		if is_instance_valid(u) and not u.dead and not u.is_building:
+			ecount += 1
 	_status_label.text = "Player: %d units    Enemy: %d units%s" % [
-		player_units.size(), enemy_units.size(), paused_tag]
+		player_units.size(), ecount, paused_tag]
 
 
 # ---------------------------------------------------------------------------
@@ -2086,7 +2346,7 @@ func grid_separation_impulse(u) -> Vector3:
 	var imp := Vector3.ZERO
 	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
 		return imp
-	for id in sim_grid.nearby(u.global_position, UnitScript.SEPARATION_RADIUS * 1.6):
+	for id in sim_grid.nearby(u.global_position, UnitScript.SEPARATION_RADIUS * 2.0):
 		if id == u.sim_index or id >= _all_units.size():
 			continue
 		var other = _all_units[id]
@@ -2095,8 +2355,12 @@ func grid_separation_impulse(u) -> Vector3:
 		var off = u.global_position - other.global_position
 		off.y = 0.0
 		var d = off.length()
-		if d < UnitScript.SEPARATION_RADIUS and d > 0.01:
-			imp += (off / d) * (UnitScript.SEPARATION_RADIUS - d)
+		# Buildings have a wider collision disc (sep_radius > normal units), so
+		# marching troops slide around them instead of walking through walls.
+		var r := maxf(UnitScript.SEPARATION_RADIUS,
+				maxf(u.sep_radius, other.sep_radius if other.get("is_building") else UnitScript.SEPARATION_RADIUS))
+		if d < r and d > 0.01:
+			imp += (off / d) * (r - d)
 	return imp
 
 
@@ -2111,20 +2375,24 @@ func scan_nearest_for(u, chase_range: float):
 			if pid >= 0 and pid < _all_units.size():
 				var t = _all_units[pid]
 				if t != null and is_instance_valid(t) and t != u \
-						and not t.dead and t.team != u.team \
+						and not t.dead and t.team != u.team and not t.is_building \
 						and u.global_position.distance_to(t.global_position) <= chase_range:
 					return t
 	if sim_grid != null and sim_grid.count > 0 and u.sim_index >= 0:
 		var id: int = sim_grid.nearest_enemy(u.global_position, u.team, chase_range)
 		if id >= 0 and id < _all_units.size():
 			var t = _all_units[id]
-			if t != null and not t.dead and t != u:
+			# Buildings are grid obstacles for MOVEMENT but never auto-targets —
+			# only an explicit right-click attack order engages one. If the nearest
+			# entity is a building, fall through to the brute-force pass so the
+			# NEXT nearest real unit is still found (hold fire only if nothing else).
+			if t != null and not t.dead and t != u and not t.is_building:
 				return t
 	# Grid cold (first frames of a battle): brute force over living units.
 	var best = null
 	var best_d := chase_range
 	for o in _all_units:
-		if o == u or o.dead or o.team == u.team:
+		if o == u or o.dead or o.team == u.team or o.is_building:
 			continue
 		var d = u.global_position.distance_to(o.global_position)
 		if d < best_d:
