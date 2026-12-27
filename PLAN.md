@@ -359,3 +359,27 @@ Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 178-chec
 suite (deterministic across repeated runs), `TW_MARKER_SHOT=1` screenshots both
 order-marker states, `TW_DRAGTEST=1` does the drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
 found" for scripts that use the autoload; it is not a real error.
+
+## Phase 13 (committed e74f7c2) — body footprints, formation fixes, DnD, end screen
+
+- `data/units.json` gained `body_size: [w,h,d]` per type. `scripts/unit.gd`
+  applies it to the 3D blob scale and derives `sep_ext` (half-extents + 0.2 m
+  `SEP_MARGIN`); separation is AABB box-overlap resolution (`separation_push_from`,
+  always on, buildings included). `sep_radius` is now "largest footprint
+  half-extent" and `sep_query_radius()` scales the spatial-grid query per unit;
+  `_resolve_overlaps()` spaces starts by real footprints.
+- Line placement: each squad block stretches along the drag direction to fill its
+  allocated share (`_stretched_block_offsets`); cramped drags wrap into parallel
+  rows sized from the dragged segment length (map chord only as a cap).
+- Squad manager DnD: chips flip to `MOUSE_FILTER_IGNORE` while dragging (the
+  actual "silent drop failure" fix), drops complete on button **release** in both
+  `_gui_input` and the `_input` fallback, target rows highlight under the cursor.
+- Battle end shows a summary panel: duration, per-side survivors/losses, and a
+  Return-to-battle-menu button (`_show_battle_summary`, strings in data/strings.json).
+- New hooks: `TW_END_SHOT=1` ends the battle shortly after start so the summary
+  overlay can be screenshotted. Suite is now 215 checks (213 on alt maps, which
+  skip the two default-map terrain checks).
+
+Known follow-ups: kill/casualty tracking beyond roster counts; main-menu labels
+are still hard-coded literals (not in data/strings.json); cavalry body_size is a
+simple wide box — a mounted-mesh special case could come later.
