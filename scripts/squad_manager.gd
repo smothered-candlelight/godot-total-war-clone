@@ -36,11 +36,30 @@ var _add_target := -1 # squad id the open add popup belongs to (-1 = ungrouped)
 
 
 func _ready() -> void:
-	set_anchors_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	# A Control that is a direct child of a CanvasLayer does NOT inherit the
+	# viewport rect from PRESET_FULL_RECT anchors alone (observed: root stuck at
+	# 0x0, ScrollContainer height 0 -> every squad row clipped to invisible).
+	# Set an explicit pixel size instead and re-pin on window resize — the same
+	# pattern the unit pane uses successfully.
+	_apply_full_rect()
+	if get_viewport() != null:
+		get_viewport().size_changed.connect(_apply_full_rect)
 	_build()
 	rebuild()
 	opened.emit()
+
+func _apply_full_rect() -> void:
+	var vp := get_viewport()
+	if vp == null:
+		return
+	var r: Rect2 = vp.get_visible_rect()
+	anchor_left = 0.0
+	anchor_top = 0.0
+	anchor_right = 1.0
+	anchor_bottom = 1.0
+	position = Vector2.ZERO
+	size = r.size
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +96,7 @@ func _build() -> void:
 	scroll.add_child(_rows_vbox)
 
 	var footer := HBoxContainer.new()
+	footer.alignment = BoxContainer.ALIGNMENT_END
 	col.add_child(footer)
 	var close := Button.new()
 	close.name = "CloseButton"
@@ -144,9 +164,13 @@ func _make_row(sid: int, members: Array) -> PanelContainer:
 	style.set_content_margin_all(6.0)
 	panel.add_theme_stylebox_override("panel", style)
 
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 4)
+	panel.add_child(v)
+
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", 6)
-	panel.add_child(h)
+	v.add_child(h)
 
 	var lbl := Label.new()
 	lbl.name = "SquadLabel"
@@ -167,9 +191,22 @@ func _make_row(sid: int, members: Array) -> PanelContainer:
 	add.pressed.connect(_on_add_unit.bind(sid))
 	h.add_child(add)
 
-	for u in members:
-		h.add_child(_make_chip(u))
+	_add_chips_wrapped(v, members)
 	return panel
+
+# Chips wrap into rows of `SM_CHIPS_PER_ROW` so a squad with many members stays
+# fully visible inside the pane-width-limited overlay (a single HBox would run
+# off the right edge and clip most chips).
+const SM_CHIPS_PER_ROW := 7
+
+func _add_chips_wrapped(parent: Node, units: Array) -> void:
+	var line: HBoxContainer = null
+	for i in units.size():
+		if i % SM_CHIPS_PER_ROW == 0:
+			line = HBoxContainer.new()
+			line.add_theme_constant_override("separation", 4)
+			parent.add_child(line)
+		line.add_child(_make_chip(units[i]))
 
 
 func _make_ungrouped_row() -> PanelContainer:
@@ -180,9 +217,13 @@ func _make_ungrouped_row() -> PanelContainer:
 	style.set_content_margin_all(6.0)
 	panel.add_theme_stylebox_override("panel", style)
 
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 4)
+	panel.add_child(v)
+
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", 6)
-	panel.add_child(h)
+	v.add_child(h)
 
 	var lbl := Label.new()
 	lbl.name = "UngroupedLabel"
@@ -197,11 +238,13 @@ func _make_ungrouped_row() -> PanelContainer:
 	add.pressed.connect(_on_add_unit.bind(-1))
 	h.add_child(add)
 
+	var loose: Array = []
 	for u in mgr.player_units:
 		if u == null or not is_instance_valid(u) or u.dead \
 				or int(u.squad_id) >= 0:
 			continue
-		h.add_child(_make_chip(u))
+		loose.append(u)
+	_add_chips_wrapped(v, loose)
 	return panel
 
 

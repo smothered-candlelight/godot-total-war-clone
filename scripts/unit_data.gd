@@ -6,11 +6,25 @@ extends RefCounted
 #   display    - name shown above the blob
 #   color      - blob color
 #   max_hp     - squad hit points (blob = one squad)
-#   atk        - base melee/ranged attack per tick
+#   atk        - base melee/ranged attack per hit
+#   atk_rate   - attacks per second (default 1.0)
 #   atk_range  - weapon range in meters (melee = contact distance)
 #   ranged     - true if this unit attacks from a distance
 #   speed      - movement speed m/s
 #   bonus      - Dictionary of {enemy_type_id: damage multiplier}
+#   ammo       - optional shots per spawn (ranged units)
+# --- Phase 12 defensive/combat attributes (all optional, see defaults below) --
+#   armor           - fraction 0..0.9 of incoming damage negated
+#   armor_piercing  - fraction of the DEFENDER's armor this type ignores
+#   block           - chance 0..0.9 to soften a melee blow by block_reduction
+#   block_reduction - fraction (default 0.4) applied when block triggers
+#   dodge           - chance 0..0.9 to avoid an incoming hit entirely
+#   parry           - chance 0..0.9 (melee only) to halve the blow instead
+#   building_damage - damage multiplier vs buildings (siege)
+#   charge_bonus    - melee damage multiplier while charging (moving recently)
+#   morale          - starting morale 0..100; erosion/routing see unit.gd
+#   abilities       - Array of {id, name?, cooldown, effect:{atk_mult|speed_mult|
+#                    armor_add (with duration) or morale_restore|heal}}
 
 # static var (not const) so JSON overlays can add/replace entries.
 static var TYPES := {
@@ -132,8 +146,10 @@ static func get_data(type_id: String) -> Dictionary:
 	var fallback: Dictionary = {
 		"display": type_id.capitalize(),
 		"color": Color(0.8, 0.8, 0.8),
-		"max_hp": 100, "atk": 10, "atk_range": 2.6,
+		"max_hp": 100, "atk": 10, "atk_rate": 1.0, "atk_range": 2.6,
 		"ranged": false, "speed": 5.0, "bonus": {},
+		"armor": 0.0, "armor_piercing": 0.0, "block": 0.0, "dodge": 0.0,
+		"parry": 0.0, "building_damage": 1.0, "charge_bonus": 1.0, "morale": 100.0,
 	}
 	TYPES[type_id] = fallback
 	return fallback

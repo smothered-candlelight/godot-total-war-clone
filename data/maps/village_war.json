@@ -1,0 +1,156 @@
+{
+  "name": "Village War",
+  "map_half": 80.0,
+  "cell_size": 4.0,
+  "spawn_x": 50.0,
+  "types": {
+    "grass": {
+      "color": [
+        0.6,
+        0.65,
+        0.52
+      ],
+      "speed_mult": 1.0
+    },
+    "rough": {
+      "color": [
+        0.5,
+        0.44,
+        0.3
+      ],
+      "speed_mult": 0.7
+    },
+    "forest": {
+      "color": [
+        0.27,
+        0.42,
+        0.26
+      ],
+      "speed_mult": 0.55
+    },
+    "river": {
+      "color": [
+        0.28,
+        0.44,
+        0.7
+      ],
+      "speed_mult": 0.35
+    },
+    "road": {
+      "color": [
+        0.7,
+        0.64,
+        0.52
+      ],
+      "speed_mult": 1.4
+    }
+  },
+  "river": {
+    "center_x": 0.0,
+    "width": 5.0,
+    "meander": 6.0,
+    "wavelength": 40.0
+  },
+  "roads": [
+    {
+      "points": [
+        [
+          -80,
+          -30
+        ],
+        [
+          -12,
+          -2
+        ],
+        [
+          12,
+          4
+        ],
+        [
+          80,
+          30
+        ]
+      ],
+      "half_width": 2.5
+    }
+  ],
+  "hills": [
+    {
+      "x": -20,
+      "z": 26,
+      "radius": 14,
+      "height": 1.6
+    },
+    {
+      "x": 24,
+      "z": -26,
+      "radius": 14,
+      "height": 1.6
+    }
+  ],
+  "buildings": [
+    {
+      "x": 0,
+      "z": 0,
+      "hp": 1200
+    },
+    {
+      "x": -30,
+      "z": -18,
+      "hp": 900
+    },
+    {
+      "x": 30,
+      "z": 18,
+      "hp": 900
+    },
+    {
+      "x": -44,
+      "z": 36,
+      "hp": 900
+    },
+    {
+      "x": 44,
+      "z": -36,
+      "hp": 900
+    }
+  ],
+  "patches": [
+    {
+      "x": -26,
+      "z": -40,
+      "radius": 10,
+      "type": "forest"
+    },
+    {
+      "x": 26,
+      "z": 40,
+      "radius": 10,
+      "type": "forest"
+    },
+    {
+      "x": -58,
+      "z": 8,
+      "radius": 9,
+      "type": "rough"
+    },
+    {
+      "x": 58,
+      "z": -8,
+      "radius": 9,
+      "type": "rough"
+    },
+    {
+      "x": -8,
+      "z": 62,
+      "radius": 8,
+      "type": "forest"
+    },
+    {
+      "x": 8,
+      "z": -62,
+      "radius": 8,
+      "type": "forest"
+    }
+  ]
+}

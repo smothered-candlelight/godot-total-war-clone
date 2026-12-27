@@ -16,14 +16,23 @@ func _ready() -> void:
 	await get_tree().process_frame
 
 	# --- terrain ---------------------------------------------------------
-	check("road at center", String(GameWorld.cell_type_at(0.0, 0.0)) == "road")
-	var river_found := false
-	for x in range(-80, 81):
-		if GameWorld.cell_type_at(float(x), 30.0) == "river":
-			river_found = true
-			break
-	check("river band exists", river_found)
-	check("road speeds up (>1)", GameWorld.speed_mult_at(Vector3(0, 0, 0)) > 1.0)
+	# Road/river checks describe the DEFAULT battlefield; other maps (TW_MAP
+	# override) have their own layouts and are skipped here.
+	var default_map := true
+	var setup_node = get_node_or_null("/root/GameSetup")
+	if setup_node != null and str(setup_node.map_path) != "res://data/terrain.json":
+		default_map = false
+	if default_map:
+		check("road at center", String(GameWorld.cell_type_at(0.0, 0.0)) == "road")
+		var river_found := false
+		for x in range(-80, 81):
+			if GameWorld.cell_type_at(float(x), 30.0) == "river":
+				river_found = true
+				break
+		check("river band exists", river_found)
+		check("road speeds up (>1)", GameWorld.speed_mult_at(Vector3(0, 0, 0)) > 1.0)
+	else:
+		check("alternate map loads (no crash)", true)
 	var slows := false
 	for i in 800:
 		var x := randf() * 160.0 - 80.0
@@ -527,6 +536,9 @@ func _run_phase7_input_tests() -> void:
 
 	# --- Phase 11: localization, buildings, overlap-free spawns, line fix --
 	await _run_phase11_tests(mgr, cam)
+
+	# --- Phase 12: morale/routing, abilities, map database -------------------
+	await _run_phase12_tests(mgr, cam)
 
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
@@ -1429,3 +1441,71 @@ func _group_headers(n: Node) -> Array:
 		else:
 			out.append_array(_group_headers(c))
 	return out
+
+
+func _run_phase12_tests(mgr, cam) -> void:
+	# --- morale & routing -----------------------------------------------------
+	var target = null
+	for u in mgr.player_units:
+		if is_instance_valid(u) and not u.dead and not u.is_building:
+			target = u
+			break
+	check("a living unit exists for morale tests", target != null)
+	if target != null:
+		var m0: float = target.morale
+		target.take_damage(maxf(target.max_hp * 0.2, 1.0))
+		check("wounds erode morale", target.morale < m0)
+		# Drive morale below the rout threshold and confirm routing.
+		target.morale = 20.0
+		target.take_damage(0.5)
+		check("low morale routes the unit", target.routed)
+		var rspeed: float = target.move_speed_now()
+		check("routed units still move (flee)", rspeed > 0.0)
+		# Out of enemy contact, morale recovers and the unit rallies.
+		target.morale = 60.0
+		for i in 30:
+			target._update_routed(null, 1.0)
+		check("morale regenerates out of contact", target.morale > 60.0)
+		check("rallied unit resumes fighting", not target.routed)
+		# Restore for later phases that may reuse this unit.
+		target.morale = 100.0
+		target.hp = target.max_hp
+
+	# --- abilities -------------------------------------------------------------
+	var ab_unit = null
+	var ab = {}
+	for u in mgr.player_units:
+		if not is_instance_valid(u) or u.dead:
+			continue
+		var abs_ = u.abilities()
+		if abs_.size() > 0:
+			ab_unit = u
+			ab = abs_[0]
+			break
+	check("unit database defines abilities", ab_unit != null and ab is Dictionary)
+	if ab_unit != null:
+		var aid := str(ab.get("id", ""))
+		check("ability has a cooldown field", float(ab.get("cooldown", 0.0)) > 0.0)
+		check("ability usable when off cooldown", ab_unit.can_use_ability(ab))
+		check("ability activates", ab_unit.use_ability(ab))
+		check("ability on cooldown after use", not ab_unit.can_use_ability(ab))
+		# Cooldown expiry: wind the internal clock forward past the CD.
+		ab_unit._clock = ab_unit.ability_cd.get(aid, 0.0) + float(ab.get("cooldown", 1.0)) + 0.1
+		check("ability available again after cooldown", ab_unit.can_use_ability(ab))
+
+	# --- map database reload ----------------------------------------------------
+	var gw = get_node_or_null("/root/GameWorld")
+	if gw != null and gw.has_method("reload_map"):
+		var sig_hit := [false]
+		gw.terrain_changed.connect(func(): sig_hit[0] = true)
+		var old_path := str(gw.map_path)
+		gw.reload_map("res://data/maps/highland_pass.json")
+		await get_tree().process_frame
+		check("reload_map switches the active map", str(gw.map_path).ends_with("highland_pass.json"))
+		check("terrain_changed emitted on reload", sig_hit[0])
+		check("grid map cells resolve", String(gw.cell_type_at(0.0, 0.0)) != "")
+		gw.reload_map(old_path)
+		await get_tree().process_frame
+		check("reload_map restores the previous map", str(gw.map_path) == old_path)
+	else:
+		check("GameWorld.reload_map available", false)

@@ -11,13 +11,14 @@ config_version=5
 [application]
 
 config/name="Godot_Total_War_Clone"
-run/main_scene="uid://covkdnkhgyfl0"
+run/main_scene="res://menu/main_menu.tscn"
 config/features=PackedStringArray("4.8", "Mobile")
 config/icon="res://icon.svg"
 
 [autoload]
 
 GameWorld="*res://scripts/game_world.gd"
+GameSetup="*res://scripts/game_setup.gd"
 
 [display]
 

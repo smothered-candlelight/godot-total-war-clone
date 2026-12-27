@@ -76,6 +76,7 @@ var _drag_fill: Polygon2D
 var _drag_border: Line2D
 var _status_label: Label
 var _help_panel: PanelContainer # control explanation overlay (F8 toggles it)
+var _help_btn: Button # persistent visible fallback for the F8 toggle
 
 # Battle speed control (bottom bar): pause toggle, 0.5x/1x/2x presets and a
 # fine slider. `get_sim_scale()` is read by every Unit each frame.
@@ -116,6 +117,7 @@ var _pane_panel: PanelContainer
 var _markers = null # OrderMarkers: order arrows + range rings
 var _ranged_toggle: Button # permanent pane control: melee charge vs volley
 var _snipe_toggle: Button # permanent pane control: fire at will vs snipe
+var _ability_bar: VBoxContainer # special-ability buttons for the selection
 var ranged_order_mode := "range" # battle-wide default order mode for new units
 var default_snipe := false # battle-wide default snipe mode for new units
 var _ui_layer: CanvasLayer # popup menus live here (screen-space coordinates)
@@ -145,6 +147,7 @@ func get_separation_push() -> float:
 const PANE_TITLE_NAME := "PaneTitle"
 const PANE_TOGGLE_NAME := "RangedOrderToggle"
 const PANE_SNIPE_TOGGLE_NAME := "SnipeToggle"
+const PANE_ABILITY_NAME := "AbilityBar"
 # Popup-menu item ids that are not row indices.
 const SQUAD_MENU_DISBAND_ID := 900001
 const UNIT_MENU_NEW_SQUAD_ID := 900101
@@ -163,6 +166,11 @@ func _ready() -> void:
 	Settings.apply_camera_bindings()
 	_load_settings()
 	UnitData.ensure_overlays()
+	# Phase 12: load the battlefield chosen on the main menu (GameSetup holds
+	# the selection; terrain.json is the fallback default).
+	var setup_node := get_node_or_null("/root/GameSetup")
+	if setup_node != null and str(setup_node.map_path) != GameWorld.map_path:
+		GameWorld.reload_map(str(setup_node.map_path))
 	GameWorld.build_terrain_mesh(self)
 	var old_ground := get_node_or_null("../Ground/MeshInstance3D")
 	if old_ground != null:
@@ -182,6 +190,9 @@ func _ready() -> void:
 		call_deferred("_run_dragtest")
 	if OS.get_environment("TW_MARKER_SHOT") != "":
 		call_deferred("_run_marker_shot")
+	if OS.get_environment("TW_SQDIAG") != "":
+		var d = load("res://tw_smdiag.gd").new()
+		add_child(d)
 
 
 # Pulls every tunable out of data/settings.json (mods/ overlay wins). Missing
@@ -363,6 +374,16 @@ func _build_ui() -> void:
 	help.text = Loc.t("help_text")
 	help_panel.add_child(help)
 	_help_panel.position = Vector2(16, 40)
+	# Persistent toggle button: F8 is keyboard-only, so players on laptops or
+	# with no function-key row need an always-visible control for the same job.
+	var help_btn := Button.new()
+	help_btn.name = "HelpToggleButton"
+	help_btn.text = "\u2753 Controls (F8)"
+	help_btn.add_theme_font_size_override("font_size", 13)
+	help_btn.tooltip_text = Loc.t("help_button_tooltip")
+	help_btn.pressed.connect(_toggle_help)
+	layer.add_child(help_btn)
+	_help_btn = help_btn
 	_build_speed_bar(layer)
 
 	# Selection drag box: a translucent filled rectangle plus an outline.
@@ -453,6 +474,13 @@ func _build_ui() -> void:
 			+ "SNIPE = fires only on an explicit attack order"
 	_snipe_toggle.pressed.connect(_on_snipe_toggle)
 	pane_body.add_child(_snipe_toggle)
+	# Special abilities (Phase 12): one button per distinct ability the current
+	# selection possesses; rebuilt by _refresh_abilities() on every pane tick.
+	_ability_bar = VBoxContainer.new()
+	_ability_bar.name = PANE_ABILITY_NAME
+	_ability_bar.add_theme_constant_override("separation", 3)
+	_ability_bar.visible = false
+	pane_body.add_child(_ability_bar)
 	_update_ranged_toggle()
 	_update_snipe_toggle()
 	# Row list scrolls when the army outgrows the panel; the title and toggle
@@ -572,6 +600,11 @@ func _change_speed(step: float) -> void:
 	_set_speed(battle_speed + step)
 
 
+func _toggle_help() -> void:
+	if _help_panel != null:
+		_help_panel.visible = not _help_panel.visible
+
+
 func _refresh_speed_ui() -> void:
 	if _speed_slider != null:
 		_speed_slider.value = battle_speed
@@ -582,6 +615,10 @@ func _refresh_speed_ui() -> void:
 	if _speed_bar != null:
 		var sz: Vector2 = get_viewport().get_visible_rect().size
 		_speed_bar.position = Vector2(16, maxf(sz.y - 52.0, 8.0))
+	if _help_btn != null:
+		# Park the button directly above the speed bar so it is always visible.
+		var sz: Vector2 = get_viewport().get_visible_rect().size
+		_help_btn.position = Vector2(16, maxf(sz.y - 92.0, 8.0))
 
 
 func _spawn_armies() -> void:
@@ -597,11 +634,48 @@ func _spawn_armies() -> void:
 		if not layout.has(type_id):
 			layout[type_id] = extra_z
 			extra_z += column_gap
-	for type_id in layout:
-		for i in units_per_column:
-			var z := float(layout[type_id]) + (i - 1) * column_gap
-			_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
-			_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
+	# Phase 12: army composition comes from the pre-battle menu (GameSetup).
+	# With no menu selection this is exactly the legacy behaviour: every type
+	# in ARMY_LAYOUT (plus auto-columned mod types) at units_per_column, both
+	# teams. The iteration order matches the old loop so _resolve_overlaps()
+	# scatters units identically to the historical layout.
+	var setup_node := get_node_or_null("/root/GameSetup")
+	var counts := [0, 0] # per team, indexed by position in type list
+	var menu_comps := [[], []]
+	for team in [0, 1]:
+		if setup_node != null and setup_node.has_method("comp_for"):
+			var comps: Array = setup_node.comp_for(team, units_per_column)
+			for entry in comps:
+				if entry is Dictionary:
+					menu_comps[team].append(entry)
+	if menu_comps[0].is_empty() and menu_comps[1].is_empty():
+		# Legacy path: identical to the pre-Phase-12 spawn loop.
+		for type_id in layout:
+			for i in units_per_column:
+				var z := float(layout[type_id]) + (i - 1) * column_gap
+				_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
+				_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
+	else:
+		# Menu path: spawn each requested type as its own column. Type order
+		# follows ARMY_LAYOUT first (then any extra types), so the layout is
+		# deterministic and both armies stay mirrored when compositions match.
+		var ordered: Array = []
+		for type_id in layout:
+			ordered.append(str(type_id))
+		for entry in menu_comps[0]:
+			var tid := str(entry.get("type", ""))
+			if tid != "" and not ordered.has(tid):
+				ordered.append(tid)
+		for type_id in ordered:
+			for team in [0, 1]:
+				var cnt := 0
+				for entry in menu_comps[team]:
+					if str(entry.get("type", "")) == type_id:
+						cnt = maxi(int(entry.get("count", 0)), 0)
+				var spawn_x := player_x if team == 0 else enemy_x
+				for i in cnt:
+					var z := float(layout[type_id]) + (i - 1) * column_gap
+					_spawn_unit(type_id, team, Vector3(spawn_x, 0.0, z))
 	_spawn_buildings()
 	# Guarantee the starting scenario has no overlapping units even with exotic
 	# mod layouts: iteratively push anything closer than MIN_START_SPACING apart.
@@ -751,8 +825,7 @@ func _handle_key(event: InputEventKey) -> void:
 		return
 	# The help overlay toggles even after the battle ends (it is pure UI).
 	if Settings.command_matches(event, str(commands.get("toggle_help", "f8"))):
-		if _help_panel != null:
-			_help_panel.visible = not _help_panel.visible
+		_toggle_help()
 		return
 	if battle_over:
 		return
@@ -1220,6 +1293,7 @@ func _refresh_pane() -> void:
 				_pane.add_child(_make_row(u))
 	_update_ranged_toggle()
 	_update_snipe_toggle()
+	_refresh_abilities()
 
 
 # ---------------------------------------------------------------------------
@@ -1349,6 +1423,91 @@ func _update_snipe_toggle() -> void:
 	sb.set_content_margin_all(4.0)
 	_snipe_toggle.add_theme_stylebox_override("normal", sb)
 	_snipe_toggle.add_theme_color_override("font_color", Color.WHITE)
+
+# ---------------------------------------------------------------------------
+# Special abilities (Phase 12)
+#
+# One button per DISTINCT ability held by the current selection, so a squad of
+# twenty spears shows a single "Brace Shields" button that braces all of them.
+# The bar is rebuilt on every pane tick (0.3 s), which doubles as the cooldown
+# countdown: buttons are disabled and show the remaining seconds until the
+# ability comes back off cooldown.
+# ---------------------------------------------------------------------------
+func _selection_alive_units() -> Array:
+	var ts: Array = []
+	for u in selection:
+		if _alive(u):
+			ts.append(u)
+	return ts
+
+func _refresh_abilities() -> void:
+	if _ability_bar == null:
+		return
+	for i in range(_ability_bar.get_child_count() - 1, -1, -1):
+		var c := _ability_bar.get_child(i)
+		_ability_bar.remove_child(c)
+		c.free()
+	var units := _selection_alive_units()
+	if units.is_empty():
+		_ability_bar.visible = false
+		return
+	# First-seen order keeps the buttons stable across rebuilds.
+	var seen: Array = []
+	for u in units:
+		for ab in u.abilities():
+			if ab is Dictionary and not seen.has(str(ab.get("id", ""))):
+				seen.append(str(ab.get("id", "")))
+	for aid in seen:
+		var ready_units: Array = []
+		for u in units:
+			for ab in u.abilities():
+				if ab is Dictionary and str(ab.get("id", "")) == aid \
+						and u.can_use_ability(ab):
+					ready_units.append(u)
+		var any_def: Dictionary = {}
+		for u in units:
+			for ab in u.abilities():
+				if ab is Dictionary and str(ab.get("id", "")) == aid:
+					any_def = ab
+					break
+			if any_def != {}: break
+		var btn := Button.new()
+		btn.name = "Ability_%s" % aid
+		btn.focus_mode = Control.FOCUS_NONE
+		btn.add_theme_font_size_override("font_size",
+				Settings.geti("ui.pane_row_font", 12))
+		var base_name := str(any_def.get("name", aid))
+		if ready_units.is_empty():
+			var longest := 0.0
+			for u in units:
+				for ab in u.abilities():
+					if ab is Dictionary and str(ab.get("id", "")) == aid:
+						longest = maxf(longest, u.ability_cooldown_left(ab))
+			btn.text = "%s (%d s)" % [base_name, int(ceil(longest))]
+			btn.disabled = true
+		else:
+			btn.text = base_name
+			btn.pressed.connect(_on_ability_pressed.bind(aid))
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color(0.28, 0.2, 0.42, 0.9) if not btn.disabled else Color(0.16, 0.15, 0.2, 0.9)
+		sb.border_color = Color(0.65, 0.55, 0.95) if not btn.disabled else Color(0.35, 0.33, 0.42)
+		sb.set_border_width_all(1)
+		sb.set_content_margin_all(3.0)
+		btn.add_theme_stylebox_override("normal", sb)
+		btn.add_theme_color_override("font_color", Color.WHITE)
+		btn.tooltip_text = str(any_def.get("effect", {}))
+		_ability_bar.add_child(btn)
+	_ability_bar.visible = true
+
+func _on_ability_pressed(aid: String) -> void:
+	var fired := 0
+	for u in _selection_alive_units():
+		for ab in u.abilities():
+			if ab is Dictionary and str(ab.get("id", "")) == aid \
+					and u.use_ability(ab):
+				fired += 1
+				break
+	_status_label.text = Loc.t("status_ability_used", [aid, fired])
 
 # ---------------------------------------------------------------------------
 # Squad membership popups (right-click a pane row)
@@ -1953,6 +2112,28 @@ func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> voi
 					(last["units"] as Array).append(u)
 				continue
 		entries.append(e)
+
+	var total_need := 0.0
+	for e in entries:
+		total_need += float(_entry_slot_count(e))
+
+	# The formed line respects the length of the dragged line: when the segment
+	# is long enough to hold every entry at minimum spacing, slots are stretched
+	# evenly so the formation spans exactly from a to b (a sparse selection on a
+	# long drag spreads across the whole line; a long drag never leaves units
+	# clustered at its start). When the segment is too short, fall back to fixed
+	# spacing and wrap onto parallel rows.
+	if total_need * s <= seg.length():
+		var col := 0.0
+		for e in entries:
+			var need := float(_entry_slot_count(e))
+			var center_slots := col + need * 0.5
+			col += need
+			var anchor := a + dir * (center_slots / maxf(total_need, 1.0) * seg.length())
+			anchor.x = clampf(anchor.x, -bound, bound)
+			anchor.z = clampf(anchor.z, -bound, bound)
+			_place_line_entry(e, anchor, issue, out)
+		return
 
 	# Capacity along the full map chord, not just the dragged segment.
 	var cap := int(floor(_chord_length(a, dir, bound) / maxf(s, 0.5))) + 1

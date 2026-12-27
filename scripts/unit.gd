@@ -4,7 +4,16 @@ extends Node3D
 const UnitData := preload("res://scripts/unit_data.gd")
 
 const SEPARATION_RADIUS := 2.0
+# Legacy fixed tick; per-type `atk_rate` in the unit data supersedes it.
+# Kept as the fallback cadence for data without an atk_rate.
 const ATTACK_TICK := 1.0 # seconds between attack ticks
+
+# --- Morale / routing constants (Phase 12) ---------------------------------
+const CHARGE_WINDOW := 1.5 # a unit counts as charging this long after moving
+const MORALE_HIT_FACTOR := 80.0 # full-strength-wound morale erosion scale
+const MORALE_RECOVER := 4.0 # morale regained per second out of enemy contact
+const MORALE_ROUT := 25.0 # below this the unit routes (flees)
+const MORALE_RESUME := 55.0 # a routed unit must recover to this to rally
 const LABEL_UPDATE_INTERVAL := 0.25
 const CHASE_RANGE_FACTOR := 1.5 # ranged units chase up to this x range
 
@@ -66,6 +75,22 @@ var _attack_cd := 0.0
 var _label_timer := 0.0
 var _fighting := false
 
+# --- Extended attribute model (Phase 12) ----------------------------------
+# morale   - 0..100; casualties erode it, low morale weakens the unit and
+#            eventually routes it. Recovered slowly when out of enemy contact.
+# routed   - while true the unit flees instead of fighting and cannot be hit
+#            by its own attack logic; ends once morale is back above resume.
+var morale: float = 100.0
+var routed: bool = false
+# _clock accumulates simulation time (frozen while paused); all cooldowns,
+# buff expiries and the charge window are measured against it.
+var _clock := 0.0
+var _last_move_at := -99.0
+# buffs       - temporary effect id -> {mult|add, until}
+# ability_cd  - ability id -> simulation-clock time it becomes usable again.
+var buffs := {}
+var ability_cd := {}
+
 # Cached nearest-enemy list (Unit), MD neighbor-list style.
 var cached_enemy = null
 var _tgt_timer := 0.0
@@ -87,6 +112,8 @@ func setup(p_type_id: String, p_team: int) -> void:
 	max_hp = float(data["max_hp"])
 	hp = max_hp
 	ammo_left = int(data.get("ammo", -1))
+	morale = clampf(float(data.get("morale", 100.0)), 0.0, 100.0)
+	_buff_clock_reset()
 	if data.has("default_volley"):
 		volley_mode = bool(data["default_volley"])
 	if data.has("default_snipe"):
@@ -299,6 +326,8 @@ func _process(delta: float) -> void:
 	var atk_range := float(data["atk_range"])
 	var chase := chase_range()
 
+	_clock += sim_delta
+	_buff_clock_reset()
 	_attack_cd = maxf(_attack_cd - sim_delta, 0.0)
 	_tgt_timer = maxf(_tgt_timer - sim_delta, 0.0)
 
@@ -311,14 +340,34 @@ func _process(delta: float) -> void:
 	if enemy != null:
 		in_weapon_range = global_position.distance_to(enemy.global_position) <= atk_range + 0.5
 	_fighting = in_weapon_range
-	if enemy != null and in_weapon_range and _attack_cd <= 0.0 and _has_ammo():
-		_attack_cd = ATTACK_TICK
+	_update_routed(enemy, sim_delta)
+	if enemy != null and in_weapon_range and not routed \
+			and _attack_cd <= 0.0 and _has_ammo():
+		# Attack rate is a per-type attribute (`atk_rate`, attacks/second) so
+		# fast skirmishers can outrate slow heavies; the old fixed 1s tick made
+		# every unit swing at the same cadence.
+		_attack_cd = 1.0 / maxf(float(data.get("atk_rate", 1.0)), 0.05)
 		if ammo_left >= 0:
 			ammo_left -= 1
 		var mult: float = UnitData.damage_multiplier(type_id, enemy.type_id)
 		var variance := randf_range(0.9, 1.1)
-		enemy.take_damage(float(data["atk"]) * mult * variance)
-	if enemy != null and in_weapon_range and not has_move_order:
+		if enemy.is_building:
+			mult *= maxf(float(data.get("building_damage", 1.0)), 0.0)
+		# Charge bonus: a melee blow lands harder when the unit was still on the
+		# move moments before contact ( cavalry raid, pursuit, downhill run).
+		if not bool(data["ranged"]) and _clock - _last_move_at <= CHARGE_WINDOW:
+			mult *= maxf(float(data.get("charge_bonus", 1.0)), 1.0)
+		# Morale scales how hard the unit actually hits: broken units flail at
+		# ~half strength, fresh elites swing at full strength.
+		if buffs.has("atk_mult"):
+			mult *= float(buffs["atk_mult"].get("mult", 1.0))
+		var morale_factor := 0.55 + 0.45 * clampf(morale, 0.0, 100.0) / 100.0
+		var raw := float(data["atk"]) * mult * variance * morale_factor
+		if bool(data["ranged"]) or enemy.is_building:
+			enemy.take_damage(raw)
+		else:
+			enemy.resolve_hit(raw, type_id, true)
+	if enemy != null and in_weapon_range and not has_move_order and not routed:
 		_face_towards(enemy.global_position)
 
 	# --- Anti-stacking (Phase 11) ----------------------------------------
@@ -335,23 +384,32 @@ func _process(delta: float) -> void:
 	# --- Movement -------------------------------------------------------
 	if is_building:
 		return # buildings are static: they shoot, they do not march
-	if has_move_order and global_position.distance_to(target_pos) > 0.4:
-		_move_towards(target_pos, float(data["speed"]), sim_delta)
+	var move_speed := move_speed_now()
+	if routed and enemy != null:
+		# Broken units flee directly away from whatever frightened them.
+		var away: Vector3 = global_position - (enemy as Node3D).global_position
+		away.y = 0.0
+		if away.length_squared() > 0.01:
+			_move_towards(global_position + away.normalized() * 24.0,
+					move_speed * 1.1, sim_delta)
+	elif has_move_order and global_position.distance_to(target_pos) > 0.4:
+		_move_towards(target_pos, move_speed, sim_delta)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
 		# Pursue a focused attack order. A fire-at-range order halts the unit once
 		# it is inside its own weapon range, so archers volley instead of charging.
 		var stand_off := atk_range * 0.95 if order_ranged else 0.0
 		if not order_ranged \
 				or global_position.distance_to(attack_target.global_position) > stand_off:
-			_move_towards(attack_target.global_position, float(data["speed"]), sim_delta)
-	elif enemy != null and not in_weapon_range and not bool(data["ranged"]):
+			_move_towards(attack_target.global_position, move_speed, sim_delta)
+	elif enemy != null and not in_weapon_range and not bool(data["ranged"]) \
+			and not routed:
 		# Chase a melee-band enemy that is out of weapon range.
-		_move_towards(enemy.global_position, float(data["speed"]), sim_delta)
-	elif team == 1 and not has_move_order:
+		_move_towards(enemy.global_position, move_speed, sim_delta)
+	elif team == 1 and not has_move_order and not routed:
 		# Simple enemy AI: advance toward the nearest player unit.
 		var prey = _resolve_enemy(200.0)
 		if prey:
-			_move_towards(prey.global_position, float(data["speed"]) * 0.6, sim_delta)
+			_move_towards(prey.global_position, move_speed * 0.6, sim_delta)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:
@@ -380,10 +438,18 @@ func separation_push_speed() -> float:
 		return float(_mgr.get_separation_push())
 	return 2.5
 
+func move_speed_now() -> float:
+	var data: Dictionary = UnitData.get_data(type_id)
+	var s := float(data["speed"])
+	if buffs.has("speed_mult"):
+		s *= float(buffs["speed_mult"].get("mult", 1.0))
+	return maxf(s, 0.1)
+
 func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 	var dir := p - global_position
 	dir.y = 0.0
 	dir = dir.normalized()
+	_last_move_at = _clock
 
 	# Separation: push away from other units crowding this one. With the
 	# manager's linked-cell grid this is a local O(k) query instead of an
@@ -424,12 +490,104 @@ func _separation_impulse() -> Vector3:
 	return imp
 
 
+# --- Defensive attributes (Phase 12) -------------------------------------
+# resolve_hit applies the full defender-side pipeline that a plain
+# take_damage() call cannot: dodge (avoid entirely), parry/block (melee only,
+# chance to halve or soften the blow), armor (flat damage reduction, reduced
+# by the attacker's armor_piercing) and morale erosion from the wounds taken.
+# `attacker_type` names the struck-from type so its armor_piercing is read;
+# it may be "" (building shots, tests) which pierces nothing.
+func resolve_hit(raw: float, attacker_type: String, melee: bool) -> void:
+	if dead:
+		return
+	var d: Dictionary = UnitData.get_data(type_id)
+	var roll := randf()
+	if not is_building and roll < clampf(float(d.get("dodge", 0.0)), 0.0, 0.9):
+		return # dodged: no damage, no morale loss
+	if melee and not is_building:
+		var parry := clampf(float(d.get("parry", 0.0)), 0.0, 0.9)
+		var block := clampf(float(d.get("block", 0.0)), 0.0, 0.9)
+		if roll < parry:
+			raw *= 0.5 # a good parry turns the blow aside
+		elif roll < parry + block:
+			raw *= 1.0 - clampf(float(d.get("block_reduction", 0.4)), 0.0, 1.0)
+	var pierce := clampf(
+			float(UnitData.get_data(attacker_type if attacker_type != "" else type_id)
+					.get("armor_piercing", 0.0)) if attacker_type != "" else 0.0, 0.0, 1.0)
+	var armor := effective_armor() * (1.0 - pierce)
+	take_damage(raw * (1.0 - clampf(armor, 0.0, 0.9)))
+
+func effective_armor() -> float:
+	var a := float(UnitData.get_data(type_id).get("armor", 0.0))
+	if buffs.has("armor_add"):
+		a += float(buffs["armor_add"].get("add", 0.0))
+	return clampf(a, 0.0, 0.9)
+
+func _update_routed(enemy, sim_delta: float) -> void:
+	if is_building:
+		return
+	# Morale regrows only out of the enemy's notice: no enemy within 25 m and
+	# the unit slowly steadies, until a routed unit rallies again.
+	var threatened := enemy != null \
+			and global_position.distance_to(enemy.global_position) < 25.0
+	if not threatened:
+		morale = clampf(morale + MORALE_RECOVER * sim_delta, 0.0, 100.0)
+		if routed and morale >= MORALE_RESUME:
+			routed = false
+
 func take_damage(amount: float) -> void:
 	if dead:
 		return
 	hp -= amount
+	# Every wound shakes the unit: the fraction of its full strength lost this
+	# tick, scaled by how badly it fears dying (MORALE_HIT_FACTOR).
+	morale = clampf(morale - amount / maxf(max_hp, 1.0) * MORALE_HIT_FACTOR, 0.0, 100.0)
+	if not routed and morale <= MORALE_ROUT and not is_building:
+		routed = true
 	if hp <= 0.0:
 		_die()
+
+# --- Abilities (Phase 12) ---------------------------------------------------
+func abilities() -> Array:
+	var data: Dictionary = UnitData.get_data(type_id)
+	var ab = data.get("abilities", [])
+	return ab if ab is Array else []
+
+func can_use_ability(ab: Dictionary) -> bool:
+	if dead or routed:
+		return false
+	return _clock >= float(ability_cd.get(str(ab.get("id", "")), 0.0))
+
+func ability_cooldown_left(ab: Dictionary) -> float:
+	var t := float(ability_cd.get(str(ab.get("id", "")), 0.0))
+	return maxf(t - _clock, 0.0)
+
+func use_ability(ab: Dictionary) -> bool:
+	if not can_use_ability(ab):
+		return false
+	var id := str(ab.get("id", ""))
+	ability_cd[id] = _clock + maxf(float(ab.get("cooldown", 10.0)), 1.0)
+	var eff: Dictionary = ab.get("effect", {}) as Dictionary
+	var dur := maxf(float(eff.get("duration", 0.0)), 0.0)
+	if eff.has("morale_restore"):
+		morale = clampf(morale + float(eff["morale_restore"]), 0.0, 100.0)
+		if routed and morale >= MORALE_RESUME:
+			routed = false
+	if eff.has("heal"):
+		hp = minf(max_hp, hp + float(eff["heal"]))
+	if dur > 0.0:
+		if eff.has("atk_mult"):
+			buffs["atk_mult"] = {"mult": float(eff["atk_mult"]), "until": _clock + dur}
+		if eff.has("speed_mult"):
+			buffs["speed_mult"] = {"mult": float(eff["speed_mult"]), "until": _clock + dur}
+		if eff.has("armor_add"):
+			buffs["armor_add"] = {"add": float(eff["armor_add"]), "until": _clock + dur}
+	return true
+
+func _buff_clock_reset() -> void:
+	for k in buffs.keys():
+		if float(buffs[k].get("until", 0.0)) <= _clock:
+			buffs.erase(k)
 
 
 func _die() -> void:

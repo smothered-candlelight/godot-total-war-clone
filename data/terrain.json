@@ -1,4 +1,5 @@
 {
+  "name": "Green Fields (default)",
   "map_half": 80.0,
   "cell_size": 4.0,
   "spawn_x": 45.0,
@@ -51,9 +52,6 @@
     "meander": 9.0,
     "wavelength": 45.0
   },
-  "road": {
-    "half_width": 2.5
-  },
   "hills": [
     {
       "x": -8.0,
@@ -88,16 +86,129 @@
   ],
   "patches": [
     {
-      "count": 8,
-      "radius_min": 8.0,
-      "radius_max": 16.0,
+      "x": -24,
+      "z": -38,
+      "radius": 9.0,
+      "type": "forest"
+    },
+    {
+      "x": 6,
+      "z": -44,
+      "radius": 9.0,
       "type": "rough"
     },
     {
-      "count": 7,
-      "radius_min": 6.0,
-      "radius_max": 14.0,
+      "x": 28,
+      "z": -30,
+      "radius": 9.0,
       "type": "forest"
+    },
+    {
+      "x": -44,
+      "z": 30,
+      "radius": 9.0,
+      "type": "forest"
+    },
+    {
+      "x": -14,
+      "z": 40,
+      "radius": 9.0,
+      "type": "rough"
+    },
+    {
+      "x": 20,
+      "z": 38,
+      "radius": 9.0,
+      "type": "forest"
+    },
+    {
+      "x": -2,
+      "z": 0,
+      "radius": 9.0,
+      "type": "rough"
+    },
+    {
+      "x": -50.3,
+      "z": -24.8,
+      "radius": 9.7,
+      "type": "forest"
+    },
+    {
+      "x": -51.9,
+      "z": -25.2,
+      "radius": 9.2,
+      "type": "forest"
+    },
+    {
+      "x": -52.8,
+      "z": -16.3,
+      "radius": 7.6,
+      "type": "forest"
+    },
+    {
+      "x": 53.0,
+      "z": 24.9,
+      "radius": 9.0,
+      "type": "forest"
+    },
+    {
+      "x": 52.0,
+      "z": 21.6,
+      "radius": 7.7,
+      "type": "forest"
+    },
+    {
+      "x": 51.5,
+      "z": 20.4,
+      "radius": 9.9,
+      "type": "forest"
+    },
+    {
+      "x": -47.5,
+      "z": 39.8,
+      "radius": 6.2,
+      "type": "rough"
+    },
+    {
+      "x": -48.7,
+      "z": 42.2,
+      "radius": 8.3,
+      "type": "rough"
+    },
+    {
+      "x": 52.8,
+      "z": -44.1,
+      "radius": 7.0,
+      "type": "rough"
+    },
+    {
+      "x": 53.6,
+      "z": -43.8,
+      "radius": 7.2,
+      "type": "rough"
+    }
+  ],
+  "roads": [
+    {
+      "points": [
+        [
+          -80.0,
+          -10.0
+        ],
+        [
+          -20.0,
+          -4.0
+        ],
+        [
+          20.0,
+          6.0
+        ],
+        [
+          80.0,
+          2.0
+        ]
+      ],
+      "half_width": 2.5
     }
   ]
 }
