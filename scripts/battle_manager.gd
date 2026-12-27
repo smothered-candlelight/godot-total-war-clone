@@ -193,6 +193,11 @@ func _ready() -> void:
 	if OS.get_environment("TW_SQDIAG") != "":
 		var d = load("res://tw_smdiag.gd").new()
 		add_child(d)
+	if OS.get_environment("TW_END_SHOT") != "":
+		# Dev hook: end the battle shortly after start so the summary overlay can
+		# be screenshotted without playing a whole battle first.
+		get_tree().create_timer(0.5).timeout.connect(
+				func(): _end_battle(Loc.t("status_victory")))
 
 
 # Pulls every tunable out of data/settings.json (mods/ overlay wins). Missing
@@ -680,6 +685,11 @@ func _spawn_armies() -> void:
 	# Guarantee the starting scenario has no overlapping units even with exotic
 	# mod layouts: iteratively push anything closer than MIN_START_SPACING apart.
 	_resolve_overlaps()
+	# Battle-summary bookkeeping (Phase 13): capture the starting roster sizes
+	# and the clock so _end_battle can report duration, survivors and losses.
+	_battle_start_msec = Time.get_ticks_msec()
+	_initial_fighters[0] = _count_fighters(player_units)
+	_initial_fighters[1] = _count_fighters(enemy_units)
 
 
 const MIN_START_SPACING := 2.6 # units may never start closer than this (m)
@@ -698,13 +708,17 @@ func _resolve_overlaps(iterations: int = 12) -> void:
 				var d: Vector3 = u.global_position - v.global_position
 				d.y = 0.0
 				var dist := d.length()
-				if dist >= MIN_START_SPACING:
+				# Per-type spacing (Phase 13): a cavalry mount keeps more room
+				# than a foot archer, matching their body_size footprints.
+				var need := maxf(MIN_START_SPACING,
+						u.sep_radius + v.sep_radius - 0.6)
+				if dist >= need:
 					continue # far enough apart already
 				if dist < 0.01:
 					d = Vector3(1.0, 0.0, 0.0) # perfectly stacked: pick a side
 				else:
 					d /= dist
-				var push := (MIN_START_SPACING - dist) * 0.5 + 0.05
+				var push := (need - dist) * 0.5 + 0.05
 				u.global_position += d * push
 				if v.is_building:
 					continue # buildings stay put; the unit yields instead
@@ -749,7 +763,8 @@ func _spawn_buildings() -> void:
 		var hp := float(spec.get("hp", b.max_hp))
 		b.max_hp = hp
 		b.hp = hp
-		b.sep_radius = 2.4 # footprint + unit half-width clearance
+		b.sep_ext = Vector2(2.4, 2.4) # wall box + unit half-width clearance
+		b.sep_radius = 2.4
 		p.y = float(GameWorld.height_at(p.x, p.z)) if GameWorld.has_method("height_at") else 0.0
 		b.global_position = p
 		b.add_to_group("units")
@@ -1952,6 +1967,33 @@ func _order_entries() -> Array:
 	return entries
 
 
+# Squad block stretched to fill `span_along` metres along `dir` (Phase 13):
+# columns spread across the allocated span (never tighter than a formation
+# spacing step scaled down only when physically necessary), rows stay at the
+# normal cross-line spacing so the squad reads as one clustered formation that
+# covers its share of the line.
+func _stretched_block_offsets(k: int, span_along: float, dir: Vector3,
+		side: Vector3) -> Array:
+	var cols := maxi(1, int(ceil(sqrt(float(k)))))
+	var rows := int(ceil(float(k) / float(cols)))
+	# Reserve one slot of breathing room so adjacent squads never touch.
+	var target := span_along - minf(formation_spacing, span_along * 0.25)
+	if target <= 0.0:
+		return []
+	var col_sp := target / float(cols)
+	var row_sp := formation_spacing
+	var offs: Array = []
+	var idx := 0
+	for r in rows:
+		for c in cols:
+			if idx >= k:
+				break
+			offs.append(dir * ((float(c) - float(cols - 1) * 0.5) * col_sp)
+					+ side * ((float(r) - float(rows - 1) * 0.5) * row_sp))
+			idx += 1
+	return offs
+
+
 # Centered grid of k offsets (the default squad block shape), spaced by s.
 func _block_offsets(k: int, s: float) -> Array:
 	var cols := maxi(1, int(ceil(sqrt(float(k)))))
@@ -1983,7 +2025,8 @@ func _entry_slot_count(e: Dictionary) -> int:
 # positions into `out` instead of issuing orders (the drag preview uses this so
 # it always matches what the release would actually order).
 func _place_line_entry(e: Dictionary, anchor: Vector3, issue: bool,
-		out: Array) -> void:
+		out: Array, dir: Vector3 = Vector3.ZERO, side: Vector3 = Vector3.ZERO,
+		span_along: float = 0.0) -> void:
 	var units: Array = e["units"]
 	var sid := int(e["squad"])
 	if sid < 0 or units.size() == 1:
@@ -1992,11 +2035,15 @@ func _place_line_entry(e: Dictionary, anchor: Vector3, issue: bool,
 			if issue:
 				u.command_move(anchor, Vector3.ZERO)
 		return
-	# Squad entry: a rigid block around the anchor. Reuse a remembered shape
-	# when every member still has one; otherwise fall back to the default block
-	# and remember THAT as the squad's new shape.
+	# Squad entry (Phase 13): when the line is long enough to stretch, the block
+	# scales along the drag direction so it evenly fills its allocated span —
+	# squads spread out to cover the whole front instead of clumping. Otherwise
+	# reuse a remembered shape when every member still has one; fall back to the
+	# default block and remember THAT as the squad's new shape.
 	var offs: Array = []
-	if squad_shapes.has(sid):
+	if span_along > 0.0 and not dir.is_zero_approx() and units.size() >= 2:
+		offs = _stretched_block_offsets(units.size(), span_along, dir, side)
+	if offs.is_empty() and squad_shapes.has(sid):
 		var saved: Dictionary = squad_shapes[sid]
 		var complete := saved.size() == units.size()
 		for u in units:
@@ -2117,26 +2164,32 @@ func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> voi
 	for e in entries:
 		total_need += float(_entry_slot_count(e))
 
-	# The formed line respects the length of the dragged line: when the segment
-	# is long enough to hold every entry at minimum spacing, slots are stretched
-	# evenly so the formation spans exactly from a to b (a sparse selection on a
-	# long drag spreads across the whole line; a long drag never leaves units
-	# clustered at its start). When the segment is too short, fall back to fixed
-	# spacing and wrap onto parallel rows.
+	# The formed line respects the length of the dragged line (Phase 13): when
+	# the segment is long enough to hold every entry at minimum spacing, slots
+	# are stretched evenly so the formation spans exactly from a to b — and each
+	# squad's block scales to fill its allocated sub-segment, so squads never
+	# clump at one end of a long line. When the segment is too short (units x
+	# minimum spacing exceeds the drag line length), entries keep natural
+	# spacing and wrap onto parallel rows — sized by the DRAG LINE itself, not
+	# only by the map edge, so cramped orders visibly stack into multiple lines.
 	if total_need * s <= seg.length():
+		var slot_len := seg.length() / maxf(total_need, 1.0)
 		var col := 0.0
 		for e in entries:
 			var need := float(_entry_slot_count(e))
 			var center_slots := col + need * 0.5
 			col += need
-			var anchor := a + dir * (center_slots / maxf(total_need, 1.0) * seg.length())
+			var anchor := a + dir * (center_slots * slot_len)
 			anchor.x = clampf(anchor.x, -bound, bound)
 			anchor.z = clampf(anchor.z, -bound, bound)
-			_place_line_entry(e, anchor, issue, out)
+			_place_line_entry(e, anchor, issue, out, dir, side, need * slot_len)
 		return
 
-	# Capacity along the full map chord, not just the dragged segment.
-	var cap := int(floor(_chord_length(a, dir, bound) / maxf(s, 0.5))) + 1
+	# Cramped: fixed minimum spacing along the line; wrap into parallel rows as
+	# soon as the dragged segment runs out of room. The chord acts only as a
+	# safety cap so wrapped rows always stay inside the map.
+	var cap := maxi(2, int(floor(seg.length() / maxf(s, 0.5))) + 1)
+	cap = mini(cap, maxi(int(floor(_chord_length(a, dir, bound) / maxf(s, 0.5))) + 1, 2))
 	var row_offs := _lateral_offsets(a, side, bound, s)
 
 	var line_i := 0
@@ -2453,12 +2506,99 @@ func _capture_screenshot(tag: String) -> void:
 	print("[BattleManager] screenshot saved (%d): %s (err=%d)" % [_shot_count, path, err])
 
 
+var _battle_start_msec := 0
+var _initial_fighters := {0: 0, 1: 0}
+var _end_panel = null
+
+func _count_fighters(list) -> int:
+	var n := 0
+	for u in list:
+		if u != null and is_instance_valid(u) and not u.dead and not u.is_building:
+			n += 1
+	return n
+
 func _end_battle(message: String) -> void:
 	battle_over = true
 	print("[BattleManager] Battle over: ", message)
 	_status_label.text = message
 	_status_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.2))
 	_status_label.add_theme_font_size_override("font_size", 36)
+	if _end_panel != null and is_instance_valid(_end_panel):
+		return # already summarised
+	_show_battle_summary(message)
+
+# Full-screen summary overlay (Phase 13): battle result, duration, surviving
+# and lost units per side, and a button back to the pre-battle menu.
+func _show_battle_summary(message: String) -> void:
+	var duration := maxf(float(Time.get_ticks_msec() - _battle_start_msec) / 1000.0, 0.0)
+	var t_txt := "%02d:%02d" % [int(duration / 60.0), int(fmod(duration, 60.0))]
+	var p_alive := _count_fighters(player_units)
+	var e_alive := _count_fighters(enemy_units)
+	var p_start := int(_initial_fighters.get(0, 0))
+	var e_start := int(_initial_fighters.get(1, 0))
+
+	var root := Control.new()
+	root.name = "BattleSummary"
+	_ui_layer.add_child(root)
+	# A Control parented straight to a CanvasLayer does not inherit the viewport
+	# rect, so pin it explicitly and re-pin on resize (same trick as the squad
+	# manager overlay).
+	get_viewport().size_changed.connect(func():
+			if is_instance_valid(root):
+				root.size = get_viewport().get_visible_rect().size)
+	root.size = get_viewport().get_visible_rect().size
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.0, 0.0, 0.0, 0.55)
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	root.add_child(center)
+
+	var panel := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.09, 0.1, 0.13, 0.96)
+	sb.border_color = Color(1.0, 0.85, 0.2)
+	sb.set_border_width_all(2)
+	sb.set_content_margin_all(24.0)
+	panel.add_theme_stylebox_override("panel", sb)
+	center.add_child(panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 14)
+	panel.add_child(vbox)
+
+	var title := Label.new()
+	title.text = Loc.t("battle_end_title") + "\n" + message
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 30)
+	title.add_theme_color_override("font_color", Color(1.0, 0.85, 0.2))
+	vbox.add_child(title)
+
+	var stats := Label.new()
+	stats.text = "\n".join([
+			Loc.t("end_duration", [t_txt]),
+			Loc.t("end_player", [p_alive, p_start, maxi(p_start - p_alive, 0)]),
+			Loc.t("end_enemy", [e_alive, e_start, maxi(e_start - e_alive, 0)]),
+		])
+	stats.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	stats.add_theme_font_size_override("font_size", 20)
+	vbox.add_child(stats)
+
+	var spacer := Control.new()
+	spacer.custom_minimum_size = Vector2(0, 8)
+	vbox.add_child(spacer)
+
+	var btn := Button.new()
+	btn.text = Loc.t("end_return_menu")
+	btn.custom_minimum_size = Vector2(300, 44)
+	btn.pressed.connect(func():
+			get_tree().change_scene_to_file("res://menu/main_menu.tscn"))
+	vbox.add_child(btn)
+
+	_end_panel = root
 
 
 func _physics_process(_delta: float) -> void:
@@ -2527,21 +2667,18 @@ func grid_separation_impulse(u) -> Vector3:
 	var imp := Vector3.ZERO
 	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
 		return imp
-	for id in sim_grid.nearby(u.global_position, UnitScript.SEPARATION_RADIUS * 2.0):
+	# Query with the unit's own footprint-scaled radius: big mounts and buildings
+	# claim more room than the legacy fixed constant, so neighbours must be found
+	# with a matching cutoff or they would slide straight through each other.
+	for id in sim_grid.nearby(u.global_position, u.sep_query_radius()):
 		if id == u.sim_index or id >= _all_units.size():
 			continue
 		var other = _all_units[id]
 		if other == null or other == u or not is_instance_valid(other) or other.dead:
 			continue
-		var off = u.global_position - other.global_position
-		off.y = 0.0
-		var d = off.length()
-		# Buildings have a wider collision disc (sep_radius > normal units), so
-		# marching troops slide around them instead of walking through walls.
-		var r := maxf(UnitScript.SEPARATION_RADIUS,
-				maxf(u.sep_radius, other.sep_radius if other.get("is_building") else UnitScript.SEPARATION_RADIUS))
-		if d < r and d > 0.01:
-			imp += (off / d) * (r - d)
+		# Per-type AABB footprints (Phase 13): buildings have a wider collision
+		# box, so marching troops slide around walls instead of through them.
+		imp += u.separation_push_from(other)
 	return imp
 
 

@@ -540,6 +540,9 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 12: morale/routing, abilities, map database -------------------
 	await _run_phase12_tests(mgr, cam)
 
+	# --- Phase 13: footprints, line stretch/wrap, squad DnD, end screen ------
+	await _run_phase13_tests(mgr, cam)
+
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
 	mgr._select_all()
@@ -1509,3 +1512,168 @@ func _run_phase12_tests(mgr, cam) -> void:
 		check("reload_map restores the previous map", str(gw.map_path) == old_path)
 	else:
 		check("GameWorld.reload_map available", false)
+
+
+func _run_phase13_tests(mgr, cam) -> void:
+	# --- Data-driven body sizes ------------------------------------------------
+	var f := FileAccess.open("res://data/units.json", FileAccess.READ)
+	check("units.json readable for footprint check", f != null)
+	if f != null:
+		var j = JSON.parse_string(f.get_as_text())
+		f.close()
+		var all_ok := j is Dictionary
+		for t in ["archer", "sword", "spear", "pike", "cavalry", "axemen"]:
+			if not (j is Dictionary and j.has(t) and (j[t] as Dictionary).has("body_size")):
+				all_ok = false
+		check("every combat type defines body_size", all_ok)
+
+	# Existing spawned units: cavalry footprint strictly larger than foot.
+	var cav = null
+	var foot = null
+	for u in mgr._all_units:
+		if u != null and is_instance_valid(u) and not u.dead and u.team == 0 \
+				and not u.is_building:
+			if str(u.type_id) == "cavalry" and cav == null:
+				cav = u
+			elif str(u.type_id) == "sword" and foot == null:
+				foot = u
+	check("a live cavalry and a live foot unit exist", cav != null and foot != null)
+	if cav != null and foot != null:
+		check("cavalry footprint wider than a foot soldier",
+				cav.sep_ext.x > foot.sep_ext.x)
+		check("cavalry collision radius larger than a foot soldier",
+				cav.sep_radius > foot.sep_radius)
+
+	# Footprint separation maths: overlapping boxes push, far units do not.
+	var uscript := load("res://scripts/unit.gd")
+	var ua = uscript.new()
+	ua.setup("sword", 0)
+	var ub = uscript.new()
+	ub.setup("sword", 0)
+	mgr.add_child(ua)
+	mgr.add_child(ub)
+	ua.global_position = Vector3(1.0, 0.0, 1.0)
+	ub.global_position = Vector3(1.0 + ua.sep_ext.x + ub.sep_ext.x - 1.0, 0.0, 1.0) # deep overlap
+	var push_near: Vector3 = ua.separation_push_from(ub)
+	check("overlapping foot units push apart", push_near.length() > 0.5)
+	ub.global_position = Vector3(8.0, 0.0, 1.0)
+	var push_far: Vector3 = ua.separation_push_from(ub)
+	check("distant units feel no push", push_far.is_zero_approx())
+	# Cavalry claim more room than foot along their long axis.
+	var uc = uscript.new()
+	uc.setup("cavalry", 0)
+	mgr.add_child(uc)
+	uc.global_position = Vector3(1.0, 0.0, 20.0)
+	ub.global_position = Vector3(1.0, 0.0, 20.0 + uc.sep_ext.y + ub.sep_ext.y - 0.2) # just inside its depth
+	var push_cav: Vector3 = uc.separation_push_from(ub)
+	check("cavalry footprint pushes a foot unit apart", push_cav.length() > 0.15)
+	for n in [ua, ub, uc]:
+		mgr.remove_child(n)
+		n.queue_free()
+
+	# --- Line stretch: squads scale to fill their allocated span --------------
+	var free_units: Array = []
+	for u in mgr.player_units:
+		if u != null and is_instance_valid(u) and not u.dead \
+				and not u.is_building and int(u.squad_id) < 0:
+			free_units.append(u)
+	if free_units.size() >= 3:
+		var trio: Array = free_units.slice(0, 3)
+		var sid13: int = mgr._create_squad(trio.duplicate())
+		mgr._clear_selection()
+		for u in trio:
+			mgr.selection.append(u)
+		var out13a: Array = []
+		mgr._line_place_entries(Vector3(-60.0, 0.0, 40.0), Vector3(60.0, 0.0, 40.0),
+				false, out13a)
+		var sh13: Dictionary = mgr.squad_shapes.get(sid13, {})
+		check("stretched line order remembers the squad shape", sh13.size() == 3)
+		if sh13.size() == 3:
+			var vals: Array = sh13.values()
+			var maxd := 0.0
+			for i in vals.size():
+				for j2 in range(i + 1, vals.size()):
+					maxd = maxf(maxd, (vals[i] as Vector3).distance_to(vals[j2] as Vector3))
+			check("squad block stretches to fill the long line",
+					maxd > mgr.formation_spacing * 4.0)
+		mgr._disband_squad(sid13)
+		mgr.squad_shapes.erase(sid13)
+
+	# --- Line wrap: cramped drag lines stack into multiple rows ----------------
+	if free_units.size() >= 5:
+		var quad: Array = free_units.slice(3, 7)
+		mgr._clear_selection()
+		mgr.selection.assign(quad)
+		var la := Vector3(-3.0, 0.0, -45.0)
+		var lb := Vector3(3.0, 0.0, -45.0) # 6 m line at 3.5 spacing -> must wrap
+		var out13: Array = []
+		mgr._line_place_entries(la, lb, false, out13)
+		check("cramped line produces placements for every unit", out13.size() == quad.size())
+		if out13.size() == quad.size():
+			var side := Vector3(0.0, 0.0, 1.0) # perpendicular of the drawn line
+			var distinct := {}
+			for pnt in out13:
+				distinct[round((pnt as Vector3).dot(side) * 2.0)] = true
+			check("cramped drag line wraps into parallel rows", distinct.size() >= 2)
+		mgr._clear_selection()
+
+	# --- Squad manager drag & drop (ungrouped chip -> squad row) ---------------
+	if free_units.size() >= 6:
+		var pair: Array = [free_units[3], free_units[4]]
+		var sid13d: int = mgr._create_squad(pair.duplicate())
+		mgr._open_squad_manager()
+		await get_tree().process_frame
+		var sm = mgr._squad_manager
+		check("squad manager opens for the drag test", sm != null)
+		if sm != null:
+			var target_u = free_units[5]
+			var chip = null
+			for b in sm.find_children("*", "Button", true, false):
+				if b.has_meta("chip_unit") and b.get_meta("chip_unit") == target_u:
+					chip = b
+					break
+			check("drag target unit has a chip button", chip != null)
+			if chip != null:
+				# Pickup via the real handler (the chip may sit outside the
+				# scroll viewport, so drive it directly).
+				var mb_press := _mouse(MOUSE_BUTTON_LEFT, true, Vector2.ZERO)
+				sm._on_chip_input(mb_press, chip, target_u)
+				check("pressing a chip starts the drag", sm._dragging == target_u)
+				var pass_ok := true
+				for b in sm.find_children("*", "Button", true, false):
+					if b.mouse_filter != Control.MOUSE_FILTER_IGNORE:
+						pass_ok = false
+				check("chips stop swallowing events while dragging", pass_ok)
+				# Drop target: a full-rect stand-in row so the release point is
+				# guaranteed to hit it regardless of scroll position.
+				var dummy := PanelContainer.new()
+				dummy.name = "TestDropRow"
+				dummy.set_meta("sid", sid13d)
+				dummy.set_anchors_preset(Control.PRESET_FULL_RECT)
+				sm.add_child(dummy)
+				sm._row_rows.insert(0, dummy)
+				# Headless push_input never updates the GUI cursor position, so
+				# drive the overlay's own handler directly (the drop target row
+				# is the full-rect stand-in inserted at the front of _row_rows).
+				await get_tree().process_frame
+				sm._gui_input(_mouse(MOUSE_BUTTON_LEFT, false, Vector2.ZERO)) # release
+				await get_tree().process_frame
+				check("dropping on the squad row assigns the unit",
+						int(target_u.squad_id) == sid13d)
+				check("drag state clears after the drop", sm._dragging == null)
+			mgr._close_squad_manager()
+			await get_tree().process_frame
+
+	# --- Battle end summary ----------------------------------------------------
+	mgr._end_battle("TEST END")
+	check("end battle raises battle_over", mgr.battle_over)
+	check("battle summary panel shown", mgr._end_panel != null
+			and is_instance_valid(mgr._end_panel))
+	if mgr._end_panel != null and is_instance_valid(mgr._end_panel):
+		var btns: Array = mgr._end_panel.find_children("*", "Button", true, false)
+		check("summary panel has a return button", btns.size() >= 1
+				and not str(btns[0].text).is_empty())
+		mgr._end_panel.queue_free()
+	mgr._end_panel = null
+	mgr.battle_over = false
+	mgr._status_label.text = ""

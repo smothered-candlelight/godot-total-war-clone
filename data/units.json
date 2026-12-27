@@ -37,6 +37,11 @@
           "morale_restore": 35
         }
       }
+    ],
+    "body_size": [
+      1.4,
+      1.3,
+      1.4
     ]
   },
   "sword": {
@@ -76,6 +81,11 @@
           "duration": 8.0
         }
       }
+    ],
+    "body_size": [
+      1.6,
+      1.5,
+      1.6
     ]
   },
   "spear": {
@@ -116,6 +126,11 @@
           "duration": 8.0
         }
       }
+    ],
+    "body_size": [
+      1.6,
+      1.5,
+      1.7
     ]
   },
   "pike": {
@@ -157,6 +172,11 @@
           "duration": 8.0
         }
       }
+    ],
+    "body_size": [
+      1.6,
+      1.5,
+      2.0
     ]
   },
   "cavalry": {
@@ -197,6 +217,11 @@
           "morale_restore": 35
         }
       }
+    ],
+    "body_size": [
+      2.0,
+      1.6,
+      2.8
     ]
   },
   "javelin": {
@@ -239,6 +264,11 @@
           "morale_restore": 35
         }
       }
+    ],
+    "body_size": [
+      1.4,
+      1.4,
+      1.8
     ]
   },
   "axemen": {
@@ -280,6 +310,11 @@
           "morale_restore": 35
         }
       }
+    ],
+    "body_size": [
+      1.7,
+      1.6,
+      1.7
     ]
   },
   "building": {
@@ -297,6 +332,11 @@
     "bonus": {},
     "armor": 0.3,
     "building_damage": 1.0,
-    "morale": 100
+    "morale": 100,
+    "body_size": [
+      2.8,
+      2.6,
+      2.8
+    ]
   }
 }

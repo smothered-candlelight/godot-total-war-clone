@@ -26,6 +26,11 @@
         "status_disbanded": "Disbanded Squad %d",
         "unit_row_fmt": "%s  %d%%",
         "help_button_tooltip": "Show or hide the controls help panel (same as F8). Keep this visible if you cannot reach F8.",
-        "status_ability_used": "Ability: %s — used by %d unit(s)"
+        "status_ability_used": "Ability: %s — used by %d unit(s)",
+        "battle_end_title": "BATTLE SUMMARY",
+        "end_duration": "Duration: %s",
+        "end_player": "Your army: %d/%d survivors (%d lost)",
+        "end_enemy": "Enemy army: %d/%d survivors (%d lost)",
+        "end_return_menu": "Return to battle menu"
     }
 }

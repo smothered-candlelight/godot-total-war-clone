@@ -25,6 +25,10 @@ extends RefCounted
 #   morale          - starting morale 0..100; erosion/routing see unit.gd
 #   abilities       - Array of {id, name?, cooldown, effect:{atk_mult|speed_mult|
 #                    armor_add (with duration) or morale_restore|heal}}
+#   body_size       - [width, height, depth] metres. Scales the 3D box model
+#                    and derives the unit's collision footprint (plus a small
+#                    clearance): cavalry get big rectangular mounts, foot
+#                    soldiers stay compact. Defaults to [1.6, 1.4, 1.6].
 
 # static var (not const) so JSON overlays can add/replace entries.
 static var TYPES := {
@@ -150,6 +154,7 @@ static func get_data(type_id: String) -> Dictionary:
 		"ranged": false, "speed": 5.0, "bonus": {},
 		"armor": 0.0, "armor_piercing": 0.0, "block": 0.0, "dodge": 0.0,
 		"parry": 0.0, "building_damage": 1.0, "charge_bonus": 1.0, "morale": 100.0,
+		"body_size": [1.6, 1.4, 1.6],
 	}
 	TYPES[type_id] = fallback
 	return fallback

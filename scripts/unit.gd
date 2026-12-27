@@ -4,6 +4,12 @@ extends Node3D
 const UnitData := preload("res://scripts/unit_data.gd")
 
 const SEPARATION_RADIUS := 2.0
+# Per-type footprints (Phase 13): `body_size` in units.json scales the 3D box
+# model and derives an axis-aligned collision footprint (`sep_ext`, half-width
+# and half-depth in metres including clearance). Separation resolves like an
+# AABB overlap — a wide cavalry horse claims more room than a foot archer — so
+# units of different sizes can never stack on the same square metre.
+const SEP_MARGIN := 0.2 # extra clearance added to each body half-width/depth
 # Legacy fixed tick; per-type `atk_rate` in the unit data supersedes it.
 # Kept as the fallback cadence for data without an atk_rate.
 const ATTACK_TICK := 1.0 # seconds between attack ticks
@@ -69,7 +75,11 @@ var squad_id: int = -1
 # can order attacks against but which auto-targeting ignores. They block
 # movement through their `sep_radius` and fight back with their own attack.
 var is_building: bool = false
-var sep_radius: float = SEPARATION_RADIUS # collision radius for separation
+var sep_radius: float = SEPARATION_RADIUS # largest footprint half-extent (queries)
+# Collision footprint half-extents (x, z) including SEP_MARGIN — set from the
+# unit type's `body_size` in setup(). Defaults match a 1.6m foot soldier.
+var body_size := Vector3(1.6, 1.4, 1.6)
+var sep_ext := Vector2(SEPARATION_RADIUS, SEPARATION_RADIUS)
 
 var _attack_cd := 0.0
 var _label_timer := 0.0
@@ -118,11 +128,23 @@ func setup(p_type_id: String, p_team: int) -> void:
 		volley_mode = bool(data["default_volley"])
 	if data.has("default_snipe"):
 		snipe_mode = bool(data["default_snipe"])
+	_apply_body_size(data)
 	_build_visuals(data)
 
 
 func _ready() -> void:
 	_mgr = get_parent()
+
+
+# Data-driven size model (Phase 13): `body_size` [w,h,d] per unit type scales
+# the mesh AND derives the collision footprint. Types without the field keep
+# the default foot-soldier proportions, so old data keeps working.
+func _apply_body_size(data: Dictionary) -> void:
+	var bs = data.get("body_size", null)
+	if bs != null and (bs as Array).size() >= 3:
+		body_size = Vector3(float(bs[0]), float(bs[1]), float(bs[2]))
+	sep_ext = Vector2(body_size.x * 0.5, body_size.z * 0.5) + Vector2(SEP_MARGIN, SEP_MARGIN)
+	sep_radius = maxf(sep_ext.x, sep_ext.y)
 
 
 func _build_visuals(data: Dictionary) -> void:
@@ -131,12 +153,13 @@ func _build_visuals(data: Dictionary) -> void:
 		_build_ring_and_label(data)
 		_refresh_label()
 		return
-	# Blob body: a colored box standing on the ground.
+	# Blob body: a colored box standing on the ground; size comes from the
+	# type's `body_size` so cavalry read as big rectangular mounts.
 	var mesh := BoxMesh.new()
-	mesh.size = Vector3(1.6, 1.4, 1.6)
+	mesh.size = body_size
 	_blob = MeshInstance3D.new()
 	_blob.mesh = mesh
-	_blob.position = Vector3(0, 0.7, 0)
+	_blob.position = Vector3(0, body_size.y * 0.5, 0)
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color = _team_tint(data["color"] as Color)
 	_base_material = mat
@@ -171,10 +194,12 @@ func _build_building_visuals(data: Dictionary) -> void:
 
 
 func _build_ring_and_label(data: Dictionary) -> void:
-	# Selection ring (hidden until selected).
+	# Selection ring (hidden until selected). Sized from the unit's footprint so
+	# big cavalry mounts and buildings get a ring that actually surrounds them.
+	var rr := maxf(sep_ext.x, sep_ext.y) + 0.25
 	var ring_mesh := CylinderMesh.new()
-	ring_mesh.top_radius = 1.3
-	ring_mesh.bottom_radius = 1.3
+	ring_mesh.top_radius = rr
+	ring_mesh.bottom_radius = rr
 	ring_mesh.height = 0.05
 	_ring = MeshInstance3D.new()
 	_ring.mesh = ring_mesh
@@ -375,7 +400,9 @@ func _process(delta: float) -> void:
 	# blobs (fighting at a chokepoint, parked after an order) could pile into the
 	# exact same spot. Idle units therefore also get a direct positional push so
 	# they can never overlap.
-	if not is_building and not has_move_order and attack_target == null:
+	# Always on (Phase 13): units fighting a target or holding an order still
+	# get pushed apart, so blobs never overlap even while engaged.
+	if not is_building:
 		var push := _separation_impulse() * separation_push_speed() * sim_delta
 		if push.length_squared() > 0.0001:
 			global_position.x = clampf(global_position.x + push.x, -_bound(), _bound())
@@ -481,13 +508,38 @@ func _separation_impulse() -> Vector3:
 		var other := u as Unit
 		if other == null or other == self or not is_instance_valid(other) or other.dead:
 			continue
-		var offset := global_position - other.global_position
-		offset.y = 0.0
-		var d := offset.length()
-		var r := maxf(SEPARATION_RADIUS, other.sep_radius)
-		if d < r and d > 0.01:
-			imp += (offset / d) * (r - d)
+		imp += separation_push_from(other)
 	return imp
+
+# Query radius for spatial-grid neighbours: big footprints (cavalry, buildings)
+# need a wider search than the legacy fixed constant.
+func sep_query_radius() -> float:
+	return maxf(SEPARATION_RADIUS, sep_radius) * 2.0 + 1.0
+
+# Box-overlap separation between two units using their per-type footprints
+# (Phase 13). Each unit contributes an axis-aligned rectangle of half-width
+# sep_ext.x and half-depth sep_ext.y; when the rectangles overlap the pair is
+# pushed apart along whichever axis penetrates least. Rotation is ignored —
+# footprints stay world-aligned, which keeps the maths cheap and stable.
+func separation_push_from(other) -> Vector3:
+	var off: Vector3 = global_position - other.global_position
+	off.y = 0.0
+	var oext: Vector2 = other.sep_ext
+	var ex: float = sep_ext.x + oext.x
+	var ez: float = sep_ext.y + oext.y
+	var ox := ex - absf(off.x)
+	var oz := ez - absf(off.z)
+	if ox <= 0.0 or oz <= 0.0:
+		return Vector3.ZERO
+	if ox <= oz:
+		var sx := signf(off.x)
+		if absf(off.x) < 0.001:
+			sx = 1.0 # perfectly stacked on this axis: pick a side deterministically
+		return Vector3(sx, 0.0, 0.0) * ox
+	var sz := signf(off.z)
+	if absf(off.z) < 0.001:
+		sz = 1.0
+	return Vector3(0.0, 0.0, sz) * oz
 
 
 # --- Defensive attributes (Phase 12) -------------------------------------

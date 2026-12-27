@@ -30,6 +30,7 @@ signal closed
 var _rows_vbox: VBoxContainer
 var _row_rows: Array = [] # [{ "panel": PanelContainer, "sid": int }]
 var _dragging = null # Unit currently being dragged (or null)
+var _hover_row = null # squad row highlighted as the current drop target
 var _ghost: Label # floating label following the cursor during a drag
 var _add_popup = null # Control overlay for the searchable add-unit popup
 var _add_target := -1 # squad id the open add popup belongs to (-1 = ungrouped)
@@ -283,6 +284,11 @@ func _on_chip_input(event: InputEvent, chip: Button, u) -> void:
 	chip.accept_event()
 	mgr.get_viewport().set_input_as_handled()
 	_dragging = u
+	# Phase 13 fix: while a unit is in the air, every chip/row Button must stop
+	# swallowing mouse events — otherwise releasing over the target row's chips
+	# or its "Disband"/"Add unit" buttons never reaches this control's _gui_input
+	# and the drop silently fails.
+	_set_drag_input(true)
 	_ghost.text = str(chip.text)
 	_ghost.position = get_global_mouse_position() + Vector2(12, 12)
 	_ghost.visible = true
@@ -294,16 +300,80 @@ func _gui_input(event: InputEvent) -> void:
 	var mm := event as InputEventMouseMotion
 	if mm != null:
 		_ghost.global_position = get_global_mouse_position() + Vector2(12, 12)
+		# Highlight the row currently under the cursor as the drop target.
+		var row = _row_under_mouse()
+		if row != _hover_row:
+			_set_row_hover(_hover_row, false)
+			_hover_row = row
+			_set_row_hover(row, true)
 	elif event is InputEventMouseButton \
-			and (event as InputEventMouseButton).pressed \
 			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
-		var u = _dragging
-		_dragging = null
-		_ghost.visible = false
+		# Drop on release (Phase 13: previously only a second press completed the
+		# drop, which users read as "the drop silently failed").
 		accept_event()
-		var drop = _row_under_mouse()
-		if drop != null:
-			_drop_unit(u, int(drop.get_meta("sid", -1)))
+		_finish_drag()
+
+
+# A drag released outside this overlay's rect (e.g. over the battlefield) never
+# reaches _gui_input; without this fallback _dragging would stay stuck and the
+# chips would keep ignoring mouse input until the next press.
+func _input(event: InputEvent) -> void:
+	if _dragging == null:
+		return
+	if event is InputEventMouseButton \
+			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT \
+			and not (event as InputEventMouseButton).pressed:
+		# Release anywhere ends the drag. Inside this overlay _gui_input already
+		# completed it; this fallback only matters for releases over the
+		# battlefield, where no GUI control receives the event.
+		_finish_drag()
+
+
+func _finish_drag() -> void:
+	var u = _dragging
+	_dragging = null
+	_ghost.visible = false
+	_set_drag_input(false)
+	_set_row_hover(_hover_row, false)
+	_hover_row = null
+	var drop = _row_under_mouse()
+	if drop != null:
+		_drop_unit(u, int(drop.get_meta("sid", -1)))
+
+
+# Toggle every Button inside the rows between STOP and IGNORE (Phase 13).
+func _set_drag_input(pass_through: bool) -> void:
+	for b in find_children("*", "Button", true, false):
+		if is_instance_valid(b):
+			b.mouse_filter = Control.MOUSE_FILTER_IGNORE \
+					if pass_through else Control.MOUSE_FILTER_STOP
+
+
+# Border highlight for the hovered drop-target row; remembers each row's own
+# border style so it can be restored exactly.
+func _set_row_hover(panel, on: bool) -> void:
+	if panel == null or not is_instance_valid(panel):
+		return
+	var sb := panel.get_theme_stylebox("panel") as StyleBoxFlat
+	if sb == null:
+		return
+	if not panel.has_meta("sm_orig_border"):
+		panel.set_meta("sm_orig_border", {
+				"color": sb.border_color,
+				"w": [sb.border_width_left, sb.border_width_top,
+						sb.border_width_right, sb.border_width_bottom],
+			})
+	var orig: Dictionary = panel.get_meta("sm_orig_border")
+	if on:
+		sb.border_color = Color(1.0, 0.85, 0.2)
+		sb.border_width_all = 3
+	else:
+		sb.border_color = orig["color"]
+		var w: Array = orig["w"]
+		sb.border_width_left = int(w[0])
+		sb.border_width_top = int(w[1])
+		sb.border_width_right = int(w[2])
+		sb.border_width_bottom = int(w[3])
 
 
 # Returns the squad-row panel under the mouse (UngroupedRow => sid -1).
