@@ -334,33 +334,34 @@ grid rebuild).
   separation push, line-order geometry incl. the map-edge case, preview==order
   consistency, F8 toggle, squad-manager rows + searchable add popup).
 
-## Session handoff (pick this up next)
+## Phase 12 (shipped, `bdedf2d`): extended combat, morale/routing, abilities, map database, pre-battle menu
 
-State: single clean `main` on GitHub — the `phase7-input-settings` branch was
-fully merged into local `main` and deleted (remote + local); `190f8e4` bumped
-the project to Godot 4.8 and `7acac39`+ shipped Phase 9, the bonus features and
-Phase 11. Everything is covered by the 178-check headless suite.
+- **Extended combat attributes** (`data/units.json`, `scripts/unit.gd`,
+  `scripts/unit_data.gd`): per-type `atk_rate`, `armor`, `armor_piercing`,
+  `dodge`, `parry`, `block`, `block_reduction`, `charge_bonus` (melee damage
+  multiplier within `CHARGE_WINDOW` of moving), and `building_damage`.
+- **Morale & routing**: wounds erode morale (`MORALE_HIT_FACTOR`); units rout
+  at `<= 25` morale (fleeing away from threats and unable to attack) and slowly
+  recover out of enemy contact (`> 25 m`) until rallying at `>= 55`. Morale
+  also scales outgoing attack damage (`55%–100%`).
+- **Active unit abilities**: per-type `abilities` array in `data/units.json`
+  (*Salvo*, *Rally*, *Shield Wall*, *Brace Shields*, *Pike Wall*, *Thunder
+  Charge*, *Quickdraw*, *Frenzy*) with simulation-clock cooldowns and timed
+  buffs (`atk_mult`, `speed_mult`, `armor_add`) or instant `morale_restore` /
+  `heal`. A dynamic ability bar appears in the unit panel for the current
+  selection.
+- **Database-driven maps & 3D terrain polish** (`scripts/game_world.gd`,
+  `data/maps/`): `GameWorld.reload_map()` loads any map JSON with polyline
+  `"roads"`, ASCII `"grid"` / `"grid_chars"` cell overrides, explicit patches,
+  smoothstep `"hills"` with finite-difference slope normals (`_slope_normal`),
+  and single-draw-call `MultiMeshInstance3D` trees (forests) and rocks (rough
+  ground). Ships *Highland Pass*, *River Valley*, and *Village War*.
+- **Pre-battle setup menu** (`menu/main_menu.tscn`, `menu/main_menu.gd`,
+  `scripts/game_setup.gd`): new entry scene allowing map selection and per-team
+  unit composition via `GameSetup` autoload. Headless/automated runs skip it
+  with `TW_SELFTEST=1` or `TW_AUTOSTART=1` (and optional `TW_MAP=...`).
 
-Next, in rough order of value:
-
-1. **Army distinguishability.** Colour currently encodes unit *type*, so friendly
-   and enemy armies are indistinguishable at a glance. Keep type colour for the
-   label/icon and add an army tint or border stripe; `scripts/unit.gd`'s
-   `_team_tint()` is where the blob colour is decided.
-2. **Kiting toggle** (user-designated separate feature). `battle.kite_on_volley`
-   plus stand-off retargeting in `Unit._process`; see the backlog note above.
-3. **Visible arrow projectiles.** Damage is applied instantly with no visual
-   today; instanced quads with a short lifetime would do it without waiting on
-   4.8 trail effects.
-4. **RMB-drag to extend a friendly line**, then **special abilities** as buttons
-   under each unit-panel row.
-
-Useful entry points if something looks broken: `TW_SELFTEST=1` runs the 178-check
-suite (deterministic across repeated runs), `TW_MARKER_SHOT=1` screenshots both
-order-marker states, `TW_DRAGTEST=1` does the drag-box shots. `--check-only --script <file>` reports a spurious "GameWorld not
-found" for scripts that use the autoload; it is not a real error.
-
-## Phase 13 (committed e74f7c2) — body footprints, formation fixes, DnD, end screen
+## Phase 13 (shipped, `e74f7c2`): body footprints, formation stretch/wrap, squad DnD, battle summary
 
 - `data/units.json` gained `body_size: [w,h,d]` per type. `scripts/unit.gd`
   applies it to the 3D blob scale and derives `sep_ext` (half-extents + 0.2 m
@@ -375,11 +376,92 @@ found" for scripts that use the autoload; it is not a real error.
   actual "silent drop failure" fix), drops complete on button **release** in both
   `_gui_input` and the `_input` fallback, target rows highlight under the cursor.
 - Battle end shows a summary panel: duration, per-side survivors/losses, and a
-  Return-to-battle-menu button (`_show_battle_summary`, strings in data/strings.json).
+  Return-to-battle-menu button (`_show_battle_summary`, strings in `data/strings.json`).
 - New hooks: `TW_END_SHOT=1` ends the battle shortly after start so the summary
-  overlay can be screenshotted. Suite is now 215 checks (213 on alt maps, which
-  skip the two default-map terrain checks).
+  overlay can be screenshotted. Suite is now **215 checks** (213 on alt maps,
+  which skip the two default-map terrain checks).
 
-Known follow-ups: kill/casualty tracking beyond roster counts; main-menu labels
-are still hard-coded literals (not in data/strings.json); cavalry body_size is a
-simple wide box — a mounted-mesh special case could come later.
+## Phase 14 (shipped): code-review fixes, orbit cursor lock, formations, pathfinding, soft-goal & squad targeting
+
+All 7 user-reported issues and every bug/cleanup item from the Phase 13 code
+review have been implemented and verified across all 4 maps (**243 checks** on
+default map, **241** on each alternate map, plus `test_combat.gd` and
+`bench_sim.gd`).
+
+### User-reported issues resolved
+
+1. **Middle-drag camera orbit cursor lock (`battle_camera.gd`)**: replaced
+   coordinate-mismatched manual cursor warping with `Input.MOUSE_MODE_CAPTURED`
+   while middle-drag orbit is held, saving/restoring the viewport cursor on
+   release, window focus loss, or scene exit — unbounded rotation with no
+   warp-back reversal.
+2. **Squad Manager `+ New squad` (`scripts/squad_manager.gd`, `scripts/battle_manager.gd`)**:
+   added a `+ New squad` button in the Squad Manager header; empty draft player
+   squads stay alive while the overlay is open so chips can be dragged/added
+   in, and still-empty drafts are pruned automatically on close. Also fixed
+   `Unassigned`'s `+ Add unit` picker to exclude already-unassigned units.
+3. **Squad movement preview & overlapping squads (`scripts/battle_manager.gd`)**:
+   stopped `_place_line_entry()` from mutating `squad_shapes` during previews;
+   grouped non-contiguous squad members in `_order_entries()`; advanced cramped
+   wrapped rows by full squad block depth; arranged multiple shape-remembering
+   squads on non-overlapping anchors in `_order_targets()`; and skipped preview
+   boxes behind the camera plane.
+4. **Single-rank line formation for 3+ unit squads (`scripts/battle_manager.gd`)**:
+   `_stretched_block_offsets()` and `_line_place_entries()` now compute columns
+   from `span_along / formation_spacing`, placing all members of a 3+ unit
+   squad into ONE single rank whenever the dragged line has room.
+5. **Head-on pathfinding slip heuristic (`scripts/unit.gd`)**: added right-hand
+   lateral steering (`Vector3(-desired.z, 0, desired.x)`) whenever separation
+   pushes oppose desired travel direction, so opposing units slip past each
+   other and around static buildings without deadlocking.
+6. **Cross-army collisions & `sim_index` stability (`scripts/battle_manager.gd`, `scripts/unit.gd`)**:
+   fixed the `_all_units.filter()` index-drift bug by resolving all spatial-grid
+   and parallel-scan IDs through stable `_units_by_id` (`unit_by_sim_index()`),
+   ensuring collisions and targeting work reliably across all armies even after
+   casualties. Melee attack orders now halt at physical contact stand-off.
+7. **Soft-goal attack orders & squad-level targeting (`scripts/unit.gd`, `scripts/battle_manager.gd`)**:
+   - Designated targets act as a soft goal: units en route engage immediate
+     threats in close/melee range first without clearing `attack_target` /
+     `attack_target_squad`, then resume pursuit once the threat is dealt with.
+   - Enemy columns now spawn in team-1 squads (filtered out of the player UI);
+     targeting any squad member records `attack_target_squad` and automatically
+     switches to the nearest surviving squad member on death until the entire
+     squad is destroyed.
+
+### Additional code-review fixes & cleanup
+
+- Boolean settings (`camera.rotate_enabled`, `camera.pan_enabled`,
+  `camera.orbit_lock_cursor` / `orbit_warp_enabled`, `markers.enabled`,
+  `markers.show_range_rings`) now use `Settings.getb()`.
+- Ranged attacks now pass through `Unit.resolve_hit(raw, type_id, false)` so
+  armor, `armor_piercing`, and `dodge` apply; `dodge` uses an independent RNG
+  roll from `parry`/`block`.
+- Parallel target scans exclude buildings (`is_building`) in both dispatch and
+  apply.
+- Separated transient `_toast_label` feedback from `_status_label`; fixed
+  `_apply_formation("line" / "column")` axes and map-border centering; fixed
+  `_face_towards()` direction vector; fixed `_spawn_friendly_at_camera()` XZ
+  overlap probe; gated autoscreenshots behind `TW_AUTOSHOT` /
+  `ui.autoshot_enabled`; fixed `dolly_zoom` speed scaling, `range_ring_alpha`,
+  `ui.pane_refresh` timer reset, inverted random patch exclusion in
+  `game_world.gd`, slope Y snapping on separation push, and cached per-frame
+  separation queries.
+- Localized `menu/main_menu.gd` and remaining UI strings; differentiated
+  `data/maps/river_valley.json`; removed dead `_on_squad_menu_item()` and
+  temporary `tw_smdiag.gd`; added `Contributions.md` and free GitHub Actions CI
+  (`.github/workflows/ci.yml`).
+
+## Longer-term roadmap
+
+1. **Modding API / Luanti-style extensibility**: split `battle_manager.gd` into
+   focused services (`formations`, `hud`, `squads`, `sim_scheduler`), add a mod
+   manifest/loader (`mods/<mod_id>/mod.json` + optional GDScript hooks), event
+   bus (`on_unit_spawn`, `on_hit`, `on_ability`, `on_battle_start/end`), and
+   data-driven meshes/AI/UI registration.
+2. **Army distinguishability**: separate team identity (tint/banner/border)
+   from unit-type colour (`_team_tint()` currently only darkens team 1 by 35%).
+3. **Kiting toggle** (`battle.kite_on_volley`): separate stand-off repositioning
+   mode for fast skirmishers (distinct from `VOLLEY` hold-ground).
+4. **Visible arrow/javelin projectiles**: pooled instanced projectiles instead
+   of instant damage.
+5. **Kill/casualty tracking** in the battle summary and mounted cavalry visuals.

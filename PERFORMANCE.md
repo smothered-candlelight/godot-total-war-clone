@@ -65,8 +65,34 @@ running standalone (`godot -s test_combat.gd` has no manager).
 ### 2.3 Separation without O(n²) crowding
 
 Crowding/avoidance used to compare every unit against every other unit.
-`grid_separation_impulse()` now queries `sim_grid.nearby(pos, radius)` — the
-cutoff-radius trick again: only units in overlapping cells are considered.
+`grid_separation_impulse()` now queries `sim_grid.nearby(pos, u.sep_query_radius())`
+— the cutoff-radius trick again, scaled per unit to cover larger Phase 13
+`body_size` footprints (such as cavalry and buildings) — and resolves AABB
+box overlaps via `Unit.separation_push_from()`.
+
+### 2.4 Terrain decoration instancing
+
+As of Phase 12, `GameWorld._build_decorations()` batches all forest trees into
+one `MultiMeshInstance3D` (`DecorTrees`) and all rough-terrain rocks into one
+`MultiMeshInstance3D` (`DecorRocks`), keeping map vegetation to two draw calls
+regardless of patch density.
+
+### 2.5 Phase 14 simulation correctness & efficiency improvements
+
+- **Stable `sim_index` lookup (`_units_by_id`)**: `BattleManager` now resolves
+  grid and parallel-scan IDs through `unit_by_sim_index()` instead of indexing
+  the compacted `_all_units` array, preventing index drift or dropped enemy
+  collisions after casualties.
+- **Single separation query per frame**: `Unit._process()` computes
+  `_separation_impulse()` once per tick and reuses it for both positional
+  de-overlapping and movement steering (halving separation queries for moving
+  units).
+- **Buildings excluded from parallel scans**: `dispatch_parallel_scan()` omits
+  static buildings from the targeting snapshot and `_apply_parallel_results()`
+  guards against them.
+- **Opt-in autoscreenshots**: periodic GPU readback captures are now disabled
+  during normal play unless `TW_AUTOSHOT=1` or `ui.autoshot_enabled: true` is
+  set.
 
 ## 3. Measured results
 

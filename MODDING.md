@@ -6,62 +6,105 @@ and an optional `mods/` overlay folder is merged on top at startup.
 
 ## Quick start
 
-| I want to...                        | Edit this file              |
-| ----------------------------------- | --------------------------- |
-| Change unit stats / colors          | `data/units.json`           |
-| Add a brand-new unit type           | `data/units.json`           |
-| Change map size, terrain, rivers    | `data/terrain.json`         |
-| Change camera / speed / UI / keys   | `data/settings.json`        |
-| Keep tweaks without touching the above | create `mods/units.json`, `mods/terrain.json` and/or `mods/settings.json` |
+| I want to... | Edit this file |
+| --- | --- |
+| Change unit stats, abilities, footprints, or colors | `data/units.json` |
+| Add a brand-new unit type | `data/units.json` |
+| Change the default battlefield map | `data/terrain.json` |
+| Add a new selectable battlefield map | create `data/maps/<my_map>.json` |
+| Change camera / speed / UI / keys / language | `data/settings.json` |
+| Edit or translate UI strings | `data/strings.json` |
+| Keep personal tweaks without touching `data/` | create `mods/units.json`, `mods/terrain.json`, `mods/settings.json`, and/or `mods/strings.json` |
 
 Precedence: built-in defaults → `data/*.json` → `mods/*.json`. Later files
-win, and dictionaries are merged key-by-key (so you can change just one
-number).
+win, and dictionaries are merged key-by-key (so you can override a single
+field).
 
 ## `data/units.json` — unit archetypes
 
 Each top-level key is a unit type id. Fields:
 
 ```jsonc
-"archer": {
-  "display":   "Archers",     // name shown above the blob and in the unit pane
-  "color":     [1.0, 0.6, 0.1], // RGB in 0..1
-  "max_hp":    80,            // squad hit points (one blob = one squad)
-  "atk":       12,            // damage per attack tick
-  "atk_range": 40.0,          // meters; melee units use ~2.6-3.4
-  "ranged":    true,          // true = shoots from a distance
-  "speed":     6.0,           // meters/second (terrain multiplies this!)
-  "bonus": { "cavalry": 2.0 },// damage x-multiplier vs listed unit types
-  "ammo":      24,            // OPTIONAL: shots before the unit runs dry.
-                              // Omit (or set -1) for unlimited ammunition.
-  "default_volley": true,     // OPTIONAL: override battle.ranged_order_mode
-  "default_snipe": false      //        for THIS type when it spawns
+"cavalry": {
+  "display":         "Cavalry",         // name shown above the blob and in the UI
+  "color":           [0.9, 0.15, 0.15], // RGB in 0..1
+  "max_hp":          90,                // unit hit points
+  "atk":             12,                // base damage per attack
+  "atk_rate":        1.2,               // OPTIONAL: attacks per second (default 1.0)
+  "atk_range":       2.8,               // metres; melee units use ~2.6-3.4, ranged 24-40
+  "ranged":          false,             // true = shoots from a distance
+  "speed":           12.0,              // metres/second (terrain multiplies this!)
+  "bonus":           { "archer": 2.0 }, // damage multiplier vs listed unit types
+
+  // Ranged-only optional fields:
+  "ammo":            24,                // shots before running dry (-1 or omit = unlimited)
+  "default_volley":  true,              // override battle.ranged_order_mode at spawn
+  "default_snipe":   false,             // override battle.default_snipe at spawn
+
+  // Phase 12 defensive, morale & siege attributes (all optional):
+  "armor":           0.15,              // 0..0.9 fraction of damage negated
+  "armor_piercing":  0.0,               // 0..1.0 fraction of defender armor ignored
+  "dodge":           0.0,               // 0..0.9 chance to avoid a hit completely
+  "parry":           0.0,               // 0..0.9 melee-only chance to halve damage
+  "block":           0.0,               // 0..0.9 melee-only chance to reduce damage
+  "block_reduction": 0.4,               // 0..1.0 damage reduction when block triggers
+  "charge_bonus":    2.0,               // melee damage multiplier when moving recently
+  "building_damage": 0.5,               // damage multiplier vs destructible buildings
+  "morale":          95,                // starting morale 0..100 (routs <= 25, rallies >= 55)
+
+  // Phase 12 active abilities (optional array):
+  "abilities": [
+    {
+      "id":       "thunder_charge",     // unique id for cooldown & grouping in UI
+      "name":     "Thunder Charge",     // label on the ability button
+      "cooldown": 15.0,                 // seconds (simulation time)
+      "effect": {
+        "atk_mult":       2.0,          // timed buffs require "duration" > 0
+        "speed_mult":     1.2,
+        "armor_add":      0.25,
+        "duration":       4.0,
+        "morale_restore": 35,           // instant morale recovery (can rally)
+        "heal":           20            // instant HP recovery (clamped to max_hp)
+      }
+    }
+  ],
+
+  // Phase 13 physical footprint (optional; defaults to [1.6, 1.4, 1.6]):
+  "body_size":       [2.0, 1.6, 2.8]    // [width, height, depth] metres; scales 3D mesh
+                                        // and AABB collision/separation footprint
 }
 ```
 
-Only ranged types can run out of arrows: once `ammo` reaches 0 the unit stops
-firing and holds its ground, and the unit pane shows the count in brackets
-(`Archers 100% (7)`). Melee types ignore the field entirely.
+Notes:
 
-**Adding a new unit** is just a new key, e.g. `"war_elephant"`. The battle
-spawner automatically gives any unknown type its own column in both armies —
-no other changes needed. Use keys `Shift+1..7` to spawn units at the camera;
-the list behind those keys is `battle.spawn_types` in `data/settings.json`
-(add more entries, or raise `input.spawn_count`, to get more hotkey slots).
+- Only ranged types consume `ammo`: once `ammo` reaches `0` the unit stops
+  firing and holds its ground, and the unit pane displays `(0)`.
+- **Adding a new unit** is just adding a new key, e.g. `"war_elephant"` (see
+  `mods/units.json` for the shipped `"scout"` example). Both the pre-battle
+  menu and the default spawner pick it up automatically. To bind it to a
+  `Shift+N` spawn hotkey, add it to `battle.spawn_types` and raise
+  `input.spawn_count` in `data/settings.json`.
+- Unknown unit types degrade gracefully to a generic melee fallback with a
+  console warning instead of crashing.
+- The `"building"` key defines default stats for destructible map structures
+  and is excluded from army columns and the pre-battle army setup list.
 
-Invalid or missing fields degrade gracefully: unknown unit types fall back
-to a generic melee squad with a warning in the console instead of crashing.
+## `data/terrain.json` and `data/maps/*.json` — battlefields
 
-## `data/terrain.json` — the battlefield
+Every `.json` file placed in `data/maps/` is discovered automatically by
+`GameSetup.list_maps()` and appears in the pre-battle menu's **Battlefield**
+dropdown alongside the default `data/terrain.json`. Any `mods/terrain.json`
+overlay is deep-merged on top of whichever map is loaded.
 
 ```jsonc
 {
-  "map_half": 80.0,   // map extends +/- this many meters from center
-  "cell_size": 4.0,   // terrain grid resolution (smaller = more detail, more cells)
-  "spawn_x": 45.0,    // each army starts this far from the center
-  "seed": 12345,      // deterministic terrain layout (change for a new map)
+  "name":      "Green Fields (default)", // display name in the main menu
+  "map_half":  80.0,   // map extends +/- this many metres from center
+  "cell_size": 4.0,    // terrain grid resolution (smaller = finer mesh)
+  "spawn_x":   45.0,   // each army starts this far from center on +/-X
+  "seed":      12345,  // deterministic RNG seed for random "count" patches
 
-  "types": {          // terrain types: color + movement speed multiplier
+  "types": {           // terrain types: vertex color + movement speed multiplier
     "grass":  { "color": [0.60, 0.65, 0.52], "speed_mult": 1.0 },
     "rough":  { "color": [0.50, 0.44, 0.30], "speed_mult": 0.7 },
     "forest": { "color": [0.27, 0.42, 0.26], "speed_mult": 0.55 },
@@ -69,161 +112,157 @@ to a generic melee squad with a warning in the console instead of crashing.
     "road":   { "color": [0.70, 0.64, 0.52], "speed_mult": 1.4 }
   },
 
-  "river": {          // a meandering band; the road always bridges it
+  // Optional meandering river band (roads always bridge it):
+  "river": {
     "center_x": 0.0, "width": 6.0, "meander": 9.0, "wavelength": 45.0
   },
-  "road": { "half_width": 2.5 },   // east-west highway through the center
 
-  "patches": [        // random blobs of a terrain type
-    { "count": 8, "radius_min": 8.0, "radius_max": 16.0, "type": "rough" },
-    { "count": 7, "radius_min": 6.0, "radius_max": 14.0, "type": "forest" }
+  // Legacy straight central road (optional):
+  "road": { "half_width": 2.5 },
+
+  // Phase 12 authored polyline roads (preferred over legacy "road"):
+  "roads": [
+    { "points": [[-80.0, -10.0], [-20.0, -4.0], [20.0, 6.0], [80.0, 2.0]], "half_width": 2.5 }
   ],
 
-  "hills": [          // smooth height bumps (Phase 11): real 3D elevation
+  // Phase 12 cell-override ASCII grid (optional; rows run +Z, chars run +X):
+  "grid_chars": { "G": "grass", "R": "rough", "F": "forest" },
+  "grid": [
+    "RRRRGGGG...",
+    "RRRRGGGG..."
+  ],
+
+  // Terrain patches: explicit single blobs (x/z/radius/type) OR seeded random blobs (count):
+  "patches": [
+    { "x": -24, "z": -38, "radius": 9.0, "type": "forest" },
+    { "count": 6, "radius_min": 8.0, "radius_max": 16.0, "type": "rough" }
+  ],
+
+  // Phase 11/12 smoothstep 3D hills (also computes slope normals for shading):
+  "hills": [
     { "x": 20.0, "z": -30.0, "radius": 18.0, "height": 4.0 }
   ],
 
-  "buildings": [      // destructible static props (Phase 11)
+  // Phase 11 destructible buildings (team 2; hp overrides units.json "building"):
+  "buildings": [
     { "x": 16.0, "z": -14.0, "hp": 900 }
   ]
 }
 ```
 
-You can add your own terrain type (e.g. `"swamp"`), reference it from a
-patch entry, and units will automatically be slowed/speeded by it. Remove
-the `river` or `road` keys entirely to delete those features.
+Terrain priority at `(x, z)` in `GameWorld.cell_type_at`:
+1. Legacy `"road"` band
+2. Polyline `"roads"`
+3. `"grid"` / `"grid_chars"` cell overrides
+4. `"river"` band
+5. `"patches"` (first matching circle)
+6. `"grass"` fallback
 
-A patch entry may also be an **explicit single patch**: give it `x`, `z` and
-`type` (optionally `radius`) instead of `count` + radius ranges, and the blob
-is placed exactly there — this lets you author a map cell-by-cell instead of
-trusting random blobs. The ground mesh is a real heightfield: every vertex is
-elevated by `GameWorld.height_at(x, z)`, which sums smoothstep hills from the
-`hills` list; units and buildings sample the same function so they sit on the
-slope instead of floating.
+Visual decorations: `"forest"` patches automatically spawn instanced low-poly
+trees and `"rough"` patches spawn instanced rocks (`MultiMeshInstance3D`); they
+are purely visual and do not add separate collision boxes.
 
-**Buildings** are destructible team-2 scenery (`scripts/building.gd`):
-they block movement (their wider collision disc makes troops slide around
-them), are ignored by all auto-targeting, never count toward victory/defeat,
-and can only be destroyed by explicit attack orders. Their stats come from the
-`"building"` entry in `data/units.json`; per-instance HP overrides come from
-the `hp` field above.
+**Buildings** (`scripts/building.gd`) are static team-2 obstacles with a wider
+collision footprint (`2.4 m` half-extents), excluded from auto-targeting and
+win/loss counts, and attackable via explicit right-click attack orders.
 
 ## `data/settings.json` — gameplay, UI and input settings
 
 Everything below has a built-in default in `scripts/settings.gd`; the JSON file
-only needs the keys you want to change (missing keys fall back, and unknown
-keys are ignored with a console warning rather than a crash). A
-`mods/settings.json` is merged on top for personal tweaks.
+only needs the keys you want to change. A `mods/settings.json` is deep-merged
+on top for personal tweaks.
 
 ```jsonc
 {
   "camera": {
     "move_speed": 50.0,        // m/s of WASD camera movement
     "rotation_speed": 90.0,    // deg/s for Q/E/R/F
-    "zoom_speed": 30.0,        // reference speed used when scaling dolly zoom
-    "wheel_mode": "vertical",  // "vertical" = wheel scrolls the camera up/down
-                               // "dolly_zoom" = old behaviour (wheel zooms)
+    "zoom_speed": 30.0,        // reference speed for dolly zoom
+    "wheel_mode": "vertical",  // "vertical" = up/down, "dolly_zoom" = zoom along view
     "wheel_step": 6.0,         // metres per wheel notch
     "wheel_smoothing": 12.0,   // higher = snappier wheel response
-    "rotate_enabled": true,    // master switch for the drag-orbit gesture
-    "rotate_button": "middle", // button that orbits the view; accepts a
-                               // modifier prefix too ("shift+middle")
-    "drag_rotate_sensitivity": 0.2, // degrees of view rotation per pixel dragged
-    "pitch_min_deg": -85.0,    // how far down the camera may tilt
-    "pitch_max_deg": 25.0,     // how far up (past the horizon) it may tilt
-
-    // Phase 11: while a rotate-drag is held, the OS cursor is warped back to
-    // the screen centre once it drifts past the recenter radius, so long orbit
-    // sweeps are limited only by how far you drag, not by the screen edge.
-    "orbit_warp_enabled": true,
-    "orbit_recenter_px": 240.0,
-
-    "pan_enabled": true,       // master switch for drag-panning
+    "drag_smoothing": 12.0,    // optional; higher = snappier orbit/pan response
+    "rotate_enabled": true,    // master switch for drag-orbit
+    "rotate_button": "middle", // button that orbits (supports modifier, e.g. "shift+middle")
+    "drag_rotate_sensitivity": 0.2, // degrees per pixel dragged
+    "pitch_min_deg": -85.0,    // downward pitch clamp
+    "pitch_max_deg": 25.0,     // upward pitch clamp
+    "orbit_lock_cursor": true, // lock OS cursor (MOUSE_MODE_CAPTURED) while orbiting
+                               // (legacy key "orbit_warp_enabled" still accepted)
+    "pan_enabled": true,       // master switch for drag-pan
     "pan_button": "none",      // "none" | "middle" | "right" | "shift+middle"...
-                               // set it to "right" and a right-drag pans instead
-                               // of issuing a move order
     "pan_speed": 1.0,          // screen-space pan multiplier
-    "min_height": 2.0,         // camera height clamp
+    "min_height": 2.0,
     "max_height": 120.0
   },
 
   "sim": {
-    "grid_rebuild_interval": 0.15,   // s between spatial-hash grid rebuilds
-    "parallel_scan_interval": 0.5,   // s between parallel target-scan passes
-    "parallel_min_units": 40         // below this many units, scan single-threaded
+    "grid_rebuild_interval": 0.15, // seconds between spatial-hash grid rebuilds
+    "parallel_scan_interval": 0.5, // seconds between parallel target scans
+    "parallel_min_units": 40       // below this count, scan single-threaded
   },
 
   "battle": {
-    "units_per_column": 3,   // squads per army column (total = types x this)
-    "column_gap": 4.0,       // metres between columns
+    "units_per_column": 3,   // default units per type in each army
+    "column_gap": 4.0,       // metres between units in a spawn column
     "spawn_types": ["archer", "sword", "spear", "pike", "cavalry",
                     "javelin", "axemen"],
     "speed_min": 0.25,       // battle-speed slider range (x)
     "speed_max": 4.0,
     "speed_step": 0.25,      // , / . key increments
-    "ranged_order_mode": "range", // what a right-click attack order means for
-                       // ranged units: "range"/"volley" = hold the current
-                       // ground and fire at anything in weapon range (no
-                       // repositioning to keep range — that is a separate,
-                       // planned toggle); "melee"/"charge" = close to melee.
-                       // The Units panel toggle flips this at runtime — but
-                       // only for the CURRENT SELECTION; with nothing selected
-                       // it flips this battle-wide default for new spawns.
-    "default_snipe": false,  // same rule: battle-wide default for newly
-                       // spawned units (per-type `default_snipe` overrides).
-                       // A sniping ranged unit holds fire until ordered to
-                       // attack explicitly.
-    "mixed_ranged_default": "volley", // what a mixed-selection VOLLEY/CHARGE
-    "mixed_snipe_default": "snipe",   // toggle press unifies to
-    "separation_push": 2.5            // m/s at which idle units shove each
-                                     // other apart so they never stack
+    "ranged_order_mode": "range",     // default for new spawns: "range" (volley) | "melee" (charge)
+    "default_snipe": false,           // default snipe mode for new ranged spawns
+    "mixed_ranged_default": "volley", // mixed-selection unify target ("volley" | "charge")
+    "mixed_snipe_default": "snipe",   // mixed-selection unify target ("snipe" | "will")
+    "separation_push": 2.5            // m/s direct positional separation push
   },
-  // Note: `input.commands` also has "halt": "h" (cancel all orders in place,
-  // fire discipline untouched) and "formation": "o" (formation popup).
 
   "ui": {
     "click_pick_radius_px": 48.0,   // screen-space click tolerance for units
     "drag_click_threshold_px": 8.0, // below this a drag counts as a click
-    "pane_width": 236.0,            // unit panel size in pixels
-    "pane_height": 620.0,     // height of the unit panel (rows scroll inside)
-    "pane_margin": 16.0,      // gap between the panel and the screen edge
+    "line_drag_min_px": 48.0,       // minimum RMB drag distance for a line order
+    "pane_width": 236.0,
+    "pane_height": 620.0,
+    "pane_margin": 16.0,
     "pane_row_font": 12,
-    "pane_refresh": 0.3,            // s between unit-panel refreshes
-    "formation_spacing": 3.5,       // spacing of grid formations
-    "order_preview_clamp": 46.0,    // how far an order preview may extend (m)
-    "language": "en"                // string table to use (see strings.json)
+    "pane_refresh": 0.3,
+    "formation_spacing": 3.5,       // spacing of formations (metres)
+    "order_preview_clamp": 46.0,
+    "autoshot_enabled": false,      // set true (or TW_AUTOSHOT=1) for periodic auto PNGs
+    "language": "en"                // active language key in data/strings.json
   },
 
-  "markers": {                // ground overlays for the current selection
+  "markers": {
     "enabled": true,          // master switch for order arrows + range rings
-    "arrow_scale": 1.0,       // size multiplier for the order arrows
+    "arrow_scale": 1.0,       // size multiplier for order arrows
     "show_range_rings": true, // draw a band at ranged units' weapon range
-    "range_ring_alpha": 0.28  // transparency of that band
+    "range_ring_alpha": 0.28  // transparency of range bands
   },
 
   "input": {
-    "group_first_key": "1",   // first group key
-    "group_count": 9,         // number of groups (Ctrl+N assign/ungroup, N recall)
-    "spawn_first_key": "1",   // first spawn hotkey
-    "spawn_count": 5,         // number of Shift+N spawn slots
+    "group_first_key": "1",
+    "group_count": 9,
+    "spawn_first_key": "1",
+    "spawn_count": 7,
     "group_assign_modifier": "ctrl",
     "spawn_modifier": "shift",
 
-    // Hotkeys. Values are "key name" or "keyname+modifier" tokens:
-    // space, tab, enter, escape, backspace, comma, period, slash, minus, plus,
-    // up/down/left/right, a-z, 0-9, f1-f12 — optionally + ctrl/shift/alt/meta.
+    // Hotkeys: "keyname" or "modifier+keyname"
+    // Supported names: space, tab, enter, escape, backspace, comma, period,
+    // slash, minus, plus, equal, up/down/left/right, a-z, 0-9, f1-f12.
     "commands": {
       "pause": "space",
       "speed_down": "comma",
       "speed_up": "period",
       "select_all": "tab",
       "deselect": "escape",
+      "halt": "h",
+      "formation": "o",
       "screenshot": "f12",
-      "toggle_help": "f8"   // shows/hides the control-explanation overlay
+      "toggle_help": "f8"
     },
 
-    // Camera keys. Each action takes a LIST of bindings (any one works), so you
-    // can offer several keys for the same movement, e.g. ["w", "up"].
+    // Camera keys: each action takes a LIST of bindings (e.g. ["w", "up"]).
     "camera_bindings": {
       "camera_forward": ["w"],
       "camera_backward": ["s"],
@@ -242,67 +281,52 @@ keys are ignored with a console warning rather than a crash). A
 
 Notes:
 
-- **You do not need to edit `project.godot` to rebind the camera.** The
-  bindings above are registered into Godot's `InputMap` at startup by
-  `Settings.apply_camera_bindings()`, which overrides the project-level
-  definitions. Modifiers may be combined (`"ctrl+shift+r"`).
-- Invalid binding tokens print a warning and are skipped; the rest still apply.
-- **Letters must be written as letters** (`"w"`, `"shift+w"`), never as ASCII
-  codes: Godot's `KEY_W` is 65+alphabet offsets while `'w'` is 119 in ASCII, and
-  registering the raw ASCII value silently produced dead bindings (this was the
-  "WASD stopped working" bug).
-- Keyboard and mouse gestures are independent: a key can be held while dragging,
-  and the wheel keeps scrolling mid-drag.
-- The unit panel lists grouped units adjacent to each other inside a bordered
-  box; its width/height/font come from the `ui.*` keys above.
+- **You do not need to edit `project.godot` to rebind the camera.**
+  `Settings.apply_camera_bindings()` overrides camera actions in `InputMap` at
+  startup.
+- **Letters must be written as letters** (`"w"`, `"shift+w"`), never raw ASCII
+  codes (`KEY_W` is 87 while ASCII `'w'` is 119).
+- Keyboard and mouse gestures are independent and can be used simultaneously.
 
-## `data/strings.json` — localization (Phase 11)
+## `data/strings.json` — localization
 
-User-facing text lives in a swappable string database instead of being baked
-into scripts:
+User-facing text lives in a swappable string database keyed by language code:
 
 ```jsonc
 {
   "en": {
-    "help_text": "WASD move ... (F8 hides this panel)",
+    "help_text": "LMB: select ...",
     "status_halted": "Halt: %d unit(s) stopping in place",
-    "...": "..."
+    "battle_end_title": "BATTLE SUMMARY"
   }
 }
 ```
 
-* `scripts/loc.gd` loads `data/strings.json`, then deep-merges
-  `res://mods/strings.json` over it (mods may add a second language or replace
-  individual keys).
-* The active language is the `ui.language` setting in `data/settings.json`
-  (`"en"`, or any other table key you ship, e.g. `"zh"`).
-* Missing translations fall back to the English table, then to the raw key —
-  a typo can never crash the UI.
-* `%s` / `%d` placeholders are formatted with the arguments passed at the call
-  site: `Loc.t("status_halted", [3])`.
-
-To add a language: create another top-level key in your mod's `strings.json`
-with the same structure, then set `ui.language` to it.
-
-## Terrain rules of engagement
-
-- Terrain only affects **movement speed** (`speed_mult` above).
-- Roads bridge rivers, so the central highway is always crossable.
-- Random patches never spawn within 8m of the army columns.
+- `scripts/loc.gd` loads `data/strings.json` and deep-merges
+  `res://mods/strings.json` on top.
+- Active language comes from `ui.language` in `data/settings.json`.
+- Missing keys fall back to `"en"`, then to the raw key string.
+- `%s` / `%d` placeholders are formatted via `Loc.t("key", [arg1, ...])`.
 
 ## Testing your mod
 
 From the project root (Windows):
 
 ```bat
-:: syntax-check every script
-"C:\...\Godot_console.exe" --headless --check-only --script scripts/battle_manager.gd
+:: full headless self-test suite (243 checks on default map)
+set TW_SELFTEST=1
+Godot_console.exe --headless --rendering-driver opengl3 --path .
 
-:: run a headless battle simulation
-"C:\...\Godot_console.exe" --headless -s test_combat.gd
+:: test a custom map file
+set TW_SELFTEST=1
+set TW_MAP=res://data/maps/highland_pass.json
+Godot_console.exe --headless --rendering-driver opengl3 --path .
 
-:: or just launch the game normally
-"C:\...\Godot_console.exe" --path .
+:: standalone combat smoke test
+Godot_console.exe --headless -s test_combat.gd
+
+:: launch the game normally
+Godot_console.exe --path .
 ```
 
 In-game, press **F12** to save a screenshot to
@@ -310,12 +334,23 @@ In-game, press **F12** to save a screenshot to
 
 ## Code layout (for deeper changes)
 
-| File                       | Role                                             |
-| -------------------------- | ------------------------------------------------ |
-| `scripts/game_world.gd`    | Autoload singleton: terrain generation + queries  |
-| `scripts/unit_data.gd`     | Unit archetype registry + JSON overlay merging    |
-| `scripts/settings.gd`      | Settings layer: defaults + data/ + mods/ merge, key bindings |
-| `scripts/unit.gd`          | One squad blob: movement, combat, labels          |
-| `scripts/battle_manager.gd`| Armies, selection, orders, UI, win/lose           |
-| `battle_camera.gd`         | Total War-style RTS camera (settings-driven)      |
-| `data/settings.json`       | Camera / sim / battle / UI / input settings       |
+| File | Role |
+| --- | --- |
+| `menu/main_menu.gd` | Pre-battle setup UI (map & army composition picker) |
+| `scripts/game_setup.gd` | `GameSetup` autoload: pre-battle choices & map discovery |
+| `scripts/game_world.gd` | `GameWorld` autoload: map JSON, heightfield, terrain mesh & decorations |
+| `scripts/unit_data.gd` | Unit archetype registry + JSON overlay merging |
+| `scripts/settings.gd` | Settings layer (`defaults → data/ → mods/`) + binding parser |
+| `scripts/loc.gd` | Localization string loader (`data/strings.json` + `mods/strings.json`) |
+| `scripts/unit.gd` | One unit: movement, AABB separation, combat, morale, abilities |
+| `scripts/building.gd` | Static destructible building subclass of `Unit` |
+| `scripts/battle_manager.gd` | Spawning, input, selection, orders, squads, formations, HUD, sim loop |
+| `scripts/squad_manager.gd` | Full-screen drag-and-drop squad organiser overlay |
+| `scripts/order_markers.gd` | Pooled 3D ground order arrows and ranged weapon-range bands |
+| `scripts/sim_grid.gd` | Linked-cell spatial hash grid + parallel worker scan chunk |
+| `battle_camera.gd` | Yaw-plane RTS camera (settings-driven) |
+| `data/units.json` | Shipped unit stats, abilities, and footprints |
+| `data/terrain.json` | Default battlefield map (*Green Fields*) |
+| `data/maps/*.json` | Additional selectable battlefields |
+| `data/settings.json` | Camera, sim, battle, UI, marker, and input settings |
+| `data/strings.json` | Localized UI strings |
