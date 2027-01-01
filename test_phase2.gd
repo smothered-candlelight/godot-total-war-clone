@@ -2055,3 +2055,72 @@ func _run_phase15_modding_tests(mgr, _cam) -> void:
 	UnitDataRef.TYPES.erase("mod_test_knight")
 	GameWorld.terrain_types.erase("lava_test")
 	mgr.hud.rebuild_mod_buttons()
+
+	# --- Phase 15.1: squad box-select dedup & smooth formation transition ----
+	var p151_units: Array = []
+	for i in 9:
+		p151_units.append(mgr._spawn_unit("sword", 0, Vector3(-10.0 + float(i % 3) * 2.5, 0.0, -30.0 + float(i / 3) * 2.5)))
+	var sq9: int = mgr._create_squad(p151_units.duplicate(), 0)
+	if _cam != null:
+		_cam.global_position = Vector3(0.0, 50.0, 40.0)
+		_cam.look_at(Vector3(-8.0, 0.0, -28.0), Vector3.UP)
+		await get_tree().process_frame
+		var min_sp := Vector2(1e9, 1e9)
+		var max_sp := Vector2(-1e9, -1e9)
+		for u in p151_units:
+			var sp: Vector2 = _cam.unproject_position(u.global_position + Vector3(0.0, 1.2, 0.0))
+			min_sp = Vector2(minf(min_sp.x, sp.x), minf(min_sp.y, sp.y))
+			max_sp = Vector2(maxf(max_sp.x, sp.x), maxf(max_sp.y, sp.y))
+		mgr._drag_start = min_sp - Vector2(20, 20)
+		mgr._drag_end = max_sp + Vector2(20, 20)
+		mgr._box_select()
+		check("box-selecting a 9-unit squad selects exactly 9 unique units (no duplicates)",
+				mgr.selection.size() == 9)
+		var dup_preview: Array = mgr._line_preview_slots(Vector3(-20.0, 0.0, 0.0), Vector3(20.0, 0.0, 0.0))
+		check("line preview after box-selecting a 9-unit squad shows exactly 9 slots",
+				dup_preview.size() == 9)
+	# Defense-in-depth: order_entries deduplicates even if selection has duplicates.
+	mgr._clear_selection()
+	mgr.selection.append(p151_units[0])
+	mgr.selection.append(p151_units[0])
+	mgr.selection.append(p151_units[1])
+	var dedup_ent: Array = mgr._order_entries()
+	check("order_entries deduplicates duplicate unit references",
+			dedup_ent.size() == 1 and (dedup_ent[0]["units"] as Array).size() == 2)
+
+	# Smooth 9-unit formation progression: compact blob -> drawn-out blob ->
+	# dense single line -> sparse single line (no hard jump from 3x3 to 9x1).
+	mgr._clear_selection()
+	for u in p151_units:
+		mgr.selection.append(u)
+	var out_compact: Array = mgr._line_preview_slots(Vector3(-2.5, 0.0, 10.0), Vector3(2.5, 0.0, 10.0))
+	var out_drawn: Array = mgr._line_preview_slots(Vector3(-7.25, 0.0, 10.0), Vector3(7.25, 0.0, 10.0)) # 14.5m -> 5x2
+	var out_dense: Array = mgr._line_preview_slots(Vector3(-14.25, 0.0, 10.0), Vector3(14.25, 0.0, 10.0)) # 28.5m -> 9x1 dense
+	var out_sparse: Array = mgr._line_preview_slots(Vector3(-32.0, 0.0, 10.0), Vector3(32.0, 0.0, 10.0)) # 64m -> 9x1 sparse
+	var count_ranks := func(pts: Array) -> int:
+		var zs := {}
+		for p in pts:
+			zs[snappedf((p as Vector3).z, 0.1)] = true
+		return zs.size()
+	var span_x := func(pts: Array) -> float:
+		var lo := 1e9
+		var hi := -1e9
+		for p in pts:
+			lo = minf(lo, (p as Vector3).x)
+			hi = maxf(hi, (p as Vector3).x)
+		return hi - lo
+	check("9-unit squad short drag forms 3-rank compact blob",
+			out_compact.size() == 9 and count_ranks.call(out_compact) == 3)
+	check("9-unit squad medium drag transitions smoothly to 2-rank drawn-out blob",
+			out_drawn.size() == 9 and count_ranks.call(out_drawn) == 2)
+	check("9-unit squad dense drag forms 1-rank dense single line",
+			out_dense.size() == 9 and count_ranks.call(out_dense) == 1
+			and absf(span_x.call(out_dense) - 28.5) < 0.5)
+	check("9-unit squad long drag forms 1-rank sparse single line",
+			out_sparse.size() == 9 and count_ranks.call(out_sparse) == 1
+			and span_x.call(out_sparse) > 60.0)
+
+	mgr._disband_squad(sq9)
+	mgr._clear_selection()
+	for u in p151_units:
+		u._die()

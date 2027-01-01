@@ -143,3 +143,12 @@ Phase 14 bug fixes & cleanup, and CI setup:
     `scripts/unit.gd`, shipped `mods/example_pack/` (disabled by default),
     expanded the self-test suite to **258 checks** (256 on alternate maps), and
     updated `MODDING.md`, `README.md`, and `PLAN.md`.
+- **Phase 15.1 — Playtest Fixes (Squad Line Preview & Continuous Formation Transition)**:
+  - Fixed `_box_select()` duplicating squad members (`2k - 1` entries in
+    `selection`), added defense-in-depth deduplication in
+    `FormationLayout.order_entries()`, refreshed live previews on mid-drag
+    casualties, fixed immediate preview node cleanup + terrain-height preview
+    boxes, and replaced the hard multi-line-to-single-line cutoff with a smooth
+    continuous transition (`compact blob → drawn-out blob → dense single line →
+    sparse single line`). Expanded test suite to **265 checks** (263 on
+    alternate maps).

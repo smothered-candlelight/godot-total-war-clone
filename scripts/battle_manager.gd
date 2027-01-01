@@ -575,6 +575,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				_click_select(mb.position)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
 			_drag_start = mb.position
+			_last_mouse_pos = mb.position
 			_rmb_dragging = true
 			_line_start = _ground_point_from_screen(mb.position)
 			_update_order_preview()
@@ -643,6 +644,9 @@ func _click_select(screen_pos: Vector2) -> void:
 		best.set_selected(true)
 		selection.append(best)
 		_select_squad_members(best)
+		hud.update_ranged_toggle()
+		hud.update_snipe_toggle()
+		hud.refresh_abilities()
 
 
 func _box_select() -> void:
@@ -662,9 +666,13 @@ func _box_select() -> void:
 			continue
 		var sp := cam.unproject_position(u.global_position + Vector3(0, 1.2, 0))
 		if rect.has_point(sp):
-			u.set_selected(true)
-			selection.append(u)
+			if not selection.has(u):
+				u.set_selected(true)
+				selection.append(u)
 			_select_squad_members(u)
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
 
 
 func _select_all() -> void:
@@ -714,8 +722,13 @@ func _select_group(n: int) -> void:
 	if unit_groups.has(n):
 		for u in unit_groups[n]:
 			if _alive(u):
-				u.set_selected(true)
-				selection.append(u)
+				if not selection.has(u):
+					u.set_selected(true)
+					selection.append(u)
+				_select_squad_members(u)
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
 
 
 func _squad_alive(sid: int) -> Array:
@@ -1277,7 +1290,10 @@ func _update_order_preview() -> void:
 func _process(delta: float) -> void:
 	player_units = player_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
+	var prev_sel_count := selection.size()
 	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
+	if _rmb_dragging and selection.size() != prev_sel_count:
+		_update_order_preview()
 	_all_units = _all_units.filter(func(u): return is_instance_valid(u))
 	sim.prune()
 	_prune_squads()

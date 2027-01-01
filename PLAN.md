@@ -487,6 +487,24 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   kill-counter hooks, HUD button, and custom arena map.
 - Self-test suite expanded to **258 checks** (256 on alternate maps).
 
+## Phase 15.1 (shipped): squad line-preview deduplication & smooth continuous formation transition
+
+- **Fixed phantom unit counts in squad line preview** (`scripts/battle_manager.gd`,
+  `scripts/formation_layout.gd`, `scripts/battle_hud.gd`): `_box_select()`
+  previously appended every squad member inside the selection box even after
+  `_select_squad_members()` had already added them (yielding `2k - 1` entries
+  for a `k`-unit squad when box-selected during melee); now deduplicated in
+  `_box_select()`, `_select_group()`, and `FormationLayout.order_entries()`.
+  Also refreshes preview immediately if a selected unit dies mid-drag, removes
+  old preview `Line2D`s immediately before freeing, initializes `_last_mouse_pos`
+  on RMB press, and elevates preview boxes onto the 3D terrain heightfield.
+- **Smooth continuous squad formation transitions** (`scripts/formation_layout.gd`):
+  replaced the hard cliff jump between `sqrt(k) × sqrt(k)` cramped blobs and
+  `k × 1` single lines with a continuous progression:
+  `compact blob → drawn-out multi-rank blob (columns stepping up one unit at a
+  time) → dense single-layer line → sparse single-layer line`.
+- Self-test suite expanded to **265 checks** (263 on alternate maps).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: in-game Mod Manager screen (toggle/reorder mod

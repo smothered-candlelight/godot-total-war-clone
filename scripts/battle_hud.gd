@@ -335,27 +335,38 @@ func clear_order_preview() -> void:
 	if preview_root == null:
 		return
 	for c in preview_root.get_children():
+		preview_root.remove_child(c)
 		c.queue_free()
 
 
 func draw_order_preview(cam: Camera3D, col: Color, line_start: Vector3,
 		point: Vector3, draw_line: bool, slots: Array) -> void:
 	clear_order_preview()
+	var gw = mgr.get_node_or_null("/root/GameWorld")
+	var has_h: bool = gw != null and gw.has_method("height_at")
 	if draw_line:
+		var ls := line_start
+		var lp := point
+		if has_h:
+			ls.y = float(gw.height_at(ls.x, ls.z)) + 0.15
+			lp.y = float(gw.height_at(lp.x, lp.z)) + 0.15
 		var pline := Line2D.new()
 		pline.width = 3.0
 		pline.default_color = col
-		pline.add_point(cam.unproject_position(line_start))
-		pline.add_point(cam.unproject_position(point))
+		pline.add_point(cam.unproject_position(ls))
+		pline.add_point(cam.unproject_position(lp))
 		preview_root.add_child(pline)
 	for slot: Vector3 in slots:
-		if (slot - cam.global_position).dot(cam.global_basis.z) > 0.0:
+		var s_pos := slot
+		if has_h:
+			s_pos.y = float(gw.height_at(s_pos.x, s_pos.z)) + 0.15
+		if (s_pos - cam.global_position).dot(cam.global_basis.z) > 0.0:
 			continue
 		var line := Line2D.new()
 		line.width = 2.0
 		line.default_color = col
-		for corner: Vector3 in [slot + Vector3(-0.9, 0, -0.9), slot + Vector3(0.9, 0, -0.9),
-				slot + Vector3(0.9, 0, 0.9), slot + Vector3(-0.9, 0, 0.9)]:
+		for corner: Vector3 in [s_pos + Vector3(-0.9, 0, -0.9), s_pos + Vector3(0.9, 0, -0.9),
+				s_pos + Vector3(0.9, 0, 0.9), s_pos + Vector3(-0.9, 0, 0.9)]:
 			line.add_point(cam.unproject_position(corner))
 		line.add_point(line.get_point_position(0))
 		preview_root.add_child(line)

@@ -32,13 +32,19 @@ static func clamp_map_point(p: Vector3, map_half: float) -> Vector3:
 
 # Split `selection` into movable entries, preserving first-seen order.
 # ALL selected members of the same squad are grouped into ONE rigid entry even
-# when non-contiguous in `selection`.
+# when non-contiguous in `selection`, and duplicate unit references are skipped
+# so previews never render extra phantom unit boxes.
 static func order_entries(selection: Array) -> Array:
 	var entries: Array = []
 	var by_squad := {} # sid -> Dictionary entry
+	var seen_units := {} # instance_id -> true
 	for u in selection:
 		if not _alive(u):
 			continue
+		var uid: int = u.get_instance_id()
+		if seen_units.has(uid):
+			continue
+		seen_units[uid] = true
 		var sid := int(u.squad_id)
 		if sid >= 0:
 			if by_squad.has(sid):
@@ -183,21 +189,30 @@ static func order_targets(selection: Array, point: Vector3,
 	return out
 
 
-# Squad block stretched along `dir`: computes columns dynamically from
-# `span_along / spacing` so 3+ unit squads form ONE clean single rank whenever
-# dragged wide enough, wrapping to 2+ ranks only when cramped.
+# Continuous squad formation along a dragged span `span_along` (Phase 15.1):
+# smoothly transitions with zero cliff jumps as `span_along` grows:
+#   1. Compact blob       (span <= (cols_min - 1) * s): sqrt(k) x sqrt(k) at spacing s
+#   2. Drawn-out blob     ((cols_min - 1) * s < span < (k - 1) * s): columns step up
+#                         one unit at a time (e.g. 3x3 -> 4x3 -> 5x2 -> 6x2 -> 7x2 -> 8x2)
+#                         while outer columns track the span smoothly
+#   3. Dense single line  (span == (k - 1) * s): k x 1 at spacing s
+#   4. Sparse single line (span > (k - 1) * s):  k x 1 stretching evenly across `span`
 static func stretched_block_offsets(k: int, span_along: float, dir: Vector3,
-		side: Vector3, spacing: float) -> Array:
+		side: Vector3, spacing: float, max_cols_cap: int = 0) -> Array:
 	if k <= 0:
 		return []
-	var target := span_along - minf(spacing, span_along * 0.25)
-	if target <= 0.0:
-		return []
-	var max_cols := maxi(1, int(floor(target / maxf(spacing, 0.5))) + 1)
-	var cols := mini(k, max_cols)
+	if k == 1:
+		return [Vector3.ZERO]
+	var s := maxf(spacing, 0.5)
+	var limit := clampi(max_cols_cap, 1, k) if max_cols_cap > 0 else k
+	var cols_min := clampi(int(ceil(sqrt(float(k)))), 1, limit)
+	var fit_cols := int(floor(maxf(span_along, 0.0) / s)) + 1
+	var cols := clampi(fit_cols, cols_min, limit)
 	var rows := int(ceil(float(k) / float(cols)))
-	var col_sp := target / float(cols) if cols > 1 else 0.0
-	var row_sp := spacing
+	var col_sp := s
+	if cols > 1 and span_along > float(cols - 1) * s:
+		col_sp = span_along / float(cols - 1)
+	var row_sp := s
 	var offs: Array = []
 	var idx := 0
 	for r in rows:
@@ -243,18 +258,18 @@ static func block_offsets_aligned(k: int, cols: int, s: float,
 	return offs
 
 
-static func entry_single_rank_slots(e: Dictionary) -> int:
+static func entry_compact_cols(e: Dictionary) -> int:
 	var k := (e["units"] as Array).size()
-	if int(e["squad"]) < 0:
+	if int(e["squad"]) < 0 or k <= 1:
 		return 1
-	return k + 1
+	return clampi(int(ceil(sqrt(float(k)))), 1, k)
 
 
 static func entry_cramped_dims(e: Dictionary, max_cols: int) -> Vector2i:
 	var k := (e["units"] as Array).size()
 	if int(e["squad"]) < 0 or k <= 1:
 		return Vector2i(1, 1)
-	var cols := mini(k, maxi(1, mini(max_cols, int(ceil(sqrt(float(k)))))))
+	var cols := clampi(mini(max_cols, int(ceil(sqrt(float(k))))), 1, k)
 	var rows := int(ceil(float(k) / float(cols)))
 	return Vector2i(cols, rows)
 
@@ -359,30 +374,67 @@ static func line_place_entries(selection: Array, squad_shapes: Dictionary,
 	for item in scored:
 		entries.append(item["e"])
 
-	# Single-rank stretched placement when the dragged segment fits all entries.
-	var single_rank_need := 0.0
+	# Continuous line placement (Phase 15.1):
+	# Compute each entry's compact width (`min_w`) and full single-line width
+	# (`full_w`). As drag length `L` increases:
+	#   * L >= single_total: sparse single-layer line (uniform spacing L/(N-1))
+	#   * min_total <= L < single_total: smooth blend from compact blobs through
+	#     intermediate drawn-out multi-rank blobs into dense single-layer lines
+	#   * L < min_total: cramped depth-aware multi-row wrapping
+	var seg_len := seg.length()
+	var m := entries.size()
+	var total_units := 0
+	var min_widths: Array = []
+	var full_widths: Array = []
+	var min_sum := 0.0
+	var full_sum := 0.0
 	for e in entries:
-		single_rank_need += float(entry_single_rank_slots(e))
-	if entries.size() >= 1 and int(entries[entries.size() - 1]["squad"]) >= 0:
-		single_rank_need = maxf(single_rank_need - 1.0, 1.0)
+		var k := (e["units"] as Array).size()
+		total_units += k
+		var cmin := entry_compact_cols(e)
+		var mw := float(cmin - 1) * s
+		var fw := float(k - 1) * s
+		min_widths.append(mw)
+		full_widths.append(fw)
+		min_sum += mw
+		full_sum += fw
+	var gaps_total := float(maxi(m - 1, 0)) * s
+	var min_total := min_sum + gaps_total
+	var single_total := full_sum + gaps_total
 
-	if single_rank_need * s <= seg.length():
-		var slot_len := seg.length() / maxf(single_rank_need, 1.0)
-		var col := 0.0
-		for i in entries.size():
-			var e: Dictionary = entries[i]
-			var need := float(entry_single_rank_slots(e))
-			if i == entries.size() - 1 and int(e["squad"]) >= 0:
-				need = maxf(need - 1.0, 1.0)
-			var center_slots := col + need * 0.5
-			col += need
-			var anchor := clamp_map_point(a + dir * (center_slots * slot_len), map_half)
-			_place_line_entry(e, anchor, issue, out, squad_shapes, spacing, map_half,
-					dir, side, need * slot_len)
+	if seg_len >= single_total and total_units > 1:
+		# Dense-to-sparse single-layer line: every unit spaced uniformly by
+		# `unit_sp = seg_len / (total_units - 1) >= s`, keeping squads contiguous.
+		var unit_sp := seg_len / float(total_units - 1)
+		var cursor := 0.0
+		for e in entries:
+			var k := (e["units"] as Array).size()
+			var span := float(k - 1) * unit_sp
+			var anchor := clamp_map_point(a + dir * (cursor + span * 0.5), map_half)
+			_place_line_entry(e, anchor, issue, out, squad_shapes, s, map_half,
+					dir, side, span)
+			cursor += span + unit_sp
 		return
 
-	# Cramped: depth-aware multi-row wrapping so wrapped bands never overlap.
-	var cap := maxi(2, int(floor(seg.length() / maxf(s, 0.5))) + 1)
+	if seg_len >= min_total or m == 1:
+		# Smooth transition from compact blob -> drawn-out blob -> dense single line.
+		# For a single squad even shorter than `min_total`, stretched_block_offsets
+		# holds the compact blob cleanly without arbitrary jumping.
+		var t := clampf((seg_len - min_total) / maxf(single_total - min_total, 0.001), 0.0, 1.0)
+		var cursor := 0.0
+		for i in m:
+			var e: Dictionary = entries[i]
+			var span := lerpf(float(min_widths[i]), float(full_widths[i]), t) \
+					if m > 1 else seg_len
+			var anchor := clamp_map_point(a + dir * (cursor + span * 0.5), map_half)
+			_place_line_entry(e, anchor, issue, out, squad_shapes, s, map_half,
+					dir, side, span)
+			cursor += span + s
+		return
+
+	# Cramped (multi-entry drag shorter than compact blobs side-by-side):
+	# depth-aware multi-row wrapping so wrapped bands never overlap.
+	var cap := maxi(2, int(floor(seg_len / maxf(s, 0.5))) + 1)
 	cap = mini(cap, maxi(int(floor(chord_length(a, dir, bound) / maxf(s, 0.5))) + 1, 2))
 	var row_offs := lateral_offsets(a, side, bound, s)
 
