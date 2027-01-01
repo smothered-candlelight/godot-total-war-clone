@@ -59,7 +59,7 @@ func _ready() -> void:
 # read from the file — there is no hard-coded terrain in code anymore; the
 # seeded "count" patch syntax only remains as an optional legacy shortcut.
 func reload_map(path: String, size_scale: float = 1.0) -> void:
-	map_scale = clampf(size_scale, 0.5, 8.0)
+	map_scale = clampf(size_scale, 0.5, 16.0)
 	var cfg := _load_json(path)
 	if cfg.is_empty():
 		print("[GameWorld] WARNING: could not load map '%s'" % path)

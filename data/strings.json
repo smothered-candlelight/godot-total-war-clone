@@ -1,6 +1,6 @@
 {
     "en": {
-        "help_text": "LMB: select   Drag LMB: box select   Tab: all\nRMB drag: move   long RMB drag: line up along it\nClick RMB on enemy: attack order   Esc: deselect\nH: halt selection   O: formations menu\n1-9: recall group   Ctrl+1-9: group/ungroup\nShift+1-7: spawn unit   F12: screenshot\nSpace: pause   , / .: battle speed -/+\nPane row: click = only this, Ctrl+click = add\nSquad row: click = whole squad\nRMB pane row: squad manager (drag & drop)\nF8: show/hide this help\nWASD: move   Z/X: height   QEF/R: rotate\nWheel: scroll up/down   MMB-drag: orbit view\nArrows: orders   Rings: ranged range\nPanel toggles act on the current selection",
+        "help_text": "LMB: select   Drag LMB: box select   Tab: all\nRMB drag: move   long RMB drag: line up along it\nClick RMB on enemy: attack order   Esc: deselect\nH: halt   G: free-roam AI   K: retreat   O: formations\n1-9: recall group   Ctrl+1-9: group/ungroup\nShift+1-7: spawn unit   F12: screenshot\nSpace: pause   , / .: battle speed -/+\nPane row: click = only this, Ctrl+click = add\nSquad row: click = whole squad\nRMB pane row: Squad Manager / Unit Stats\nF8: show/hide this help\nWASD (+Shift fast): move   Z/X: height   Q/E/R/F: rotate\nWheel: scroll up/down   MMB-drag: orbit view\nArrows: orders   Rings: ranged range\nPanel toggles act on the current selection",
         "pane_title": "Units / Squads\nclick / drag box = select (+Ctrl = add)\nSquad row: whole squad\nRMB any row: Squad Manager / Unit Stats\nGroups: 1-9 recall, Ctrl+1-9 assign",
         "pane_group_header": "Group %d",
         "pane_squad_header": "Squad %d%s",
@@ -63,6 +63,8 @@
         "status_membership": "Squad %d membership updated",
         "status_halted": "Halt: %d unit(s) stopping in place",
         "status_halt_none": "Nothing selected to halt",
+        "status_free_roam": "Free-roam AI: %d unit(s) engaging autonomously",
+        "status_free_roam_none": "Nothing selected for free-roam AI",
         "status_line_up": "Line up: %d unit(s) forming along the dragged line",
         "status_formation": "Formation: %s (%d units)",
         "status_created_squad": "Created Squad %d (%d units)",

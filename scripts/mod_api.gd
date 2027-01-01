@@ -70,6 +70,10 @@ func register_hook(event_name: String, handler: Callable, priority: int = 0) -> 
 	_loader.register_hook(event_name, handler, priority, mod_id)
 
 
+func register_setting(spec: Dictionary) -> void:
+	_loader.register_setting(spec, mod_id)
+
+
 func get_setting(path: String, fallback: Variant = null) -> Variant:
 	if fallback is bool:
 		return Settings.getb(path, fallback)

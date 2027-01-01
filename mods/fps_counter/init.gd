@@ -5,6 +5,7 @@ extends RefCounted
 # performance badge showing FPS, frame time (ms), living units, and RAM (MB).
 
 var _visible := true
+var _show_ram := true
 var _panel: PanelContainer = null
 var _label: Label = null
 var _mgr = null
@@ -12,6 +13,8 @@ var _ticker: Node = null
 
 
 func mod_init(api) -> void:
+	_visible = bool(api.get_setting("mods.fps_counter.show_on_start", true))
+	_show_ram = bool(api.get_setting("mods.fps_counter.show_ram", true))
 	api.register_hook("battle_init", func(ctx):
 		_mgr = ctx.get("mgr", null)
 		_panel = null
@@ -94,10 +97,13 @@ func _refresh(delta: float) -> void:
 	var mem_mb := float(OS.get_static_memory_usage()) / (1024.0 * 1024.0)
 	var units_n := 0
 	if _mgr != null and is_instance_valid(_mgr):
-		units_n = _mgr._all_units.size()
-	_label.text = "FPS: %d  (%.1f ms) | Units: %d | Mem: %.0f MB" % [
-		fps, frame_ms, units_n, mem_mb
-	]
+		units_n = _mgr.get_unit_count() if _mgr.has_method("get_unit_count") else _mgr._all_units.size()
+	if _show_ram:
+		_label.text = "FPS: %d  (%.1f ms) | Units: %d | Mem: %.0f MB" % [
+			fps, frame_ms, units_n, mem_mb
+		]
+	else:
+		_label.text = "FPS: %d  (%.1f ms) | Units: %d" % [fps, frame_ms, units_n]
 	if fps < 25:
 		_label.add_theme_color_override("font_color", Color(1.0, 0.45, 0.4))
 	elif fps < 45:

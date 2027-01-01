@@ -33,7 +33,7 @@ const Settings := preload("res://scripts/settings.gd")
 
 var min_height := 2.0
 var max_height := 360.0
-var shift_speed_mult := 2.5
+var shift_speed_mult := 4.5
 
 # Smoothed input accumulators: metres of vertical/dolly travel, pixels of
 # rotation-drag or pan-drag.
@@ -233,8 +233,10 @@ func _process(delta: float) -> void:
 		direction = direction.normalized()
 
 	# Hold Shift while WASD/ZX-ing to boost camera movement speed on large maps.
+	# Also scale slightly with altitude so flying across Epic/Colossal/Titanic maps feels snappy.
 	var speed_boost := shift_speed_mult if Input.is_key_pressed(KEY_SHIFT) else 1.0
-	var eff_move_speed := move_speed * speed_boost
+	var alt_scale := clampf(1.0 + maxf(global_position.y - 40.0, 0.0) / 140.0, 1.0, 4.0)
+	var eff_move_speed := move_speed * speed_boost * alt_scale
 
 	# Total War-style movement: WASD stays aligned to the horizontal plane
 	# based on camera yaw only, so pitching the camera up/down does not tilt
@@ -266,6 +268,7 @@ func _process(delta: float) -> void:
 	var eff_max_h := max_height
 	if gw != null:
 		eff_max_h = maxf(max_height, float(gw.map_half) * 2.2)
+		far = maxf(far, eff_max_h * 3.0)
 	global_position.y = clampf(global_position.y, min_height, eff_max_h)
 
 	var rotation_amounts := Vector2.ZERO

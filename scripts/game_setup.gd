@@ -22,6 +22,7 @@ const MAP_SIZES := [
 	{"id": "huge",     "label": "Huge (2.5×)",      "scale": 2.5,  "unit_cap": 1000},
 	{"id": "epic",     "label": "Epic (4×)",        "scale": 4.0,  "unit_cap": 5000},
 	{"id": "colossal", "label": "Colossal (6×)",    "scale": 6.0,  "unit_cap": 15000},
+	{"id": "titanic",  "label": "Titanic (12×)",    "scale": 12.0, "unit_cap": 100000},
 ]
 
 const DURATION_PRESETS := [

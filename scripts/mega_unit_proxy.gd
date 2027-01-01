@@ -104,6 +104,10 @@ func move_speed_now() -> float:
 	return effective_speed()
 
 
+func swing_efficiency() -> float:
+	return sim.get_unit_swing_efficiency(slot) if sim != null else 1.0
+
+
 func abilities() -> Array:
 	var d: Dictionary = UnitData.get_data(type_id)
 	var a = d.get("abilities", [])

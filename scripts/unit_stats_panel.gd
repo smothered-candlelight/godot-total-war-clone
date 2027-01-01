@@ -451,6 +451,7 @@ func _refresh_stats_grid(data: Dictionary) -> void:
 	var rows := [
 		["Personality", pers_txt],
 		["Action State", act_txt],
+		["Swing Room", "%d%%" % int(roundf(float(unit.swing_efficiency()) * 100.0)) if unit.has_method("swing_efficiency") else "100%"],
 		["Active Duel", duel_txt],
 		["Attack", "%.1f" % atk],
 		["Attack Rate", "%.2f /s" % atk_rate],

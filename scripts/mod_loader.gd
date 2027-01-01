@@ -58,6 +58,7 @@ var _victory_rules := {} # rule_id -> {fn: Callable, tag: String}
 var _hud_buttons: Array = [] # Array[{id, label, tooltip, callback, tag}]
 var _extra_maps: Array = [] # Array[{path, name, tag}]
 var _extra_terrain_types := {} # type_id -> {def: Dictionary, tag: String}
+var _mod_settings := {} # mod_id -> Array[Dictionary] (registered programmatically)
 var _diplomacy := {} # "a:b" -> bool
 var active_victory_rule: String = ""
 
@@ -162,6 +163,7 @@ func _clear_mod_script_registrations() -> void:
 	_hud_buttons.clear()
 	_extra_maps.clear()
 	_extra_terrain_types.clear()
+	_mod_settings.clear()
 	_diplomacy.clear()
 
 
@@ -174,8 +176,27 @@ func refresh_discovery() -> Dictionary:
 	_mods_by_id.clear()
 	missing_config_mods.clear()
 
-	# 1. Scan all roots (built-in res://mods, user://mods, and external folders).
+	# 1. Inject RimWorld-style "core" base-game package (always enabled, movable
+	#    in load order so pre-core framework mods can load before res://data/ and
+	#    standard override mods load after Core).
 	var all_by_id := {}
+	all_by_id["core"] = {
+		"id": "core",
+		"name": "Core (Base Game)",
+		"version": "1.0.0",
+		"author": "godot-total-war-clone",
+		"description": "Base game units, maps, combat rules, and defaults (res://data/). Always enabled. Place framework mods above Core and override/content mods below Core.",
+		"enabled": true,
+		"core": true,
+		"load_order": 0,
+		"depends": [],
+		"dir": "res://data",
+		"source": "core",
+		"entry_script": "",
+		"settings": [],
+		"missing_deps": [],
+	}
+	# 2. Scan all roots (built-in res://mods, user://mods, and external folders).
 	_scan_mod_root(all_by_id, "res://mods", "built-in")
 	_scan_mod_root(all_by_id, "user://mods", "user")
 	for ext in external_dirs:
@@ -209,10 +230,14 @@ func refresh_discovery() -> Dictionary:
 	var all_list: Array = []
 	for id in all_by_id.keys():
 		var m: Dictionary = all_by_id[id]
-		if cfg_enabled.has(id):
+		if cfg_enabled.has(id) and not bool(m.get("core", false)):
 			m["enabled"] = bool(cfg_enabled[id])
+		if bool(m.get("core", false)):
+			m["enabled"] = true
 		if cfg_rank.has(id):
 			m["user_rank"] = int(cfg_rank[id])
+		elif bool(m.get("core", false)):
+			m["user_rank"] = -1
 		else:
 			m["user_rank"] = 100000 + int(m.get("load_order", 100))
 		all_list.append(m)
@@ -528,6 +553,8 @@ func apply_config(cfg: Dictionary, persist: bool = true, reload_now: bool = true
 
 
 func set_mod_enabled(mod_id: String, enabled: bool) -> void:
+	if mod_id == "core":
+		return # Core base game cannot be disabled
 	for m in discovered_mods:
 		if str(m["id"]) == mod_id:
 			m["enabled"] = enabled
@@ -577,17 +604,74 @@ func discover_maps(default_map: String = "res://data/terrain.json") -> Array:
 
 
 static func static_json_paths(filename: String) -> Array:
-	var paths: Array = ["res://data/" + filename]
+	var paths: Array = []
+	var core_added := false
 	if instance != null and is_instance_valid(instance):
 		instance.ensure_initialized()
 		for m in instance.loaded_mods:
-			var p := str(m["dir"]) + "/" + filename
-			if FileAccess.file_exists(p):
-				paths.append(p)
+			if bool(m.get("core", false)) or str(m.get("id", "")) == "core":
+				var cp := "res://data/" + filename
+				if not paths.has(cp):
+					paths.append(cp)
+				core_added = true
+			else:
+				var p := str(m["dir"]) + "/" + filename
+				if FileAccess.file_exists(p) and not paths.has(p):
+					paths.append(p)
+	if not core_added:
+		paths.insert(0, "res://data/" + filename)
 	for flat in ["res://mods/" + filename, "user://mods/" + filename]:
 		if FileAccess.file_exists(flat) and not paths.has(flat):
 			paths.append(flat)
 	return paths
+
+
+func register_setting(spec: Dictionary, tag: String = "") -> void:
+	if tag.is_empty():
+		return
+	if not _mod_settings.has(tag):
+		_mod_settings[tag] = []
+	var arr: Array = _mod_settings[tag]
+	var key := str(spec.get("key", ""))
+	for i in arr.size():
+		if str(arr[i].get("key", "")) == key:
+			arr[i] = spec
+			return
+	arr.append(spec)
+
+
+# Returns ordered per-mod setting schemas for every discovered mod that declares
+# settings (either via `"settings": [...]` in mod.json or via api.register_setting).
+func get_mod_settings_schemas() -> Array:
+	var out: Array = []
+	for m in discovered_mods:
+		if bool(m.get("core", false)):
+			continue
+		var mid := str(m["id"])
+		var merged: Array = []
+		var seen := {}
+		var manifest_settings = m.get("settings", [])
+		if manifest_settings is Array:
+			for s in manifest_settings:
+				if s is Dictionary and s.has("key"):
+					var k := str(s["key"])
+					seen[k] = true
+					merged.append(s)
+		if _mod_settings.has(mid):
+			for s in _mod_settings[mid]:
+				if s is Dictionary and s.has("key"):
+					var k := str(s["key"])
+					if not seen.has(k):
+						seen[k] = true
+						merged.append(s)
+		if not merged.is_empty():
+			out.append({
+				"id": mid,
+				"name": str(m.get("name", mid)),
+				"enabled": bool(m.get("enabled", false)),
+				"settings": merged,
+			})
+	return out
 
 
 static func static_discover_maps(default_map: String = "res://data/terrain.json") -> Array:

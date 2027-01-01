@@ -3204,6 +3204,99 @@ func _run_phase21_tests(mgr, _cam) -> void:
 			and mgr.has_method("set_unit_hp") and mgr.has_method("get_unit_pos")
 			and mgr.has_method("get_unit_morale"))
 
+	# --- Phase 23: Feedback Polish, Titanic 200k, Escape Fix, Swing Room, Core Mod & SettingsPanel ---
+	if gs22 != null:
+		check("Titanic (12x) map tier registered with 100,000/team cap (200k total)",
+				int(gs22.army_unit_cap("titanic")) >= 100000 and gs22.map_size_scale("titanic") >= 12.0)
+
+	# Squad numbering: player squads start cleanly at #1 independently of enemy squads.
+	var old_pc := int(mgr._squad_counter)
+	var old_ec := int(mgr._enemy_squad_counter)
+	mgr._squad_counter = 0
+	mgr._enemy_squad_counter = 10000
+	var esid := int(mgr._create_empty_squad(1))
+	var psid := int(mgr._create_empty_squad(0))
+	check("player squad numbering starts at #1 even after enemy squads are created",
+			psid == 1 and esid >= 10001)
+	mgr._disband_squad(esid)
+	mgr._disband_squad(psid)
+	mgr._squad_counter = old_pc
+	mgr._enemy_squad_counter = old_ec
+
+	# Free-roam hotkey (G): clears orders and puts unit into free_roam AI mode.
+	var fr_u = mgr._spawn_unit("sword", 0, Vector3(-15.0, 0.0, 20.0))
+	fr_u.command_move(Vector3(10.0, 0.0, 20.0), Vector3.ZERO)
+	mgr._clear_selection()
+	mgr.selection = [fr_u]
+	mgr._free_roam_selected()
+	check("free-roam command (G) returns ordered unit to autonomous AI",
+			bool(fr_u.free_roam) and not bool(fr_u.has_move_order))
+	fr_u._die()
+	mgr._clear_selection()
+
+	# Weapon swing-room efficiency drops when tightly crowded by 4+ bodies.
+	var sw_center = mgr._spawn_unit("sword", 0, Vector3(0.0, 0.0, -30.0))
+	var sw_crowd: Array = []
+	for k in 5:
+		var ang := float(k) * TAU / 5.0
+		sw_crowd.append(mgr._spawn_unit("sword", 0, Vector3(cos(ang) * 1.1, 0.0, -30.0 + sin(ang) * 1.1)))
+	sw_center._separation_impulse_from(sw_crowd)
+	check("crowded unit loses weapon swing-room efficiency (< 0.85)",
+			float(sw_center.swing_efficiency()) < 0.85)
+	sw_center._die()
+	for cu in sw_crowd:
+		cu._die()
+
+	# MegaArmySim map-edge escape fix: routed/retreating units actually flee off map!
+	var ms_esc = MegaSim.new()
+	ms_esc.init_backend(gw22, "cpu")
+	ms_esc.begin_spawn(4)
+	ms_esc.add_unit("sword", 0, Vector3(-gw22.map_half + 4.0, 0.0, 0.0), 1)
+	ms_esc.add_unit("sword", 1, Vector3(gw22.map_half - 4.0, 0.0, 0.0), 2)
+	ms_esc.finalize_spawn()
+	ms_esc.issue_retreat(PackedInt32Array([0, 1]))
+	for _s in 40:
+		ms_esc.step(0.1, true, 1.0)
+	check("MegaArmySim retreating/routed units flee off map boundary and count as survivors",
+			ms_esc.escaped_team0 == 1 and ms_esc.escaped_team1 == 1)
+	ms_esc.dispose()
+
+	# RimWorld-style Core mod in ModLoader: always enabled, cannot be disabled.
+	var ml23 = get_node_or_null("/root/ModLoader")
+	if ml23 != null:
+		var has_core := false
+		for m in ml23.discovered_mods:
+			if str(m["id"]) == "core" and bool(m.get("core", false)) and bool(m.get("enabled", false)):
+				has_core = true
+		ml23.set_mod_enabled("core", false)
+		var core_still_on := false
+		for m in ml23.discovered_mods:
+			if str(m["id"]) == "core" and bool(m.get("enabled", false)):
+				core_still_on = true
+		check("RimWorld-style Core mod package exists and stays locked enabled",
+				has_core and core_still_on)
+		var schemas: Array = ml23.get_mod_settings_schemas()
+		var fps_schema := false
+		for sc in schemas:
+			if str(sc["id"]) == "fps_counter":
+				fps_schema = true
+		check("ModLoader discovers per-mod settings schema for fps_counter", fps_schema)
+
+	# Launcher SettingsPanel builds Core Game tab + separate per-mod tab.
+	var SettingsPanelScript := load("res://scripts/settings_panel.gd")
+	var sp23 = SettingsPanelScript.new()
+	mgr.hud.ui_layer.add_child(sp23)
+	await get_tree().process_frame
+	var tabs23 := sp23.find_child("SettingsTabs", true, false) as TabContainer
+	check("SettingsPanel renders Core Game tab and separate per-mod tabs",
+			tabs23 != null and tabs23.get_tab_count() >= 2
+			and tabs23.get_tab_title(0) == "Core Game")
+	sp23.close_self()
+
+	# Camera Shift boost default raised (>= 4.0).
+	if _cam != null:
+		check("camera shift_speed_mult raised (>= 4.0)", _cam.shift_speed_mult >= 4.0)
+
 
 static func _write_text(path: String, content: String) -> void:
 	var f := FileAccess.open(path, FileAccess.WRITE)

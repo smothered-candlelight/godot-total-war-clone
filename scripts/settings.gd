@@ -21,6 +21,7 @@ extends RefCounted
 
 static var _loaded := false
 static var _base_data_snapshot := {}
+const USER_SETTINGS_PATH := "user://settings.json"
 
 # Built-in defaults (these are the Phase 6 values, kept as a safety net).
 static var DATA := {
@@ -43,7 +44,7 @@ static var DATA := {
 		"pan_speed": 1.0, # screen-space pan multiplier
 		"min_height": 2.0,
 		"max_height": 360.0,
-		"shift_speed_mult": 2.5,
+		"shift_speed_mult": 4.5,
 	},
 	"markers": {
 		"enabled": true,
@@ -113,6 +114,7 @@ static var DATA := {
 			"select_all": "tab",
 			"deselect": "escape",
 			"halt": "h",
+			"free_roam": "g",
 			"retreat": "k",
 			"formation": "o",
 			"screenshot": "f12",
@@ -160,6 +162,52 @@ static func ensure_loaded() -> void:
 		if parsed.is_empty():
 			continue
 		_deep_merge(DATA, parsed)
+	# Apply persistent user overrides from Launcher/Settings Panel last
+	# (skipped during TW_SELFTEST so automated tests stay deterministic).
+	if OS.get_environment("TW_SELFTEST") == "" and FileAccess.file_exists(USER_SETTINGS_PATH):
+		var user_cfg := _load_json(USER_SETTINGS_PATH)
+		if not user_cfg.is_empty():
+			_deep_merge(DATA, user_cfg)
+
+
+static func load_user_settings() -> Dictionary:
+	if not FileAccess.file_exists(USER_SETTINGS_PATH):
+		return {}
+	return _load_json(USER_SETTINGS_PATH)
+
+
+static func set_value(path: String, value: Variant) -> void:
+	ensure_loaded()
+	_set_nested(DATA, path, value)
+
+
+static func save_user_settings(overrides: Dictionary) -> bool:
+	var existing := load_user_settings()
+	_deep_merge(existing, overrides)
+	var f := FileAccess.open(USER_SETTINGS_PATH, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_string(JSON.stringify(existing, "  "))
+	f.close()
+	reload_overlays()
+	return true
+
+
+static func reset_user_settings() -> void:
+	if FileAccess.file_exists(USER_SETTINGS_PATH):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(USER_SETTINGS_PATH))
+	reload_overlays()
+
+
+static func _set_nested(dict: Dictionary, path: String, value: Variant) -> void:
+	var parts := path.split(".")
+	var cur := dict
+	for i in range(parts.size() - 1):
+		var k := parts[i]
+		if not cur.has(k) or not (cur[k] is Dictionary):
+			cur[k] = {}
+		cur = cur[k] as Dictionary
+	cur[parts[parts.size() - 1]] = value
 
 
 # Reset to built-in defaults and re-merge settings from the active mod order.

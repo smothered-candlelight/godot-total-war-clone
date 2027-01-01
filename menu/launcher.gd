@@ -19,6 +19,7 @@ extends Control
 # ---------------------------------------------------------------------------
 
 const Loc := preload("res://scripts/loc.gd")
+const SettingsPanel := preload("res://scripts/settings_panel.gd")
 
 const START_SCENE_PATH := "res://menu/main_menu.tscn"
 const QUICK_BATTLE_SCENE_PATH := "res://main.tscn"
@@ -135,6 +136,12 @@ func _build_ui() -> void:
 	rescan_btn.text = Loc.t("launcher_rescan")
 	rescan_btn.pressed.connect(_on_rescan)
 	toolbar.add_child(rescan_btn)
+
+	var settings_btn := Button.new()
+	settings_btn.name = "LauncherSettingsButton"
+	settings_btn.text = "⚙ Settings"
+	settings_btn.pressed.connect(_open_settings_panel)
+	toolbar.add_child(settings_btn)
 
 	# --- Main body: left = ordered mod list, right = details + sources -------
 	var body := HBoxContainer.new()
@@ -321,17 +328,22 @@ func _rebuild_mod_list(mods: Array) -> void:
 
 func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	var mid := str(m["id"])
-	var enabled := bool(m.get("enabled", false))
+	var is_core := bool(m.get("core", false))
+	var enabled := true if is_core else bool(m.get("enabled", false))
 	var missing: Array = m.get("missing_deps", [])
 	var is_selected := (mid == _selected_mod_id)
 
 	var panel := PanelContainer.new()
 	panel.name = "ModRow_%s" % mid.validate_node_name()
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.14, 0.21, 0.32, 0.95) if is_selected \
-			else (Color(0.10, 0.14, 0.20, 0.92) if enabled else Color(0.08, 0.09, 0.12, 0.85))
-	sb.border_color = Color(0.55, 0.75, 1.0) if is_selected else Color(0.22, 0.28, 0.38)
-	sb.set_border_width_all(2 if is_selected else 1)
+	if is_core:
+		sb.bg_color = Color(0.16, 0.22, 0.30, 0.96) if is_selected else Color(0.12, 0.16, 0.23, 0.94)
+		sb.border_color = Color(0.95, 0.80, 0.38)
+	else:
+		sb.bg_color = Color(0.14, 0.21, 0.32, 0.95) if is_selected \
+				else (Color(0.10, 0.14, 0.20, 0.92) if enabled else Color(0.08, 0.09, 0.12, 0.85))
+		sb.border_color = Color(0.55, 0.75, 1.0) if is_selected else Color(0.22, 0.28, 0.38)
+	sb.set_border_width_all(2 if (is_selected or is_core) else 1)
 	sb.set_content_margin_all(6.0)
 	panel.add_theme_stylebox_override("panel", sb)
 
@@ -342,13 +354,17 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	var rank := Label.new()
 	rank.text = "#%d" % (idx + 1)
 	rank.custom_minimum_size = Vector2(30, 0)
-	rank.add_theme_color_override("font_color", Color(0.65, 0.72, 0.82))
+	rank.add_theme_color_override("font_color", Color(0.95, 0.85, 0.45) if is_core else Color(0.65, 0.72, 0.82))
 	h.add_child(rank)
 
 	var cb := CheckBox.new()
 	cb.name = "Toggle_%s" % mid.validate_node_name()
 	cb.button_pressed = enabled
-	cb.toggled.connect(_on_mod_toggled.bind(mid))
+	if is_core:
+		cb.disabled = true
+		cb.tooltip_text = "Core base game is always enabled; use ▲/▼ to place pre-core framework mods above it."
+	else:
+		cb.toggled.connect(_on_mod_toggled.bind(mid))
 	h.add_child(cb)
 
 	var info_btn := Button.new()
@@ -631,6 +647,18 @@ func _on_start_game() -> void:
 
 func _on_quick_battle() -> void:
 	_apply_and_launch(QUICK_BATTLE_SCENE_PATH)
+
+
+func _open_settings_panel() -> void:
+	var existing := get_node_or_null("SettingsPanel")
+	if existing != null and is_instance_valid(existing):
+		return
+	var sp := SettingsPanel.new()
+	sp.name = "SettingsPanel"
+	sp.settings_saved.connect(func():
+		_set_status("Settings saved & applied.")
+	)
+	add_child(sp)
 
 
 func _save_launcher_shot() -> void:

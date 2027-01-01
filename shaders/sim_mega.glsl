@@ -311,12 +311,15 @@ void main() {
 			}
 		}
 
-		// Accumulate RVO2/ORCA-style steering + separation + local team ratio
+		// Accumulate RVO2/ORCA-style steering + anti-clump spacing + swing-room crowding
 		vec2 sep_vec = vec2(0.0);
 		vec2 avoid_vec = vec2(0.0);
+		vec2 flank_vec = vec2(0.0);
 		int local_allies = 0;
 		int local_foes = 0;
+		int tight_crowd = 0;
 		int avoid_samples = 0;
+		float swing_r2 = (rad * 2.35) * (rad * 2.35);
 
 		for (int dz = -scan_r; dz <= scan_r; dz++) {
 			int cz = my_cell.y + dz;
@@ -347,41 +350,57 @@ void main() {
 						}
 					}
 
-					// Only close neighbors within 6m affect separation, avoidance, and outnumbered morale
-					if (d2 < 36.0 && abs(dx) <= 1 && abs(dz) <= 1) {
+					// Close neighbors within 7m affect separation, elbow room, avoidance, and swing room
+					if (d2 < 49.0 && abs(dx) <= 1 && abs(dz) <= 1) {
 						if (!o_bldg && d2 < 25.0) {
 							if (oteam == team) local_allies++;
 							else local_foes++;
 						}
+						if (d2 < swing_r2) {
+							tight_crowd++;
+						}
 						float dist = sqrt(max(d2, 0.0001));
 						float comb_r = rad + o.move_props.x;
-						// Soft overlap separation (extra standoff vs enemies in melee)
-						float min_sep = comb_r * ((oteam == team) ? 0.92 : 1.02);
+						// Anti-clump personal space: allies keep comfortable elbow room (1.42x)
+						// so lines spread out and routing troops have corridors to flee through.
+						float min_sep = comb_r * ((oteam == team) ? 1.42 : 1.05);
 						if (dist < min_sep) {
 							vec2 push_dir = (dist > 0.01) ? (-rel / dist) : vec2(cos(float(idx)), sin(float(idx)));
 							float overlap = (min_sep - dist) / max(min_sep, 0.5);
-							sep_vec += push_dir * overlap * (o_bldg ? 3.5 : 1.8);
+							float ally_scale = (oteam == team && is_routed) ? 0.35 : ((oteam == team) ? 1.35 : 1.9);
+							sep_vec += push_dir * overlap * (o_bldg ? 3.5 : ally_scale);
 						}
-						// Velocity obstacle predictive sidestepping (RVO2-inspired)
-						if (avoid_samples < 12 && dist < comb_r + 3.2) {
+						// Velocity obstacle predictive sidestepping + flank spreading
+						if (avoid_samples < 12 && dist < comb_r + 3.8) {
 							avoid_samples++;
 							vec2 rel_v = vel - o.pos_vel.zw;
 							float approach = dot(rel_v, rel) / max(dist, 0.1);
 							if (approach > 0.0) {
 								float ttc = max(dist - comb_r, 0.15) / max(approach, 0.2);
-								if (ttc < 1.8) {
+								if (ttc < 1.9) {
 									vec2 away = -rel / max(dist, 0.05);
-									// Deterministic right-hand sidestep tangent breaks deadlocks cleanly
 									vec2 tang = vec2(-away.y, away.x);
-									float w_avoid = (1.0 - ttc / 1.8) * (o_bldg ? 2.5 : 1.15);
+									float w_avoid = (1.0 - ttc / 1.9) * (o_bldg ? 2.5 : 1.15);
 									avoid_vec += (away * 0.55 + tang * 0.85) * w_avoid;
 								}
+							}
+							if (oteam == team && !is_routed && dist < comb_r * 1.9) {
+								// Lateral spreading away from clustered allies to fan into wider battle lines
+								vec2 away = -rel / max(dist, 0.05);
+								float sign_side = ((idx & 1u) == 0u) ? 1.0 : -1.0;
+								flank_vec += (away * 0.65 + vec2(-away.y, away.x) * 0.35 * sign_side) * 0.32;
 							}
 						}
 					}
 				}
 			}
 		}
+
+		// Weapon swing-room efficiency: units packed shoulder-to-shoulder (3+ bodies
+		// inside their weapon swing arc) lose attack power, swing slower, and cannot
+		// dodge cleanly — making encirclement and crowd-crush tactically devastating!
+		float swing_eff = clamp(1.0 - max(float(tight_crowd - 2), 0.0) * 0.18, 0.30, 1.0);
+		u.pad_extra.w = swing_eff;
 
 		// Local outnumbered morale erosion (identical concept to MoraleSystem.tick)
 		if (!is_bldg && !is_routed && best_foe != 0xFFFFFFFFu && best_foe_d2 < (atk_range + 2.5) * (atk_range + 2.5)) {
@@ -399,11 +418,17 @@ void main() {
 
 		if (!is_bldg) {
 			if (is_routed || order_mode == ORDER_RETREAT) {
-				// Flee off friendly map edge
-				float exit_x = (team == 0u) ? (-map_half - 6.0) : (map_half + 6.0);
-				vec2 to_exit = vec2(exit_x - pos.x, 0.0);
-				float elen = length(to_exit);
-				pref_vel = (elen > 0.1) ? (to_exit / elen) * (max_spd * 1.15) : vec2(0.0);
+				// Flee straight toward the nearest map boundary (biased toward friendly side)
+				float d_negx = abs(pos.x + map_half) * ((team == 0u) ? 0.72 : 1.0);
+				float d_posx = abs(map_half - pos.x) * ((team == 1u) ? 0.72 : 1.0);
+				float d_negz = abs(pos.y + map_half);
+				float d_posz = abs(map_half - pos.y);
+				vec2 flee_dir = vec2(-1.0, 0.0);
+				float best_edge = d_negx;
+				if (d_posx < best_edge) { best_edge = d_posx; flee_dir = vec2(1.0, 0.0); }
+				if (d_negz < best_edge) { best_edge = d_negz; flee_dir = vec2(0.0, -1.0); }
+				if (d_posz < best_edge) { flee_dir = vec2(0.0, 1.0); }
+				pref_vel = flee_dir * (max_spd * 1.2);
 			} else if (order_mode == ORDER_MOVE) {
 				vec2 to_goal = ord.goal_flags.xy - pos;
 				float gd = length(to_goal);
@@ -417,22 +442,22 @@ void main() {
 				if (!in_range && !(is_ranged && volley_mode && foe_dist <= atk_range + 2.0)) {
 					vec2 to_foe = units[best_foe].pos_vel.xy - pos;
 					float fl = max(length(to_foe), 0.01);
-					pref_vel = (to_foe / fl) * max_spd;
+					pref_vel = (to_foe / fl) * max_spd + flank_vec * (max_spd * 0.45);
 				}
 			} else if (order_mode == ORDER_AUTO && !snipe_mode) {
-				// Macro advance toward opposing army centroid so large maps always clash cleanly
+				// Macro advance toward opposing army centroid with gentle lateral spread
 				vec2 enemy_c = (team == 0u) ? vec2(centroid_x1, centroid_z1) : vec2(centroid_x0, centroid_z0);
 				vec2 to_c = enemy_c - pos;
 				float cl = length(to_c);
 				if (cl > 4.0) {
-					pref_vel = (to_c / cl) * (max_spd * 0.92);
+					pref_vel = (to_c / cl) * (max_spd * 0.92) + flank_vec * (max_spd * 0.3);
 				}
 			}
 
 			// Combine preferred velocity + RVO2 avoidance + separation + terrain speed
 			vec2 terr = sample_terrain(pos);
-			float spd_cap = max_spd * terr.y * ((is_routed || order_mode == ORDER_RETREAT) ? 1.15 : 1.0);
-			vec2 desired = pref_vel + avoid_vec * (max_spd * 0.65) + sep_vec * (max_spd * 0.7 * sep_push_scale);
+			float spd_cap = max_spd * terr.y * ((is_routed || order_mode == ORDER_RETREAT) ? 1.2 : 1.0);
+			vec2 desired = pref_vel + avoid_vec * (max_spd * 0.65) + sep_vec * (max_spd * 0.72 * sep_push_scale);
 			float dlen = length(desired);
 			if (dlen > spd_cap) {
 				desired = desired * (spd_cap / dlen);
@@ -441,9 +466,12 @@ void main() {
 			vel = mix(vel, desired, clamp(dt * 12.0, 0.2, 1.0));
 			pos += vel * dt;
 
-			// Off-map escape check for routed/retreating units
-			if ((is_routed || order_mode == ORDER_RETREAT) && (abs(pos.x) >= map_half - 0.5 || abs(pos.y) >= map_half - 0.5)) {
-				flags |= (FLAG_ESCAPED | FLAG_DEAD);
+			// Off-map escape check: routed/retreating units are NEVER clamped inside
+			// the border wall so they flee cleanly off the battlefield and count as survivors!
+			if (is_routed || order_mode == ORDER_RETREAT) {
+				if (abs(pos.x) >= map_half - 1.0 || abs(pos.y) >= map_half - 1.0) {
+					flags |= (FLAG_ESCAPED | FLAG_DEAD);
+				}
 			} else {
 				float bound = map_half - 2.0;
 				pos = clamp(pos, vec2(-bound), vec2(bound));
@@ -473,6 +501,10 @@ void main() {
 			bool e_windup = ((e_act == 1u || e_act == 2u) && e_ph == 1u);
 			bool e_vuln = (e_act == 7u || e_ph == 3u);
 			act = choose_action(pers_idx, is_ranged || is_bldg, e_windup, e_vuln, seed);
+			// No room to dodge when crushed shoulder-to-shoulder
+			if (act == 4u && swing_eff < 0.55) {
+				act = 5u; // forced to block instead of dodging
+			}
 			vec4 tm = action_timings(act, u.combat_b.z);
 			if (tm.x > 0.0) { ph = 1u; u.combat_c.x = tm.x; }
 			else if (tm.y > 0.0) { ph = 2u; u.combat_c.x = tm.y; }
@@ -480,7 +512,8 @@ void main() {
 		}
 
 		if (act != 0u) {
-			u.combat_c.x -= dt;
+			float action_dt = dt * (0.45 + 0.55 * swing_eff);
+			u.combat_c.x -= action_dt;
 			if (u.combat_c.x <= 0.0) {
 				vec4 tm = action_timings(act, u.combat_b.z);
 				if (ph == 1u) {
@@ -497,7 +530,8 @@ void main() {
 						} else if (!dodged) {
 							float mor_fac = 0.55 + 0.45 * clamp(u.combat_a.z, 0.0, 100.0) / 100.0;
 							float variance = 0.9 + 0.2 * rand_next(seed);
-							float raw = u.combat_a.w * tm.w * variance * mor_fac * max(u.combat_c.z, 1.0);
+							float room_fac = is_ranged ? mix(0.65, 1.0, swing_eff) : swing_eff;
+							float raw = u.combat_a.w * tm.w * variance * mor_fac * room_fac * max(u.combat_c.z, 1.0);
 							if (!is_ranged && !is_bldg && f_act == 5u && f_ph == 2u) {
 								raw *= (1.0 - clamp(foe.combat_c.y, 0.0, 1.0));
 							}
@@ -613,8 +647,8 @@ void main() {
 			} else {
 				atomicAdd(stats[0], 1u);
 				if (is_routed_now) atomicAdd(stats[4], 1u);
-				uint qx = uint(clamp(u.pos_vel.x + 1000.0, 0.0, 2000.0) * 10.0);
-				uint qz = uint(clamp(u.pos_vel.y + 1000.0, 0.0, 2000.0) * 10.0);
+				uint qx = uint(clamp(u.pos_vel.x + 2000.0, 0.0, 4000.0));
+				uint qz = uint(clamp(u.pos_vel.y + 2000.0, 0.0, 4000.0));
 				atomicAdd(stats[8], qx);
 				atomicAdd(stats[9], qz);
 			}
@@ -626,8 +660,8 @@ void main() {
 			} else {
 				atomicAdd(stats[1], 1u);
 				if (is_routed_now) atomicAdd(stats[5], 1u);
-				uint qx = uint(clamp(u.pos_vel.x + 1000.0, 0.0, 2000.0) * 10.0);
-				uint qz = uint(clamp(u.pos_vel.y + 1000.0, 0.0, 2000.0) * 10.0);
+				uint qx = uint(clamp(u.pos_vel.x + 2000.0, 0.0, 4000.0));
+				uint qz = uint(clamp(u.pos_vel.y + 2000.0, 0.0, 4000.0));
 				atomicAdd(stats[10], qx);
 				atomicAdd(stats[11], qz);
 			}

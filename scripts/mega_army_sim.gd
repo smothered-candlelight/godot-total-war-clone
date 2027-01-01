@@ -24,8 +24,8 @@ const CombatActions := preload("res://scripts/combat_actions.gd")
 const SHADER_PATH := "res://shaders/sim_mega.glsl"
 const UNIT_STRIDE_BYTES := 128
 const ORDER_STRIDE_BYTES := 32
-const RENDER_TEX_WIDTH := 512 # 256 units per row * 2 RGBAF texels/unit
-const GRID_DIM := 128
+const RENDER_TEX_WIDTH := 512 # 256 units per row * 2 RGBAF texels/unit (supports up to 1,000,000+ units!)
+const GRID_DIM := 256         # 256x256 uniform grid (65,536 cells — ~8m cells on Titanic 12x maps!)
 const MAX_PER_CELL := 32
 const WORKGROUP_SIZE := 64
 
@@ -86,6 +86,7 @@ var _orders_dirty := true
 #   [slot*8 + 4..7] = team_f, vis_flags_f, hp_ratio, action_anim
 var render_bytes := PackedByteArray()
 var render_floats := PackedFloat32Array()
+var _render_floats_step := -1
 var render_tex_height := 1
 
 # Latest O(1) stats readback from StatsBuffer
@@ -388,6 +389,88 @@ func add_unit(p_type_id: String, p_team: int, pos: Vector3, p_squad_id: int = -1
 	return i
 
 
+# Fast bulk spawn for 10,000–200,000 units: hoists UnitData & Personality lookups
+# outside the per-unit inner loop (~4x faster than per-unit add_unit calls).
+func add_unit_block(p_type_id: String, p_team: int, positions: PackedVector3Array,
+		p_squad_id: int = -1, p_default_volley: bool = false,
+		p_default_snipe: bool = false) -> PackedInt32Array:
+	var n := positions.size()
+	var slots := PackedInt32Array()
+	slots.resize(n)
+	if n == 0:
+		return slots
+	if count + n > team.size():
+		_alloc_arrays(maxi(team.size() * 2, count + n + 64))
+	var d: Dictionary = UnitData.get_data(p_type_id)
+	var tidx := _ensure_type(p_type_id)
+	var bs = d.get("body_size", [1.6, 1.4, 1.6])
+	var bw := float(bs[0]) if bs is Array and bs.size() >= 3 else 1.6
+	var bh := float(bs[1]) if bs is Array and bs.size() >= 3 else 1.4
+	var bd := float(bs[2]) if bs is Array and bs.size() >= 3 else 1.6
+	var mhp := float(d.get("max_hp", 100.0))
+	var srad := maxf(bw * 0.5, bd * 0.5) + 0.3
+	var spd := float(d.get("speed", 5.0))
+	var mor := clampf(float(d.get("morale", 85.0)), 0.0, 100.0)
+	var atk_v := float(d.get("atk", 10.0))
+	var arm_v := float(d.get("armor", 0.0))
+	var ap_v := float(d.get("armor_piercing", 0.0))
+	var rate_v := float(d.get("atk_rate", 1.0))
+	var rng_v := float(d.get("atk_range", 2.6))
+	var blk_v := float(d.get("block_reduction", 0.45))
+	var is_rng := bool(d.get("ranged", false))
+	var fl := FLAG_RANGED if is_rng else 0
+	var ofl := (2 if (p_default_volley and is_rng) else 0) | (4 if p_default_snipe else 0)
+	var init_yaw := (PI * 0.5) if p_team == 0 else (-PI * 0.5)
+	# Pre-roll a 64-entry personality pool using the type's archetype biases.
+	var p_pool := PackedInt32Array()
+	p_pool.resize(64)
+	for k in 64:
+		p_pool[k] = Personalities.index_of(Personalities.roll_for_type(p_type_id))
+
+	var base_i := count
+	count += n
+	for k in n:
+		var i := base_i + k
+		var p := positions[k]
+		slots[k] = i
+		team[i] = p_team
+		type_idx[i] = tidx
+		squad_id[i] = p_squad_id
+		pers_idx[i] = p_pool[k & 63]
+		max_hp[i] = mhp
+		sep_radius[i] = srad
+		body_h[i] = bh
+		is_bldg[i] = 0
+		_pos_x[i] = p.x; _pos_y[i] = p.y; _pos_z[i] = p.z
+		_vel_x[i] = 0.0; _vel_z[i] = 0.0
+		_yaw[i] = init_yaw
+		_max_spd[i] = spd
+		_hp[i] = mhp
+		_morale[i] = mor
+		_atk[i] = atk_v
+		_armor[i] = arm_v
+		_ap[i] = ap_v
+		_atk_rate[i] = rate_v
+		_atk_range[i] = rng_v
+		_block_red[i] = blk_v
+		_flags[i] = fl
+		_action[i] = 0; _phase[i] = 0; _phase_timer[i] = 0.0
+		_target_slot[i] = -1
+		_rng_seed[i] = ((i * 2654435761 + 1013904223) & 0x7FFFFFFF) | 1
+		_applied_snap[i] = 0
+		goal_x[i] = p.x; goal_z[i] = p.z
+		order_mode[i] = ORDER_AUTO
+		order_flags[i] = ofl
+		order_target[i] = -1
+		snap_gen[i] = 0
+
+	if p_team == 0:
+		initial_fighters_0 += n
+	elif p_team == 1:
+		initial_fighters_1 += n
+	return slots
+
+
 func finalize_spawn() -> void:
 	_alloc_arrays(maxi(count, 1))
 	# Build per-type slot lists for MultiMesh GPU instancing (excluding buildings).
@@ -633,7 +716,7 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 
 	# Read back compact RenderBuf (for zero-copy ImageTexture + CPU picking) & 64-byte StatsBuf
 	render_bytes = _rd.buffer_get_data(_render_buf)
-	render_floats = render_bytes.to_float32_array()
+	_render_floats_step = -1 # lazy float conversion: only unpack on CPU when picking/UI reads it!
 	var sbytes := _rd.buffer_get_data(_stats_buf, 0, 64)
 	alive_team0 = sbytes.decode_u32(0)
 	alive_team1 = sbytes.decode_u32(4)
@@ -645,15 +728,22 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 	escaped_team1 = sbytes.decode_u32(28)
 	if alive_team0 > 0:
 		centroid_0 = Vector2(
-			float(sbytes.decode_u32(32)) / (10.0 * float(alive_team0)) - 1000.0,
-			float(sbytes.decode_u32(36)) / (10.0 * float(alive_team0)) - 1000.0
+			float(sbytes.decode_u32(32)) / float(alive_team0) - 2000.0,
+			float(sbytes.decode_u32(36)) / float(alive_team0) - 2000.0
 		)
 	if alive_team1 > 0:
 		centroid_1 = Vector2(
-			float(sbytes.decode_u32(40)) / (10.0 * float(alive_team1)) - 1000.0,
-			float(sbytes.decode_u32(44)) / (10.0 * float(alive_team1)) - 1000.0
+			float(sbytes.decode_u32(40)) / float(alive_team1) - 2000.0,
+			float(sbytes.decode_u32(44)) / float(alive_team1) - 2000.0
 		)
 	alive_buildings = sbytes.decode_u32(48)
+
+
+func get_render_floats() -> PackedFloat32Array:
+	if _render_floats_step != step_id and not render_bytes.is_empty():
+		render_floats = render_bytes.to_float32_array()
+		_render_floats_step = step_id
+	return render_floats
 
 
 func _sync_buildings_to_nodes() -> void:
@@ -801,8 +891,9 @@ func _step_cpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 			_vel_z[i] = vz
 			px += vx * dt
 			pz += vz * dt
-			if (is_routed or om == ORDER_RETREAT) and (absf(px) >= map_half - 0.5 or absf(pz) >= map_half - 0.5):
-				_flags[i] |= (FLAG_ESCAPED | FLAG_DEAD)
+			if (is_routed or om == ORDER_RETREAT):
+				if absf(px) >= map_half - 1.0 or absf(pz) >= map_half - 1.0:
+					_flags[i] |= (FLAG_ESCAPED | FLAG_DEAD)
 			else:
 				px = clampf(px, -map_half + 2.0, map_half - 2.0)
 				pz = clampf(pz, -map_half + 2.0, map_half - 2.0)
@@ -881,6 +972,7 @@ func _pack_cpu_render_and_stats() -> void:
 	if alive_team1 > 0:
 		centroid_1 = Vector2(sx1 / float(alive_team1), sz1 / float(alive_team1))
 	render_bytes = render_floats.to_byte_array()
+	_render_floats_step = step_id
 
 
 # ---------------------------------------------------------------------------
@@ -945,6 +1037,15 @@ func issue_halt(slots: PackedInt32Array) -> void:
 	_orders_dirty = true
 
 
+func issue_free_roam(slots: PackedInt32Array) -> void:
+	for s in slots:
+		if s < 0 or s >= count or is_unit_dead(s) or is_unit_routed(s):
+			continue
+		order_mode[s] = ORDER_AUTO
+		order_target[s] = -1
+	_orders_dirty = true
+
+
 func issue_retreat(slots: PackedInt32Array) -> void:
 	for s in slots:
 		if s < 0 or s >= count or is_unit_dead(s) or is_unit_routed(s):
@@ -983,18 +1084,20 @@ func set_snipe(slots: PackedInt32Array, enabled: bool) -> void:
 func get_unit_pos(slot: int) -> Vector3:
 	if slot < 0 or slot >= count:
 		return Vector3.ZERO
+	var rf := get_render_floats()
 	var o := slot * 8
-	if o + 2 < render_floats.size():
-		return Vector3(render_floats[o], render_floats[o + 1], render_floats[o + 2])
+	if o + 2 < rf.size():
+		return Vector3(rf[o], rf[o + 1], rf[o + 2])
 	return Vector3(_pos_x[slot], _pos_y[slot], _pos_z[slot])
 
 
 func get_unit_vis_flags(slot: int) -> int:
 	if slot < 0 or slot >= count:
 		return VIS_DEAD
+	var rf := get_render_floats()
 	var o := slot * 8 + 5
-	if o < render_floats.size():
-		return int(roundf(render_floats[o]))
+	if o < rf.size():
+		return int(roundf(rf[o]))
 	return VIS_DEAD if (_flags[slot] & FLAG_DEAD) != 0 else 0
 
 
@@ -1043,9 +1146,10 @@ func get_unit_max_hp(slot: int) -> float:
 func get_unit_hp(slot: int) -> float:
 	if slot < 0 or slot >= count:
 		return 0.0
+	var rf := get_render_floats()
 	var o := slot * 8 + 6
-	if o < render_floats.size():
-		return render_floats[o] * max_hp[slot]
+	if o < rf.size():
+		return rf[o] * max_hp[slot]
 	return _hp[slot]
 
 
@@ -1068,6 +1172,7 @@ func inspect_unit_details(slot: int) -> Dictionary:
 			"morale": b.decode_float(40),
 			"action": (m1 >> 8) & 0xFF,
 			"phase": (m1 >> 16) & 0xFF,
+			"swing_eff": clampf(b.decode_float(124), 0.3, 1.0),
 		}
 	return {
 		"hp": _hp[slot],
@@ -1075,7 +1180,12 @@ func inspect_unit_details(slot: int) -> Dictionary:
 		"morale": _morale[slot],
 		"action": _action[slot],
 		"phase": _phase[slot],
+		"swing_eff": 1.0,
 	}
+
+
+func get_unit_swing_efficiency(slot: int) -> float:
+	return float(inspect_unit_details(slot).get("swing_eff", 1.0))
 
 
 func get_unit_morale(slot: int) -> float:
@@ -1103,12 +1213,15 @@ func set_unit_hp(slot: int, new_hp: float) -> void:
 func find_nearest_enemy_slot(point: Vector3, radius: float) -> int:
 	var best := -1
 	var best_d2 := radius * radius
+	var rf := get_render_floats()
 	for i in count:
-		if team[i] == 0 or is_unit_dead(i):
+		if team[i] == 0:
 			continue
 		var o := i * 8
-		var dx := render_floats[o] - point.x
-		var dz := render_floats[o + 2] - point.z
+		if (int(roundf(rf[o + 5])) & VIS_DEAD) != 0:
+			continue
+		var dx := rf[o] - point.x
+		var dz := rf[o + 2] - point.z
 		var d2 := dx * dx + dz * dz
 		if d2 < best_d2:
 			best_d2 = d2

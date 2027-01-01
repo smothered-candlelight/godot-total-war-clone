@@ -107,6 +107,8 @@ var sep_ext := Vector2(SEPARATION_RADIUS, SEPARATION_RADIUS)
 var _attack_cd := 0.0
 var _label_timer := 0.0
 var _fighting := false
+var free_roam := false
+var _swing_eff := 1.0
 
 # --- Phase 20: Action-frame combat, 16 personalities & duels ---------------
 var personality_id: String = "ISTJ"
@@ -353,6 +355,7 @@ func set_selected(v: bool) -> void:
 
 
 func command_move(p_target: Vector3, p_offset: Vector3) -> void:
+	free_roam = false
 	target_pos = p_target + p_offset
 	has_move_order = true
 	retreating = false
@@ -393,6 +396,7 @@ func _current_move_waypoint(sim_delta: float) -> Vector3:
 func command_retreat(exit_pos: Vector3) -> void:
 	if dead or is_building or routed:
 		return
+	free_roam = false
 	target_pos = exit_pos
 	has_move_order = true
 	retreating = true
@@ -402,6 +406,7 @@ func command_retreat(exit_pos: Vector3) -> void:
 
 
 func command_attack(target, p_ranged: bool = false) -> void:
+	free_roam = false
 	attack_target = target
 	attack_target_squad = -1
 	if target != null and is_instance_valid(target) and not target.dead \
@@ -416,6 +421,7 @@ func command_attack(target, p_ranged: bool = false) -> void:
 # Halt: cancel every active order and stand put. Deliberately does NOT touch
 # volley_mode / snipe_mode - a halt stops movement, not fire discipline.
 func command_halt() -> void:
+	free_roam = false
 	has_move_order = false
 	retreating = false
 	target_pos = global_position
@@ -425,6 +431,24 @@ func command_halt() -> void:
 	_nav_path = PackedVector3Array()
 	_nav_idx = 0
 	velocity_xz = Vector3.ZERO
+
+
+# Return this unit to autonomous battle AI (free-roam), clearing explicit orders.
+func command_free_roam() -> void:
+	if dead or is_building or routed:
+		return
+	has_move_order = false
+	retreating = false
+	attack_target = null
+	attack_target_squad = -1
+	order_ranged = false
+	_nav_path = PackedVector3Array()
+	_nav_idx = 0
+	free_roam = true
+
+
+func swing_efficiency() -> float:
+	return _swing_eff
 
 
 # Battle speed / pause control (item: battle speed bar). The manager owns the
@@ -729,11 +753,11 @@ func step_sim(sim_delta: float, real_delta: float = -1.0) -> void:
 		if ai_fn is Callable and (ai_fn as Callable).is_valid():
 			(ai_fn as Callable).call(self, sim_delta, enemy, _mgr)
 			moved_this_tick = (_clock - _last_move_at) <= 0.01
-		elif team == 1:
-			# Simple enemy AI: advance toward the nearest hostile unit.
+		elif team == 1 or free_roam:
+			# Simple battle AI (enemy default or player Free-Roam): advance toward nearest hostile.
 			var prey = _resolve_enemy(200.0)
 			if prey:
-				_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp, nearby)
+				_move_towards(prey.global_position, move_speed * (0.85 if free_roam else 0.6), sim_delta, sep_imp, nearby)
 				moved_this_tick = true
 
 	if not moved_this_tick:
@@ -975,10 +999,17 @@ func _nearby_units() -> Array:
 
 func _separation_impulse_from(nearby: Array) -> Vector3:
 	var imp := Vector3.ZERO
+	var crowd := 0
+	var swing_r2 := (sep_radius * 2.35) * (sep_radius * 2.35)
 	for other in nearby:
 		if other == null or other == self or not is_instance_valid(other) or other.dead:
 			continue
+		var d: Vector3 = other.global_position - global_position
+		d.y = 0.0
+		if d.length_squared() < swing_r2:
+			crowd += 1
 		imp += separation_push_from(other)
+	_swing_eff = clampf(1.0 - maxf(float(crowd - 2), 0.0) * 0.18, 0.30, 1.0)
 	return imp
 
 
@@ -1119,7 +1150,8 @@ func _trigger_active_action(fallback_enemy, data: Dictionary, is_ranged: bool) -
 	if buffs.has("atk_mult"):
 		mult *= float(buffs["atk_mult"].get("mult", 1.0))
 	var morale_factor := 0.55 + 0.45 * clampf(morale, 0.0, 100.0) / 100.0
-	var raw := float(data["atk"]) * mult * variance * morale_factor
+	var room_factor := lerpf(0.65, 1.0, _swing_eff) if is_ranged else _swing_eff
+	var raw := float(data["atk"]) * mult * variance * morale_factor * room_factor
 	tgt.resolve_hit(raw, type_id, not is_ranged, self)
 
 

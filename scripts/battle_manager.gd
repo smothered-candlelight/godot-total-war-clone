@@ -98,7 +98,8 @@ var unit_groups := {}
 var squads := {}
 var squad_teams := {} # sid -> int team (0 = player, 1 = enemy)
 var squad_shapes := {} # sid -> {Unit: Vector3 offset}
-var _squad_counter := 0
+var _squad_counter := 0        # Player squads ALWAYS start at #1, #2, #3...
+var _enemy_squad_counter := 10000 # Enemy squads use separate namespace so player starts at #1
 var battle_over := false
 var _spawn_layout_clean := false
 var _battle_start_msec := 0
@@ -828,6 +829,8 @@ func _handle_key(event: InputEventKey) -> void:
 		_select_all()
 	elif Settings.command_matches(event, str(commands.get("halt", "h"))):
 		_halt_selected()
+	elif Settings.command_matches(event, str(commands.get("free_roam", "g"))):
+		_free_roam_selected()
 	elif Settings.command_matches(event, str(commands.get("retreat", "k"))):
 		_retreat_selected()
 	elif Settings.command_matches(event, str(commands.get("formation", "o"))):
@@ -1253,8 +1256,13 @@ func squad_team(sid: int) -> int:
 
 
 func _create_empty_squad(p_team: int = 0) -> int:
-	_squad_counter += 1
-	var sid := _squad_counter
+	var sid: int
+	if p_team == 0:
+		_squad_counter += 1
+		sid = _squad_counter
+	else:
+		_enemy_squad_counter += 1
+		sid = _enemy_squad_counter
 	squads[sid] = []
 	squad_teams[sid] = p_team
 	return sid
@@ -1889,6 +1897,20 @@ func _halt_selected() -> void:
 	_show_status(Loc.t("status_halted", [n]) if n > 0 else Loc.t("status_halt_none"))
 
 
+func _free_roam_selected() -> void:
+	if battle_phase == BattlePhase.DEPLOYMENT or battle_over:
+		return
+	if mega_sim_active:
+		_mega_free_roam_selected()
+		return
+	var n := 0
+	for u in selection:
+		if _selectable(u):
+			u.command_free_roam()
+			n += 1
+	_show_status(Loc.t("status_free_roam", [n]) if n > 0 else Loc.t("status_free_roam_none"))
+
+
 func _clamp_map_point(p: Vector3) -> Vector3:
 	return FormationLayout.clamp_map_point(p, GameWorld.map_half)
 
@@ -2461,26 +2483,31 @@ func _spawn_mega_armies(ordered: Array, menu_comps: Array, team_totals: Dictiona
 					cnt = maxi(int(entry.get("count", 0)), 0)
 			if cnt <= 0:
 				continue
-			_squad_counter += 1
-			var sid := _squad_counter
+			var sid: int
+			if team == 0:
+				_squad_counter += 1
+				sid = _squad_counter
+			else:
+				_enemy_squad_counter += 1
+				sid = _enemy_squad_counter
 			squad_teams[sid] = team
-			var slots := PackedInt32Array()
-			slots.resize(cnt)
 			var d: Dictionary = UnitData.get_data(type_id)
 			var v_flag := bool(d.get("default_volley", def_volley))
 			var s_flag := bool(d.get("default_snipe", default_snipe))
+			var positions := PackedVector3Array()
+			positions.resize(cnt)
+			var has_h := GameWorld.has_method("height_at")
+			var bound := GameWorld.map_half - 4.0
 			for i in cnt:
 				var idx_t: int = int(team_cursor[team])
 				team_cursor[team] = idx_t + 1
 				var col_z: int = idx_t % rows_z
 				var rank_x: int = idx_t / rows_z
-				var px := clampf(x_front + float(rank_x) * spacing * x_dir,
-						-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
-				var pz := clampf(-z_span * 0.5 + float(col_z) * spacing,
-						-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
-				var py := float(GameWorld.height_at(px, pz)) if GameWorld.has_method("height_at") else 0.0
-				slots[i] = mega_sim.add_unit(type_id, team, Vector3(px, py, pz), sid, false, null, v_flag, s_flag)
-			mega_squads[sid] = slots
+				var px := clampf(x_front + float(rank_x) * spacing * x_dir, -bound, bound)
+				var pz := clampf(-z_span * 0.5 + float(col_z) * spacing, -bound, bound)
+				var py := float(GameWorld.height_at(px, pz)) if has_h else 0.0
+				positions[i] = Vector3(px, py, pz)
+			mega_squads[sid] = mega_sim.add_unit_block(type_id, team, positions, sid, v_flag, s_flag)
 
 	# Spawn static destructible Building nodes and register them in MegaArmySim.
 	_spawn_buildings()
@@ -2588,7 +2615,7 @@ func _mega_click_select(screen_pos: Vector2) -> void:
 		return
 	var best := -1
 	var best_d := click_pick_radius_px
-	var rf := mega_sim.render_floats
+	var rf := mega_sim.get_render_floats()
 	var cam_pos := cam.global_position
 	var cam_z := cam.global_basis.z
 	for i in mega_sim.count:
@@ -2628,7 +2655,7 @@ func _mega_box_select() -> void:
 		(_drag_end - _drag_start).abs()
 	)
 	var out: Array[int] = []
-	var rf := mega_sim.render_floats
+	var rf := mega_sim.get_render_floats()
 	var cam_pos := cam.global_position
 	var cam_z := cam.global_basis.z
 	for i in mega_sim.count:
@@ -2689,7 +2716,7 @@ func _mega_pane_sections() -> Array:
 	var sections: Array = []
 	if mega_sim == null:
 		return sections
-	var rf := mega_sim.render_floats
+	var rf := mega_sim.get_render_floats()
 	var sids := mega_squads.keys()
 	sids.sort()
 	var sel_secs: Array = []
@@ -2944,6 +2971,14 @@ func _mega_halt_selected() -> void:
 		return
 	mega_sim.issue_halt(mega_selection)
 	_show_status(Loc.t("status_halted", [mega_selection.size()]))
+
+
+func _mega_free_roam_selected() -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		_show_status(Loc.t("status_free_roam_none"))
+		return
+	mega_sim.issue_free_roam(mega_selection)
+	_show_status(Loc.t("status_free_roam", [mega_selection.size()]))
 
 
 func _mega_retreat_selected() -> void:
