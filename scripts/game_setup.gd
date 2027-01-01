@@ -15,8 +15,55 @@ const UnitData := preload("res://scripts/unit_data.gd")
 
 const DEFAULT_MAP := "res://data/terrain.json"
 
+const MAP_SIZES := [
+	{"id": "small",    "label": "Small (0.75×)",  "scale": 0.75, "unit_cap": 60},
+	{"id": "standard", "label": "Standard (1×)",  "scale": 1.0,  "unit_cap": 120},
+	{"id": "large",    "label": "Large (1.5×)",   "scale": 1.5,  "unit_cap": 300},
+	{"id": "huge",     "label": "Huge (2.5×)",    "scale": 2.5,  "unit_cap": 1000},
+	{"id": "epic",     "label": "Epic (4×)",      "scale": 4.0,  "unit_cap": 5000},
+]
+
+const DURATION_PRESETS := [
+	{"label": "10 min (Short)",    "minutes": 10.0},
+	{"label": "12 min (Standard)", "minutes": 12.0},
+	{"label": "15 min (Long)",     "minutes": 15.0},
+	{"label": "20 min (Extended)", "minutes": 20.0},
+	{"label": "Unlimited",         "minutes": 0.0},
+]
+
 var map_path := DEFAULT_MAP
+var map_size_id := "standard"
+var nightfall_minutes := 12.0
 var team_comps := {} # int team -> Array of {type, count}
+
+
+func map_size_entry(size_id: String = "") -> Dictionary:
+	var target := map_size_id if size_id.is_empty() else size_id
+	for entry in MAP_SIZES:
+		if str(entry["id"]) == target:
+			return entry
+	return MAP_SIZES[1]
+
+
+func map_size_scale(size_id: String = "") -> float:
+	return float(map_size_entry(size_id)["scale"])
+
+
+# Map-size-scaled total army unit cap per team. Scales cleanly with the chosen
+# map size tier (and also accounts for custom maps with larger base map_half).
+func army_unit_cap(size_id: String = "", p_map_path: String = "") -> int:
+	var base_cap := int(map_size_entry(size_id)["unit_cap"])
+	var mp := map_path if p_map_path.is_empty() else p_map_path
+	var f := FileAccess.open(mp, FileAccess.READ)
+	if f != null:
+		var parsed = JSON.parse_string(f.get_as_text())
+		f.close()
+		if parsed is Dictionary:
+			var mh := float(parsed.get("map_half", 80.0))
+			if mh > 80.0:
+				var area_mult := (mh / 80.0) * (mh / 80.0)
+				base_cap = maxi(base_cap, int(roundf(120.0 * area_mult * map_size_scale(size_id))))
+	return maxi(base_cap, 24)
 
 func _init() -> void:
 	# TW_MAP lets developers/self-tests force a specific battlefield without

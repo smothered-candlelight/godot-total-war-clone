@@ -19,9 +19,14 @@ const OrderMarkers := preload("res://scripts/order_markers.gd")
 const Loc := preload("res://scripts/loc.gd")
 const BuildingScript := preload("res://scripts/building.gd")
 const SquadManagerScript := preload("res://scripts/squad_manager.gd")
+const UnitStatsPanelScript := preload("res://scripts/unit_stats_panel.gd")
 const SimScheduler := preload("res://scripts/sim_scheduler.gd")
 const FormationLayout := preload("res://scripts/formation_layout.gd")
 const BattleHud := preload("res://scripts/battle_hud.gd")
+const MoraleSystem := preload("res://scripts/morale_system.gd")
+const DuelManager := preload("res://scripts/duel_manager.gd")
+const SimKernel := preload("res://scripts/sim_kernel.gd")
+const UnitRenderer := preload("res://scripts/unit_renderer.gd")
 
 const ARMY_LAYOUT := {
 	"pike": -6.0,
@@ -34,14 +39,22 @@ const ARMY_LAYOUT := {
 const MIN_START_SPACING := 2.6
 const AUTOSHOT_INTERVAL := 5.0
 const MAX_AUTOSHOOTS := 12
+const UNIT_MENU_OPEN_SQUAD_MGR_ID := 900100
 const UNIT_MENU_NEW_SQUAD_ID := 900101
+const UNIT_MENU_UNIT_STATS_ID := 900102
 const POPUP_CLOSE_ID := 900201
 const FORMATION_POPUP_NAME := "FormationMenu"
 const PANE_SELECTED_PREFIX := BattleHud.PANE_SELECTED_PREFIX
 
+enum BattlePhase { DEPLOYMENT, ACTIVE, VICTORY_PENDING, ENDED }
+
 # Core subsystems
 var sim := SimScheduler.new()
 var hud := BattleHud.new()
+var morale_sys := MoraleSystem.new()
+var duel_mgr := DuelManager.new()
+var sim_kernel := SimKernel.new()
+var unit_renderer: UnitRenderer = null
 var _markers = null # OrderMarkers
 
 # Settings-backed tunables
@@ -61,8 +74,11 @@ var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
 var formation_spacing := 3.5
 var separation_push := 2.5
+var deployment_enabled := true
+var nightfall_limit_sec := 720.0
 
 # Battle state
+var battle_phase: int = BattlePhase.ACTIVE
 var _all_units: Array = []
 var player_units: Array = []
 var enemy_units: Array = []
@@ -76,7 +92,23 @@ var _squad_counter := 0
 var battle_over := false
 var _spawn_layout_clean := false
 var _battle_start_msec := 0
+var battle_elapsed_sim := 0.0
 var _initial_fighters := {0: 0, 1: 0}
+var escaped_survivors := {0: 0, 1: 0}
+var _deploy_overlay: MeshInstance3D = null
+var _sun_light: DirectionalLight3D = null
+var _sun_base_rot := Vector3.ZERO
+var _sun_base_color := Color.WHITE
+var _sun_base_energy := 1.0
+var _pane_dirty := true
+var _roster_dirty := true
+var _batch_mode_active := false
+var _batch_slice_cursor := 0
+var _slice_accum_dt := PackedFloat32Array()
+var _render_frame_skip := 0
+var _lightweight_spawn := false
+var _perf_log_timer := 10.0
+const BATCH_UNIT_THRESHOLD := 250
 
 # Input & popup state
 var _drag_active := false
@@ -91,6 +123,13 @@ var _popup_menu = null
 var _popup_units: Array = []
 var _popup_reposition := Rect2i()
 var _squad_manager = null
+var _stats_panel = null
+var _pane_box_pressed := false
+var _pane_box_dragging := false
+var _pane_box_ctrl := false
+var _pane_box_start := Vector2.ZERO
+var _pane_box_end := Vector2.ZERO
+var _suppress_pane_click := false
 
 # Screenshot state (opt-in autoshot)
 var _autoshot_enabled := false
@@ -166,7 +205,9 @@ func get_separation_push() -> float:
 
 
 func get_sim_scale() -> float:
-	return 0.0 if battle_paused else battle_speed
+	if battle_over or battle_paused or battle_phase == BattlePhase.DEPLOYMENT:
+		return 0.0
+	return battle_speed
 
 
 func _ready() -> void:
@@ -175,17 +216,51 @@ func _ready() -> void:
 	_load_settings()
 	UnitData.ensure_overlays()
 	var setup_node := get_node_or_null("/root/GameSetup")
-	if setup_node != null and str(setup_node.map_path) != GameWorld.map_path:
-		GameWorld.reload_map(str(setup_node.map_path))
+	if setup_node != null:
+		var want_scale := float(setup_node.map_size_scale()) if setup_node.has_method("map_size_scale") else 1.0
+		if str(setup_node.map_path) != GameWorld.map_path or absf(want_scale - GameWorld.map_scale) > 0.001:
+			GameWorld.reload_map(str(setup_node.map_path), want_scale)
+		if setup_node.get("nightfall_minutes") != null:
+			nightfall_limit_sec = maxf(float(setup_node.nightfall_minutes), 0.0) * 60.0
 	GameWorld.build_terrain_mesh(self)
+	sim.build_road_graph(GameWorld)
+	if not GameWorld.terrain_changed.is_connected(_on_terrain_changed):
+		GameWorld.terrain_changed.connect(_on_terrain_changed)
 	var old_ground := get_node_or_null("../Ground/MeshInstance3D")
 	if old_ground != null:
 		old_ground.visible = false
+	_sun_light = get_node_or_null("../DirectionalLight3D") as DirectionalLight3D
+	if _sun_light != null:
+		_sun_base_rot = _sun_light.rotation_degrees
+		_sun_base_color = _sun_light.light_color
+		_sun_base_energy = _sun_light.light_energy
 	hud.build(self)
 	_markers = OrderMarkers.new()
 	_markers.name = "OrderMarkers"
 	add_child(_markers)
+	unit_renderer = UnitRenderer.new()
+	unit_renderer.name = "UnitRenderer"
+	unit_renderer.instanced_threshold = maxi(Settings.geti("sim.instanced_min_units", 120), 20)
+	add_child(unit_renderer)
+	sim_kernel.init_backend(Settings.gets("sim.combat_backend", "auto"))
 	_spawn_armies()
+	var skip_deploy := OS.get_environment("TW_SELFTEST") != "" \
+			or OS.get_environment("TW_AUTOSTART") != "" \
+			or OS.get_environment("TW_DRAGTEST") != "" \
+			or OS.get_environment("TW_MARKER_SHOT") != "" \
+			or OS.get_environment("TW_END_SHOT") != ""
+	if deployment_enabled and not skip_deploy:
+		enter_deployment_phase()
+	else:
+		battle_phase = BattlePhase.ACTIVE
+		hud.refresh_phase_ui(battle_phase)
+	hud.refresh_time_ui(battle_elapsed_sim, nightfall_limit_sec)
+	var gl := get_node_or_null("/root/GameLogger")
+	if gl != null:
+		gl.info("BattleManager", "Battle ready | map=%s (scale=%.2f) | units=%d | backend=%s | phase=%d" % [
+			GameWorld.map_path, GameWorld.map_scale, _all_units.size(),
+			sim_kernel.gpu_status_message(), battle_phase
+		])
 	_emit_mod_hook("battle_init", {"mgr": self})
 	_shot_dir = OS.get_user_data_dir() + "/screenshots"
 	DirAccess.make_dir_recursive_absolute(_shot_dir)
@@ -205,6 +280,11 @@ func _ready() -> void:
 				func(): _end_battle(Loc.t("status_victory")))
 
 
+func _exit_tree() -> void:
+	if sim_kernel != null:
+		sim_kernel.dispose()
+
+
 func _load_settings() -> void:
 	separation_push = maxf(Settings.getf("battle.separation_push", separation_push), 0.0)
 	units_per_column = maxi(Settings.geti("battle.units_per_column", units_per_column), 1)
@@ -221,6 +301,8 @@ func _load_settings() -> void:
 	click_pick_radius_px = maxf(Settings.getf("ui.click_pick_radius_px", click_pick_radius_px), 8.0)
 	drag_click_threshold_px = maxf(Settings.getf("ui.drag_click_threshold_px", drag_click_threshold_px), 1.0)
 	formation_spacing = maxf(Settings.getf("ui.formation_spacing", formation_spacing), 0.5)
+	deployment_enabled = Settings.getb("battle.deployment_enabled", deployment_enabled)
+	nightfall_limit_sec = maxf(Settings.getf("battle.nightfall_minutes", 12.0), 0.0) * 60.0
 	var rom := str(Settings.gets("battle.ranged_order_mode", "range")).to_lower()
 	ranged_order_mode = "melee" if rom == "melee" else "range"
 	default_snipe = Settings.getb("battle.default_snipe", default_snipe)
@@ -274,6 +356,9 @@ func _clear_order_preview() -> void:
 
 func _update_ranged_toggle() -> void:
 	hud.update_ranged_toggle()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 func _update_snipe_toggle() -> void:
 	hud.update_snipe_toggle()
@@ -330,6 +415,13 @@ func _spawn_armies() -> void:
 					if not layout.has(tid):
 						layout[tid] = extra_z
 						extra_z += column_gap
+		var team_totals := {0: 0, 1: 0}
+		for team in [0, 1]:
+			for entry in menu_comps[team]:
+				team_totals[team] += maxi(int(entry.get("count", 0)), 0)
+		var inst_thresh := unit_renderer.instanced_threshold if unit_renderer != null else 120
+		_lightweight_spawn = (int(team_totals[0]) + int(team_totals[1])) >= inst_thresh
+		var team_cursor := {0: 0, 1: 0}
 		for type_id in ordered:
 			for team in [0, 1]:
 				var cnt := 0
@@ -338,9 +430,29 @@ func _spawn_armies() -> void:
 						cnt = maxi(int(entry.get("count", 0)), 0)
 				var sx := player_x if team == 0 else enemy_x
 				var spawned_col: Array = []
-				for i in cnt:
-					var z := float(layout[type_id]) + (i - 1) * column_gap
-					spawned_col.append(_spawn_unit(type_id, team, Vector3(sx, 0.0, z)))
+				var large_army: bool = int(team_totals[team]) > 60
+				if large_army:
+					# Non-overlapping multi-rank deployment block across the team's
+					# half of the battlefield so 1,000–5,000 units never stack at spawn.
+					var spacing := maxf(column_gap * 0.85, 2.8)
+					var z_span := maxf((GameWorld.map_half - 6.0) * 2.0, 20.0)
+					var rows_z := maxi(int(floorf(z_span / spacing)), 8)
+					var x_dir := -1.0 if team == 0 else 1.0
+					var x_front := -GameWorld.map_half * 0.28 if team == 0 else GameWorld.map_half * 0.28
+					for i in cnt:
+						var idx_t: int = int(team_cursor[team])
+						team_cursor[team] = idx_t + 1
+						var col_z := idx_t % rows_z
+						var rank_x := idx_t / rows_z
+						var px := clampf(x_front + float(rank_x) * spacing * x_dir,
+								-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
+						var pz := clampf(-z_span * 0.5 + float(col_z) * spacing,
+								-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
+						spawned_col.append(_spawn_unit(type_id, team, Vector3(px, 0.0, pz)))
+				else:
+					for i in cnt:
+						var z := float(layout[type_id]) + (i - 1) * column_gap
+						spawned_col.append(_spawn_unit(type_id, team, Vector3(sx, 0.0, z)))
 				if team == 1 and not spawned_col.is_empty():
 					_create_squad(spawned_col, 1)
 	_spawn_buildings()
@@ -350,30 +462,49 @@ func _spawn_armies() -> void:
 	_initial_fighters[1] = _count_fighters(enemy_units)
 
 
-func _resolve_overlaps(iterations: int = 12) -> void:
-	for it in iterations:
+# Spatial-hash O(N) overlap resolution (replaces O(N^2 * 12) loop that took
+# 24M iterations at 2,000 units). Produces identical clean overlap-free starts.
+func _resolve_overlaps(iterations: int = 8) -> void:
+	var cell_sz := 6.0
+	var inv_cell := 1.0 / cell_sz
+	var bound := GameWorld.map_half - 4.0
+	for _it in iterations:
+		var cells := {}
+		for u in _all_units:
+			if u == null or not is_instance_valid(u) or u.dead:
+				continue
+			var ck := Vector2i(int(floori(u.global_position.x * inv_cell)),
+					int(floori(u.global_position.z * inv_cell)))
+			if not cells.has(ck):
+				cells[ck] = []
+			(cells[ck] as Array).append(u)
 		var moved := false
-		for iu in range(_all_units.size()):
-			var u = _all_units[iu]
+		for u in _all_units:
 			if u == null or not is_instance_valid(u) or u.dead or u.is_building:
 				continue
-			for ju in range(iu + 1, _all_units.size()):
-				var v = _all_units[ju]
-				if v == null or not is_instance_valid(v) or v.dead:
-					continue
-				var d: Vector3 = u.global_position - v.global_position
-				d.y = 0.0
-				var dist := d.length()
-				var need := maxf(MIN_START_SPACING, u.sep_radius + v.sep_radius - 0.6)
-				if dist >= need:
-					continue
-				d = Vector3(1.0, 0.0, 0.0) if dist < 0.01 else d / dist
-				var push := (need - dist) * 0.5 + 0.05
-				u.global_position += d * push
-				if v.is_building:
-					continue
-				v.global_position -= d * push
-				moved = true
+			var cx := int(floori(u.global_position.x * inv_cell))
+			var cz := int(floori(u.global_position.z * inv_cell))
+			for dx_c in range(-1, 2):
+				for dz_c in range(-1, 2):
+					var bucket: Array = cells.get(Vector2i(cx + dx_c, cz + dz_c), [])
+					for v in bucket:
+						if v == u or v.sim_index <= u.sim_index:
+							continue
+						var d: Vector3 = u.global_position - v.global_position
+						d.y = 0.0
+						var dist_sq := d.length_squared()
+						var need := maxf(MIN_START_SPACING, u.sep_radius + v.sep_radius - 0.6)
+						if dist_sq >= need * need:
+							continue
+						var dist := sqrt(dist_sq)
+						d = Vector3(1.0, 0.0, 0.0) if dist < 0.01 else d / dist
+						var push := (need - dist) * 0.5 + 0.05
+						u.global_position.x = clampf(u.global_position.x + d.x * push, -bound, bound)
+						u.global_position.z = clampf(u.global_position.z + d.z * push, -bound, bound)
+						if not v.is_building:
+							v.global_position.x = clampf(v.global_position.x - d.x * push, -bound, bound)
+							v.global_position.z = clampf(v.global_position.z - d.z * push, -bound, bound)
+						moved = true
 		if not moved:
 			break
 	for u in _all_units:
@@ -381,21 +512,38 @@ func _resolve_overlaps(iterations: int = 12) -> void:
 			u.global_position.y = float(GameWorld.height_at(
 					u.global_position.x, u.global_position.z))
 	_spawn_layout_clean = _check_spawn_layout()
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 
 func _check_spawn_layout() -> bool:
-	for i in range(_all_units.size()):
-		var a = _all_units[i]
+	var cell_sz := 6.0
+	var inv_cell := 1.0 / cell_sz
+	var cells := {}
+	for u in _all_units:
+		if u == null or not is_instance_valid(u) or u.dead:
+			continue
+		var ck := Vector2i(int(floori(u.global_position.x * inv_cell)),
+				int(floori(u.global_position.z * inv_cell)))
+		if not cells.has(ck):
+			cells[ck] = []
+		(cells[ck] as Array).append(u)
+	var min_d2 := (MIN_START_SPACING - 0.01) * (MIN_START_SPACING - 0.01)
+	for a in _all_units:
 		if a == null or not is_instance_valid(a) or a.dead:
 			continue
-		for j in range(i + 1, _all_units.size()):
-			var c = _all_units[j]
-			if c == null or not is_instance_valid(c) or c.dead:
-				continue
-			var d: Vector3 = a.global_position - c.global_position
-			d.y = 0.0
-			if d.length() < MIN_START_SPACING - 0.01:
-				return false
+		var cx := int(floori(a.global_position.x * inv_cell))
+		var cz := int(floori(a.global_position.z * inv_cell))
+		for dx_c in range(-1, 2):
+			for dz_c in range(-1, 2):
+				var bucket: Array = cells.get(Vector2i(cx + dx_c, cz + dz_c), [])
+				for c in bucket:
+					if c == a or c.sim_index <= a.sim_index:
+						continue
+					var dx: float = a.global_position.x - c.global_position.x
+					var dz: float = a.global_position.z - c.global_position.z
+					if dx * dx + dz * dz < min_d2:
+						return false
 	return true
 
 
@@ -423,11 +571,12 @@ func _spawn_buildings() -> void:
 
 func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	var u := UnitScript.new()
-	u.name = "%s_%d" % [type_id, get_tree().get_node_count()]
+	var sid := sim.register_unit(u)
+	u.name = "%s_%d" % [type_id, sid]
 	add_child(u)
-	sim.register_unit(u)
 	_all_units.append(u)
-	u.setup(type_id, team)
+	_roster_dirty = true
+	u.setup(type_id, team, _lightweight_spawn)
 	u.global_position = pos
 	u.add_to_group("units")
 	_apply_ranged_defaults(u)
@@ -435,6 +584,9 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 		player_units.append(u)
 	else:
 		enemy_units.append(u)
+	if _batch_mode_active:
+		u.batch_managed = true
+		u.set_process(false)
 	_emit_mod_hook("unit_spawn", {"unit": u, "type_id": type_id, "team": team, "mgr": self})
 	return u
 
@@ -482,9 +634,137 @@ func _spawn_friendly_at_camera(type_id: String) -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		_handle_key(event)
-	elif event is InputEventMouseButton and event.pressed:
+	elif event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
-		_ctrl_held_at_press = mb.ctrl_pressed or mb.meta_pressed
+		if mb.pressed:
+			_ctrl_held_at_press = mb.ctrl_pressed or mb.meta_pressed
+		_handle_pane_box_button(mb)
+	elif event is InputEventMouseMotion:
+		_handle_pane_box_motion(event as InputEventMouseMotion)
+
+
+func _pane_box_allowed() -> bool:
+	if battle_over or hud.pane_scroll == null or not hud.pane_scroll.is_visible_in_tree():
+		return false
+	if _squad_manager != null and is_instance_valid(_squad_manager) and _squad_manager.visible:
+		return false
+	if _stats_panel != null and is_instance_valid(_stats_panel) and _stats_panel.visible:
+		return false
+	if _popup_menu != null and is_instance_valid(_popup_menu) and (_popup_menu as PopupMenu).visible:
+		return false
+	return true
+
+
+func _handle_pane_box_button(mb: InputEventMouseButton) -> void:
+	if hud.pane_scroll != null and hud.pane_scroll.is_visible_in_tree():
+		var srect_w: Rect2 = hud.pane_scroll.get_global_rect()
+		if (mb.button_index == MOUSE_BUTTON_WHEEL_UP or mb.button_index == MOUSE_BUTTON_WHEEL_DOWN) \
+				and mb.pressed and srect_w.has_point(mb.global_position):
+			# Scroll the unit pane directly and consume the wheel so it never
+			# zooms/moves the 3D camera while hovering over the right column.
+			var step_px := 48
+			var dir := -1 if mb.button_index == MOUSE_BUTTON_WHEEL_UP else 1
+			hud.pane_scroll.scroll_vertical = maxi(hud.pane_scroll.scroll_vertical + dir * step_px, 0)
+			get_viewport().set_input_as_handled()
+			return
+	if mb.button_index != MOUSE_BUTTON_LEFT:
+		return
+	if mb.pressed:
+		if not _pane_box_allowed():
+			return
+		var srect: Rect2 = hud.pane_scroll.get_global_rect()
+		if not srect.has_point(mb.global_position):
+			return
+		# Never steal drags on the vertical scrollbar so the user can grab and
+		# scroll the right column freely.
+		var vsb := hud.pane_scroll.get_v_scroll_bar()
+		if vsb != null and vsb.visible:
+			if vsb.get_global_rect().grow(4.0).has_point(mb.global_position) \
+					or mb.global_position.x >= srect.end.x - maxf(vsb.size.x, 16.0) - 4.0:
+				return
+		_pane_box_pressed = true
+		_pane_box_dragging = false
+		_pane_box_ctrl = mb.ctrl_pressed or mb.meta_pressed or Input.is_key_pressed(KEY_CTRL)
+		_pane_box_start = mb.global_position
+		_pane_box_end = mb.global_position
+	elif _pane_box_pressed:
+		var was_dragging := _pane_box_dragging
+		_pane_box_pressed = false
+		_pane_box_dragging = false
+		hud.hide_pane_drag_rect()
+		if was_dragging:
+			_suppress_pane_click = true
+			call_deferred("_clear_pane_click_suppress")
+			var rect := Rect2(
+				Vector2(minf(_pane_box_start.x, _pane_box_end.x), minf(_pane_box_start.y, _pane_box_end.y)),
+				(_pane_box_end - _pane_box_start).abs()
+			)
+			_apply_pane_box_select(rect, _pane_box_ctrl)
+			get_viewport().set_input_as_handled()
+
+
+func _handle_pane_box_motion(mm: InputEventMouseMotion) -> void:
+	if not _pane_box_pressed:
+		return
+	_pane_box_end = mm.global_position
+	if not _pane_box_dragging and _pane_box_start.distance_to(_pane_box_end) > drag_click_threshold_px:
+		_pane_box_dragging = true
+	if _pane_box_dragging:
+		hud.set_pane_drag_rect(_pane_box_start, _pane_box_end)
+		get_viewport().set_input_as_handled()
+
+
+func _clear_pane_click_suppress() -> void:
+	_suppress_pane_click = false
+
+
+func _apply_pane_box_select(rect: Rect2, ctrl: bool) -> void:
+	if hud.pane == null or hud.pane_scroll == null:
+		return
+	var clip_rect: Rect2 = hud.pane_scroll.get_global_rect()
+	var hits: Array = []
+	for b in hud.pane.find_children("*", "Button", true, false):
+		if not (b is Button) or not (b as Button).is_visible_in_tree():
+			continue
+		var br: Rect2 = (b as Button).get_global_rect()
+		if not br.intersects(clip_rect) or not br.intersects(rect):
+			continue
+		if b.has_meta("squad_id"):
+			var sid := int(b.get_meta("squad_id"))
+			for m in _squad_alive(sid):
+				if _selectable(m) and not hits.has(m):
+					hits.append(m)
+		elif b.has_meta("row_unit"):
+			var u = b.get_meta("row_unit")
+			if _selectable(u) and not hits.has(u):
+				hits.append(u)
+	if not ctrl:
+		_clear_selection()
+		for u in hits:
+			u.set_selected(true)
+			selection.append(u)
+	elif not hits.is_empty():
+		var all_already := true
+		for u in hits:
+			if not selection.has(u):
+				all_already = false
+				break
+		if all_already:
+			for u in hits:
+				selection.erase(u)
+				u.set_selected(false)
+		else:
+			for u in hits:
+				if not selection.has(u):
+					u.set_selected(true)
+					selection.append(u)
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
+	_refresh_pane()
 
 
 func _handle_key(event: InputEventKey) -> void:
@@ -512,10 +792,15 @@ func _handle_key(event: InputEventKey) -> void:
 		_select_all()
 	elif Settings.command_matches(event, str(commands.get("halt", "h"))):
 		_halt_selected()
+	elif Settings.command_matches(event, str(commands.get("retreat", "k"))):
+		_retreat_selected()
 	elif Settings.command_matches(event, str(commands.get("formation", "o"))):
 		_open_formation_popup()
 	elif Settings.command_matches(event, str(commands.get("deselect", "escape"))):
-		if _squad_manager != null and is_instance_valid(_squad_manager) \
+		if _stats_panel != null and is_instance_valid(_stats_panel) \
+				and _stats_panel.visible:
+			_close_unit_stats()
+		elif _squad_manager != null and is_instance_valid(_squad_manager) \
 				and _squad_manager.visible:
 			_close_squad_manager()
 		elif _popup_menu != null and is_instance_valid(_popup_menu) \
@@ -611,6 +896,157 @@ func _alive(u) -> bool:
 	return u != null and is_instance_valid(u) and not u.dead
 
 
+func _selectable(u) -> bool:
+	return _alive(u) and not bool(u.routed)
+
+
+func on_unit_routed(u) -> void:
+	if u == null or not is_instance_valid(u):
+		return
+	selection.erase(u)
+	u.set_selected(false)
+	if int(u.squad_id) >= 0:
+		_squad_unassign(u)
+	for g in unit_groups.keys():
+		var arr: Array = unit_groups[g]
+		if arr.has(u):
+			arr.erase(u)
+			if arr.is_empty():
+				unit_groups.erase(g)
+	if _rmb_dragging:
+		_update_order_preview()
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
+	morale_sys.on_unit_routed(self, u)
+
+
+func on_unit_killed(u) -> void:
+	_roster_dirty = true
+	_pane_dirty = true
+	morale_sys.on_unit_killed(self, u)
+
+
+func on_duel_resolved(winner, loser, center: Vector3, outcome: String) -> void:
+	morale_sys.on_duel_resolved(self, winner, loser, center, outcome)
+
+
+func on_unit_escaped(u) -> void:
+	if u == null or not is_instance_valid(u):
+		return
+	_roster_dirty = true
+	_pane_dirty = true
+	var t := int(u.team)
+	if not u.is_building:
+		escaped_survivors[t] = int(escaped_survivors.get(t, 0)) + 1
+	selection.erase(u)
+	if int(u.squad_id) >= 0:
+		_squad_unassign(u)
+	for g in unit_groups.keys():
+		var arr: Array = unit_groups[g]
+		if arr.has(u):
+			arr.erase(u)
+			if arr.is_empty():
+				unit_groups.erase(g)
+	if _rmb_dragging:
+		_update_order_preview()
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
+
+
+# ---------------------------------------------------------------------------
+# Deployment phase (Phase 18)
+# ---------------------------------------------------------------------------
+
+func deployment_zone_rect() -> Rect2:
+	var mh: float = GameWorld.map_half
+	var x_min := -mh + 4.0
+	var x_max := -mh * 0.25
+	var z_min := -mh + 4.0
+	var z_max := mh - 4.0
+	return Rect2(Vector2(x_min, z_min), Vector2(maxf(x_max - x_min, 8.0), maxf(z_max - z_min, 8.0)))
+
+
+func clamp_to_deployment_zone(p: Vector3) -> Vector3:
+	var zr := deployment_zone_rect()
+	var x := clampf(p.x, zr.position.x, zr.end.x)
+	var z := clampf(p.z, zr.position.y, zr.end.y)
+	var y := float(GameWorld.height_at(x, z)) if GameWorld.has_method("height_at") else 0.0
+	return Vector3(x, y, z)
+
+
+func enter_deployment_phase() -> void:
+	battle_phase = BattlePhase.DEPLOYMENT
+	_build_deployment_overlay()
+	hud.refresh_phase_ui(battle_phase)
+	_show_status(Loc.t("status_deployment_hint"))
+
+
+func start_battle() -> void:
+	if battle_phase != BattlePhase.DEPLOYMENT:
+		return
+	battle_phase = BattlePhase.ACTIVE
+	_battle_start_msec = Time.get_ticks_msec()
+	if _deploy_overlay != null and is_instance_valid(_deploy_overlay):
+		_deploy_overlay.visible = false
+	hud.refresh_phase_ui(battle_phase)
+	_show_status(Loc.t("status_battle_started"))
+
+
+func _build_deployment_overlay() -> void:
+	if _deploy_overlay != null and is_instance_valid(_deploy_overlay):
+		_deploy_overlay.visible = true
+		return
+	var zr := deployment_zone_rect()
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var steps_x := 8
+	var steps_z := 16
+	for ix in steps_x:
+		for iz in steps_z:
+			var x0 := lerpf(zr.position.x, zr.end.x, float(ix) / float(steps_x))
+			var x1 := lerpf(zr.position.x, zr.end.x, float(ix + 1) / float(steps_x))
+			var z0 := lerpf(zr.position.y, zr.end.y, float(iz) / float(steps_z))
+			var z1 := lerpf(zr.position.y, zr.end.y, float(iz + 1) / float(steps_z))
+			var p00 := Vector3(x0, float(GameWorld.height_at(x0, z0)) + 0.14, z0)
+			var p10 := Vector3(x1, float(GameWorld.height_at(x1, z0)) + 0.14, z0)
+			var p11 := Vector3(x1, float(GameWorld.height_at(x1, z1)) + 0.14, z1)
+			var p01 := Vector3(x0, float(GameWorld.height_at(x0, z1)) + 0.14, z1)
+			st.add_vertex(p00); st.add_vertex(p10); st.add_vertex(p11)
+			st.add_vertex(p00); st.add_vertex(p11); st.add_vertex(p01)
+	var mi := MeshInstance3D.new()
+	mi.name = "DeploymentZoneOverlay"
+	mi.mesh = st.commit()
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(0.2, 0.65, 1.0, 0.22)
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mi.material_override = mat
+	add_child(mi)
+	_deploy_overlay = mi
+
+
+func _deploy_snap_units(targets: Dictionary) -> void:
+	for u in selection:
+		if not _selectable(u):
+			continue
+		var id: int = u.get_instance_id()
+		if targets.has(id):
+			u.global_position = clamp_to_deployment_zone(targets[id] as Vector3)
+			u.command_halt()
+	_rebuild_grid()
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
+
+
 func _ground_point_from_screen(screen_pos: Vector2) -> Vector3:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
@@ -632,7 +1068,7 @@ func _click_select(screen_pos: Vector2) -> void:
 	var best = null
 	var best_dist := click_pick_radius_px
 	for u in player_units:
-		if not _alive(u):
+		if not _selectable(u):
 			continue
 		var sp := cam.unproject_position(u.global_position + Vector3(0, 1.2, 0))
 		var d := screen_pos.distance_to(sp)
@@ -659,7 +1095,7 @@ func _box_select() -> void:
 	)
 	_clear_selection()
 	for u in player_units:
-		if not _alive(u):
+		if not _selectable(u):
 			continue
 		var to_u = u.global_position - cam.global_position
 		if to_u.dot(cam.global_basis.z) > 0.0:
@@ -673,12 +1109,15 @@ func _box_select() -> void:
 	hud.update_ranged_toggle()
 	hud.update_snipe_toggle()
 	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 
 func _select_all() -> void:
 	_clear_selection()
 	for u in player_units:
-		if _alive(u):
+		if _selectable(u):
 			u.set_selected(true)
 			selection.append(u)
 
@@ -688,6 +1127,9 @@ func _clear_selection() -> void:
 		if is_instance_valid(u):
 			u.set_selected(false)
 	selection.clear()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 	hud.update_ranged_toggle()
 	hud.update_snipe_toggle()
 
@@ -721,7 +1163,7 @@ func _select_group(n: int) -> void:
 	_clear_selection()
 	if unit_groups.has(n):
 		for u in unit_groups[n]:
-			if _alive(u):
+			if _selectable(u):
 				if not selection.has(u):
 					u.set_selected(true)
 					selection.append(u)
@@ -729,6 +1171,9 @@ func _select_group(n: int) -> void:
 	hud.update_ranged_toggle()
 	hud.update_snipe_toggle()
 	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 
 func _squad_alive(sid: int) -> Array:
@@ -774,7 +1219,7 @@ func _create_squad(members: Array, p_team: int = -1) -> int:
 
 
 func _squad_assign(sid: int, u) -> void:
-	if not _alive(u):
+	if not _selectable(u):
 		return
 	_squad_unassign(u)
 	if not squads.has(sid):
@@ -829,8 +1274,10 @@ func _prune_squads() -> void:
 		var g: Array = squads[sid]
 		var keep: Array = []
 		for u in g:
-			if is_instance_valid(u) and not u.dead:
+			if is_instance_valid(u) and not u.dead and not u.routed:
 				keep.append(u)
+			elif is_instance_valid(u) and u.routed:
+				u.squad_id = -1
 		if keep.is_empty():
 			if sm_open and squad_team(int(sid)) == 0:
 				squads[sid] = keep
@@ -851,10 +1298,10 @@ func _prune_squads() -> void:
 
 
 func _select_squad_members(u) -> void:
-	if u == null or not _alive(u) or int(u.squad_id) < 0:
+	if u == null or not _selectable(u) or int(u.squad_id) < 0:
 		return
 	for m in _squad_alive(int(u.squad_id)):
-		if not selection.has(m):
+		if _selectable(m) and not selection.has(m):
 			m.set_selected(true)
 			selection.append(m)
 
@@ -932,18 +1379,41 @@ func _pane_sections() -> Array:
 					and int(lowest_group.get(u.get_instance_id(), -1)) == int(g):
 				members.append(u)
 		if not members.is_empty():
+			members = _sort_selected_first(members)
 			sections.append({"header": Loc.t("pane_group_header", [int(g)]), "units": members})
 	var loose: Array = []
 	for u in player_units:
 		if _alive(u) and not lowest_group.has(u.get_instance_id()) \
 				and not in_squad.has(u.get_instance_id()):
 			loose.append(u)
+	loose = _sort_selected_first(loose)
 	sections.append({"header": "", "units": loose})
 	return sections
 
 
+# Put currently selected units at the top of a section list (preserving relative
+# order) so truncated large-army lists always keep selected units visible!
+static func _sort_selected_first(list: Array) -> Array:
+	if list.size() <= 1:
+		return list
+	var sel: Array = []
+	var unsel: Array = []
+	for u in list:
+		if bool(u.selected):
+			sel.append(u)
+		else:
+			unsel.append(u)
+	if sel.is_empty() or unsel.is_empty():
+		return list
+	sel.append_array(unsel)
+	return sel
+
+
 func _refresh_pane() -> void:
+	_pane_dirty = false
 	hud.refresh_pane(_pane_sections())
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 
 func _ranged_will_apply() -> bool:
@@ -1022,7 +1492,7 @@ func _on_ability_pressed(aid: String) -> void:
 
 
 func _on_pane_row(u) -> void:
-	if not _alive(u):
+	if _suppress_pane_click or not _selectable(u):
 		return
 	var ctrl := _ctrl_held_at_press or Input.is_key_pressed(KEY_CTRL)
 	if ctrl:
@@ -1038,22 +1508,51 @@ func _on_pane_row(u) -> void:
 		selection.append(u)
 	hud.update_ranged_toggle()
 	hud.update_snipe_toggle()
+	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
 
 
 func _on_squad_row(sid: int) -> void:
+	if _suppress_pane_click:
+		return
 	var members := _squad_alive(sid)
 	if members.is_empty():
 		return
 	var ctrl := _ctrl_held_at_press or Input.is_key_pressed(KEY_CTRL)
 	if not ctrl:
 		_clear_selection()
-	for m in members:
-		if not selection.has(m):
-			m.set_selected(true)
-			selection.append(m)
+		for m in members:
+			if _selectable(m) and not selection.has(m):
+				m.set_selected(true)
+				selection.append(m)
+	else:
+		# Ctrl+click toggles the whole squad: if all selectable members are
+		# already selected, deselect the squad; otherwise add all members.
+		var selectable_members: Array = []
+		var all_selected := true
+		for m in members:
+			if _selectable(m):
+				selectable_members.append(m)
+				if not selection.has(m):
+					all_selected = false
+		if all_selected and not selectable_members.is_empty():
+			for m in selectable_members:
+				selection.erase(m)
+				m.set_selected(false)
+		else:
+			for m in selectable_members:
+				if not selection.has(m):
+					m.set_selected(true)
+					selection.append(m)
 	hud.update_ranged_toggle()
 	hud.update_snipe_toggle()
 	hud.refresh_abilities()
+	_pane_dirty = true
+	if unit_renderer != null:
+		unit_renderer.mark_dirty()
+	_refresh_pane()
 
 
 func _close_popup() -> void:
@@ -1070,7 +1569,7 @@ func _on_row_gui_input(event: InputEvent, row: Button) -> void:
 		return
 	get_viewport().set_input_as_handled()
 	if row.has_meta("squad_id"):
-		_open_squad_manager()
+		_open_squad_context_menu(int(row.get_meta("squad_id")), mb.global_position)
 	elif row.has_meta("row_unit"):
 		var u = row.get_meta("row_unit")
 		if u != null and is_instance_valid(u):
@@ -1086,34 +1585,69 @@ func _new_popup(menu_name: String) -> PopupMenu:
 	return menu
 
 
+func _open_squad_context_menu(sid: int, pos: Vector2) -> void:
+	var menu := _new_popup("SquadRowMenu")
+	menu.add_item(Loc.t("unit_menu_squad_manager"), UNIT_MENU_OPEN_SQUAD_MGR_ID)
+	menu.add_item(Loc.t("unit_menu_stats"), UNIT_MENU_UNIT_STATS_ID)
+	menu.add_separator()
+	menu.add_item(Loc.t("unit_menu_close"), POPUP_CLOSE_ID)
+	menu.id_pressed.connect(func(idx): _on_squad_context_item(sid, idx))
+	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(240, 150))
+	menu.popup(_popup_reposition)
+
+
+func _on_squad_context_item(sid: int, idx: int) -> void:
+	_close_popup()
+	if idx == UNIT_MENU_OPEN_SQUAD_MGR_ID:
+		_open_squad_manager()
+	elif idx == UNIT_MENU_UNIT_STATS_ID:
+		var members := _squad_alive(sid)
+		if not members.is_empty():
+			_open_unit_stats(members[0])
+
+
 func _open_unit_squad_menu(u, pos: Vector2) -> void:
 	var menu := _new_popup("UnitMenu")
-	var sids: Array = squads.keys()
-	sids.sort()
-	for sid in sids:
-		if squad_team(int(sid)) != 0 or int(sid) == int(u.squad_id):
-			continue
-		var idx := menu.item_count
-		_popup_units.append(int(sid))
-		menu.add_item(Loc.t("unit_menu_join", [int(sid)]), idx)
-	if int(u.squad_id) >= 0:
-		var idx := menu.item_count
-		_popup_units.append(-1)
-		menu.add_item(Loc.t("unit_menu_leave", [int(u.squad_id)]), idx)
-	menu.add_separator()
-	var live_sel := _selection_alive_units()
-	var new_lbl := Loc.t("unit_menu_new_selection", [live_sel.size()]) \
-			if not live_sel.is_empty() else Loc.t("unit_menu_new_single")
-	menu.add_item(new_lbl, UNIT_MENU_NEW_SQUAD_ID)
+	menu.add_item(Loc.t("unit_menu_squad_manager"), UNIT_MENU_OPEN_SQUAD_MGR_ID)
+	menu.add_item(Loc.t("unit_menu_stats"), UNIT_MENU_UNIT_STATS_ID)
+	if not bool(u.routed):
+		menu.add_separator()
+		var sids: Array = squads.keys()
+		sids.sort()
+		for sid in sids:
+			if squad_team(int(sid)) != 0 or int(sid) == int(u.squad_id):
+				continue
+			var idx := menu.item_count
+			_popup_units.append(int(sid))
+			menu.add_item(Loc.t("unit_menu_join", [int(sid)]), idx)
+		if int(u.squad_id) >= 0:
+			var idx := menu.item_count
+			_popup_units.append(-1)
+			menu.add_item(Loc.t("unit_menu_leave", [int(u.squad_id)]), idx)
+		menu.add_separator()
+		var live_sel := _selection_alive_units()
+		var new_lbl := Loc.t("unit_menu_new_selection", [live_sel.size()]) \
+				if not live_sel.is_empty() else Loc.t("unit_menu_new_single")
+		menu.add_item(new_lbl, UNIT_MENU_NEW_SQUAD_ID)
+	else:
+		menu.add_separator()
 	menu.add_item(Loc.t("unit_menu_close"), POPUP_CLOSE_ID)
 	menu.id_pressed.connect(func(idx): _on_unit_menu_item(u, idx))
-	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 360))
+	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 400))
 	menu.popup(_popup_reposition)
 
 
 func _on_unit_menu_item(u, idx: int) -> void:
 	if idx == POPUP_CLOSE_ID:
 		_close_popup()
+		return
+	if idx == UNIT_MENU_OPEN_SQUAD_MGR_ID:
+		_close_popup()
+		_open_squad_manager()
+		return
+	if idx == UNIT_MENU_UNIT_STATS_ID:
+		_close_popup()
+		_open_unit_stats(u)
 		return
 	if idx == UNIT_MENU_NEW_SQUAD_ID:
 		var members := _selection_alive_units()
@@ -1124,9 +1658,11 @@ func _on_unit_menu_item(u, idx: int) -> void:
 		_close_popup()
 		_refresh_pane()
 		return
-	if idx < 0 or idx >= _popup_units.size():
+	# Offset by the 3 leading items (Squad Manager, Unit Stats, separator).
+	var list_idx := idx - 3
+	if list_idx < 0 or list_idx >= _popup_units.size():
 		return
-	var entry := int(_popup_units[idx])
+	var entry := int(_popup_units[list_idx])
 	if entry == -1:
 		_squad_unassign(u)
 		_show_status(Loc.t("status_removed_generic"))
@@ -1137,7 +1673,30 @@ func _on_unit_menu_item(u, idx: int) -> void:
 	_refresh_pane()
 
 
+func _open_unit_stats(u) -> void:
+	if u == null or not is_instance_valid(u):
+		return
+	_close_squad_manager()
+	if _stats_panel != null and is_instance_valid(_stats_panel):
+		_stats_panel.inspect(u)
+		return
+	var sp = UnitStatsPanelScript.new()
+	sp.name = "UnitStatsPanel"
+	sp.mgr = self
+	sp.unit = u
+	hud.ui_layer.add_child(sp)
+	_stats_panel = sp
+	sp.closed.connect(func(): _stats_panel = null)
+
+
+func _close_unit_stats() -> void:
+	if _stats_panel != null and is_instance_valid(_stats_panel):
+		_stats_panel.queue_free()
+	_stats_panel = null
+
+
 func _open_squad_manager() -> void:
+	_close_unit_stats()
 	_close_squad_manager()
 	var sm = SquadManagerScript.new()
 	sm.name = "SquadManager"
@@ -1182,11 +1741,15 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 func _issue_orders_to(point: Vector3) -> void:
 	if selection.is_empty():
 		return
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		point = clamp_to_deployment_zone(point)
+		_deploy_snap_units(_order_targets(point))
+		return
 	point = _clamp_map_point(point)
 	var target = _enemy_near(point, 3.0)
 	if target != null:
 		for u in selection:
-			if _alive(u):
+			if _selectable(u):
 				u.command_attack(target, bool(u.volley_mode))
 		for u in selection:
 			if _alive(u) and int(u.squad_id) >= 0:
@@ -1194,17 +1757,30 @@ func _issue_orders_to(point: Vector3) -> void:
 		return
 	var targets := _order_targets(point)
 	for u in selection:
-		if not _alive(u):
+		if not _selectable(u):
 			continue
 		var id: int = u.get_instance_id()
 		if targets.has(id):
 			u.command_move(point, targets[id] - point)
 
 
+func _retreat_selected() -> void:
+	if battle_phase == BattlePhase.DEPLOYMENT or battle_over:
+		return
+	var n := 0
+	for u in selection:
+		if _selectable(u):
+			var exit_x := -GameWorld.map_half - 2.0 if int(u.team) == 0 else GameWorld.map_half + 2.0
+			var exit_z := clampf(u.global_position.z, -GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
+			u.command_retreat(Vector3(exit_x, 0.0, exit_z))
+			n += 1
+	_show_status(Loc.t("status_retreat_ordered", [n]) if n > 0 else Loc.t("status_nothing_selected"))
+
+
 func _halt_selected() -> void:
 	var n := 0
 	for u in selection:
-		if _alive(u):
+		if _selectable(u):
 			u.command_halt()
 			n += 1
 	_show_status(Loc.t("status_halted", [n]) if n > 0 else Loc.t("status_halt_none"))
@@ -1234,6 +1810,20 @@ func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
 
 func _issue_line_order(a: Vector3, b: Vector3) -> void:
 	var out: Array = []
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		var ca := clamp_to_deployment_zone(a)
+		var cb := clamp_to_deployment_zone(b)
+		_line_place_entries(ca, cb, true, out)
+		for u in selection:
+			if _selectable(u):
+				u.global_position = clamp_to_deployment_zone(u.target_pos)
+				u.command_halt()
+		_rebuild_grid()
+		if unit_renderer != null:
+			unit_renderer.mark_dirty()
+			unit_renderer.sync(_all_units, get_viewport().get_camera_3d(), false, false, 0.0)
+		_show_status(Loc.t("status_line_up", [out.size()]))
+		return
 	_line_place_entries(a, b, true, out)
 	_show_status(Loc.t("status_line_up", [out.size()]))
 
@@ -1262,6 +1852,15 @@ func _on_formation_item(idx: int) -> void:
 func _apply_formation(kind: String) -> void:
 	var n := FormationLayout.apply_formation(selection, squad_shapes, kind,
 			get_viewport().get_camera_3d(), formation_spacing, GameWorld.map_half)
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		for u in selection:
+			if _selectable(u):
+				u.global_position = clamp_to_deployment_zone(u.target_pos)
+				u.command_halt()
+		_rebuild_grid()
+		if unit_renderer != null:
+			unit_renderer.mark_dirty()
+			unit_renderer.sync(_all_units, get_viewport().get_camera_3d(), false, false, 0.0)
 	if n > 0:
 		_show_status(Loc.t("status_formation", [kind.capitalize(), n]))
 
@@ -1288,21 +1887,62 @@ func _update_order_preview() -> void:
 # ---------------------------------------------------------------------------
 
 func _process(delta: float) -> void:
-	player_units = player_units.filter(func(u): return is_instance_valid(u) and not u.dead)
-	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
-	var prev_sel_count := selection.size()
-	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
-	if _rmb_dragging and selection.size() != prev_sel_count:
-		_update_order_preview()
-	_all_units = _all_units.filter(func(u): return is_instance_valid(u))
-	sim.prune()
-	_prune_squads()
-	_maintain_sim(delta)
-	hud.tick_toast(delta)
+	var sim_scale := get_sim_scale()
+	var sim_delta := delta * sim_scale
+	var sim_active := not battle_over and sim_delta > 0.0
 
-	var sim_delta := delta * get_sim_scale()
-	if not battle_over and sim_delta > 0.0:
+	# Only run O(N) array compaction & squad pruning when units were spawned/killed/escaped,
+	# or in small battles (<250 units) where external test code may free nodes directly.
+	var large_n := _all_units.size() >= BATCH_UNIT_THRESHOLD
+	if _roster_dirty or not large_n:
+		_roster_dirty = false
+		player_units = player_units.filter(func(u): return is_instance_valid(u) and not u.dead)
+		enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
+		var prev_sel_count := selection.size()
+		selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead and not u.routed)
+		if _rmb_dragging and selection.size() != prev_sel_count:
+			_update_order_preview()
+		_all_units = _all_units.filter(func(u): return is_instance_valid(u))
+		if sim_active:
+			sim.prune()
+			_prune_squads()
+
+	# Large-battle mode (>= 250 units): toggle per-unit _process() ONLY on
+	# mode transitions (not looping 2,000 units every frame!).
+	var use_batch := _all_units.size() >= BATCH_UNIT_THRESHOLD
+	if use_batch != _batch_mode_active:
+		_batch_mode_active = use_batch
+		if use_batch:
+			sim.verlet.configure(5.5, 4.0)
+			sim.grid_rebuild_interval = maxf(sim.grid_rebuild_interval, 0.35)
+		for u in _all_units:
+			if u != null and is_instance_valid(u):
+				u.batch_managed = use_batch
+				u.set_process(not use_batch)
+
+	if sim_active:
+		_maintain_sim(delta)
+		if use_batch:
+			_step_batched_units(sim_delta)
+		_tick_nightfall(sim_delta)
+		morale_sys.tick(self, sim_delta)
+		duel_mgr.tick(self, sim_delta)
 		_emit_mod_hook("battle_tick", {"delta": delta, "sim_delta": sim_delta, "mgr": self})
+		_perf_log_timer -= delta
+		if _perf_log_timer <= 0.0:
+			_perf_log_timer = 10.0
+			var gl_p := get_node_or_null("/root/GameLogger")
+			if gl_p != null:
+				gl_p.perf("BattleTick", {
+					"units": _all_units.size(),
+					"p_alive": player_units.size(),
+					"e_alive": enemy_units.size(),
+					"duels": duel_mgr.active_duels.size(),
+				})
+	elif sim.sim_grid == null and not _all_units.is_empty():
+		_rebuild_grid()
+
+	hud.tick_toast(delta)
 
 	if _autoshot_enabled and _shot_count < MAX_AUTOSHOOTS:
 		_shot_timer += delta
@@ -1312,18 +1952,96 @@ func _process(delta: float) -> void:
 
 	if _markers != null:
 		_markers.refresh(selection)
+	if unit_renderer != null:
+		_render_frame_skip = (_render_frame_skip + 1) % 3
+		if not use_batch or not sim_active or _render_frame_skip == 0:
+			unit_renderer.sync(_all_units, get_viewport().get_camera_3d(), false, sim_active, delta)
 
 	_pane_refresh -= delta
 	if _pane_refresh <= 0.0:
-		_pane_refresh = _pane_refresh_interval
-		_refresh_pane()
+		_pane_refresh = _pane_refresh_interval * (2.5 if use_batch else 1.0)
+		if not _pane_box_dragging and (sim_active or _pane_dirty):
+			_refresh_pane()
 
 	if battle_over:
 		return
 	_check_victory()
 
 
+# Time-sliced unit stepping for large battles (250–5,000+ units): tracks delta
+# per slice (O(1)) and steps ONLY the active slice `range(cur_slice, n, slices)`
+# each frame so 2,000+ units stay smooth and responsive.
+func _step_batched_units(sim_delta: float) -> void:
+	var n := _all_units.size()
+	if n == 0:
+		return
+	var slices := clampi(n / 200, 2, 10)
+	if _slice_accum_dt.size() != slices:
+		_slice_accum_dt.resize(slices)
+		_slice_accum_dt.fill(0.0)
+	for s in slices:
+		_slice_accum_dt[s] += sim_delta
+	var cur_slice := _batch_slice_cursor % slices
+	_batch_slice_cursor += 1
+	var step_dt: float = _slice_accum_dt[cur_slice]
+	_slice_accum_dt[cur_slice] = 0.0
+	var i := cur_slice
+	while i < n:
+		var u = _all_units[i]
+		if u != null and is_instance_valid(u) and not u.dead:
+			u.step_sim(step_dt, step_dt)
+		i += slices
+
+
+func _count_living_buildings() -> int:
+	var n := 0
+	for b in _building_refs:
+		if b != null and is_instance_valid(b) and not b.dead:
+			n += 1
+	return n
+
+
+func _tick_nightfall(sim_delta: float) -> void:
+	battle_elapsed_sim += sim_delta
+	hud.refresh_time_ui(battle_elapsed_sim, nightfall_limit_sec)
+	if nightfall_limit_sec <= 0.0:
+		return
+	var t := clampf(battle_elapsed_sim / nightfall_limit_sec, 0.0, 1.0)
+	if _sun_light != null and is_instance_valid(_sun_light):
+		# Lower sun pitch from midday toward dusk horizon and warm/dim the light.
+		var pitch := lerpf(-85.0, -12.0, t)
+		_sun_light.rotation_degrees = Vector3(pitch, _sun_base_rot.y + t * 25.0, _sun_base_rot.z)
+		var dusk_col := Color(1.0, 0.62, 0.38)
+		var night_col := Color(0.28, 0.34, 0.55)
+		_sun_light.light_color = _sun_base_color.lerp(dusk_col, minf(t * 1.4, 1.0)).lerp(night_col, maxf((t - 0.7) / 0.3, 0.0))
+		_sun_light.light_energy = lerpf(_sun_base_energy, _sun_base_energy * 0.25, t * t)
+	if battle_elapsed_sim >= nightfall_limit_sec:
+		var p_left := _count_fighters(player_units)
+		var e_left := _count_fighters(enemy_units)
+		if p_left > e_left:
+			_end_battle(Loc.t("status_nightfall_victory"))
+		elif e_left > p_left:
+			_end_battle(Loc.t("status_nightfall_defeat"))
+		else:
+			_end_battle(Loc.t("status_nightfall_draw"))
+
+
+func claim_victory() -> void:
+	if battle_over:
+		return
+	if battle_phase == BattlePhase.VICTORY_PENDING or _count_fighters(enemy_units) == 0:
+		_end_battle(Loc.t("status_victory"))
+
+
+func concede_battle() -> void:
+	if battle_over:
+		return
+	_end_battle(Loc.t("status_conceded"))
+
+
 func _check_victory() -> void:
+	if battle_phase == BattlePhase.DEPLOYMENT or battle_over:
+		return
 	# Allow mods or maps to plug in a custom victory rule via ModLoader.
 	var ml := get_node_or_null("/root/ModLoader")
 	if ml != null and ml.has_method("evaluate_victory_rule"):
@@ -1333,24 +2051,43 @@ func _check_victory() -> void:
 			return
 		if custom_res is bool and custom_res == false:
 			return # custom rule explicitly reports battle still ongoing
-	# Default victory rule: last side with living non-building fighters wins.
+	# Default victory rule:
+	#   * All player fighters gone -> Defeat immediately.
+	#   * All enemy fighters gone AND all buildings destroyed -> forced Victory.
+	#   * All enemy fighters gone BUT buildings still stand -> VICTORY_PENDING
+	#     (player can click Claim Victory or finish destroying buildings).
 	var fighters_left := _count_fighters(enemy_units)
 	var players_left := _count_fighters(player_units)
 	if players_left == 0:
 		_end_battle(Loc.t("status_defeat"))
 	elif fighters_left == 0:
-		_end_battle(Loc.t("status_victory"))
+		if _count_living_buildings() > 0:
+			if battle_phase != BattlePhase.VICTORY_PENDING:
+				battle_phase = BattlePhase.VICTORY_PENDING
+				hud.refresh_phase_ui(battle_phase)
+				_show_status(Loc.t("status_victory_pending"))
+		else:
+			_end_battle(Loc.t("status_victory"))
 
 
 func _physics_process(_delta: float) -> void:
 	if battle_over:
 		return
-	var paused_tag := Loc.t("status_paused_tag") if battle_paused else ""
+	var tag := ""
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		tag = "   [DEPLOYMENT]"
+	elif battle_paused:
+		tag = Loc.t("status_paused_tag")
 	hud.status_label.text = Loc.t("status_army_counts", [
-		player_units.size(), _count_fighters(enemy_units), paused_tag])
+		player_units.size(), _count_fighters(enemy_units), tag])
 
 
 func _count_fighters(list) -> int:
+	if _batch_mode_active:
+		if list == player_units:
+			return player_units.size()
+		if list == enemy_units:
+			return maxi(enemy_units.size() - _count_living_buildings(), 0)
 	var n := 0
 	for u in list:
 		if u != null and is_instance_valid(u) and not u.dead and not u.is_building:
@@ -1360,6 +2097,8 @@ func _count_fighters(list) -> int:
 
 func _end_battle(message: String) -> void:
 	battle_over = true
+	battle_phase = BattlePhase.ENDED
+	hud.refresh_phase_ui(battle_phase)
 	print("[BattleManager] Battle over: ", message)
 	hud.status_label.text = message
 	hud.status_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.2))
@@ -1374,7 +2113,8 @@ func _show_battle_summary(message: String) -> void:
 	var duration := maxf(float(Time.get_ticks_msec() - _battle_start_msec) / 1000.0, 0.0)
 	hud.show_battle_summary(message, duration,
 			_count_fighters(player_units), int(_initial_fighters.get(0, 0)),
-			_count_fighters(enemy_units), int(_initial_fighters.get(1, 0)))
+			_count_fighters(enemy_units), int(_initial_fighters.get(1, 0)),
+			int(escaped_survivors.get(0, 0)), int(escaped_survivors.get(1, 0)))
 
 
 func display_is_headless() -> bool:
@@ -1413,6 +2153,24 @@ func _maintain_sim(delta: float) -> void:
 
 func _rebuild_grid() -> void:
 	sim.rebuild_grid(_all_units)
+
+
+func _on_terrain_changed() -> void:
+	sim.build_road_graph(GameWorld)
+
+
+func find_nav_path(from_pos: Vector3, to_pos: Vector3) -> PackedVector3Array:
+	return sim.find_nav_path(from_pos, to_pos)
+
+
+func get_active_duel_obstacles(u) -> Array:
+	return duel_mgr.obstacles_for(u)
+
+
+func rvo2_compute_velocity(u, pref_vel: Vector2, max_speed: float,
+		goal_dist: float = 999.0, exclude_sim_id: int = -1) -> Vector2:
+	var extra_obs: Array = get_active_duel_obstacles(u)
+	return sim.rvo2_velocity(u, pref_vel, max_speed, goal_dist, exclude_sim_id, extra_obs)
 
 func grid_nearby_units(u) -> Array:
 	return sim.grid_nearby_units(u)

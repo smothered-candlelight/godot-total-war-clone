@@ -15,9 +15,13 @@ const TEAMS := [0, 1]
 const TEAM_LABEL_KEYS := ["menu_team_player", "menu_team_enemy"]
 
 var _map_option: OptionButton
+var _size_option: OptionButton
+var _duration_option: OptionButton
+var _team_headers := {} # team -> Label
 var _comp_boxes := {} # team -> {type_id -> CheckBox}
 var _comp_counts := {} # team -> {type_id -> SpinBox}
 var _all_types := []
+var _clamping := false
 
 
 func _ready() -> void:
@@ -89,18 +93,57 @@ func _build_ui() -> void:
 	if _map_option.item_count > 0:
 		_map_option.selected = 0
 
+	var size_lbl := Label.new()
+	size_lbl.text = "   " + Loc.t("menu_map_size")
+	size_lbl.add_theme_font_size_override("font_size", 15)
+	map_h.add_child(size_lbl)
+	_size_option = OptionButton.new()
+	_size_option.name = "MapSizeOption"
+	var sel_size_idx := 1
+	for i in GameSetup.MAP_SIZES.size():
+		var entry: Dictionary = GameSetup.MAP_SIZES[i]
+		_size_option.add_item(str(entry["label"]), i)
+		_size_option.set_item_metadata(i, str(entry["id"]))
+		if str(entry["id"]) == str(GameSetup.map_size_id):
+			sel_size_idx = i
+	_size_option.selected = sel_size_idx
+	_size_option.item_selected.connect(_on_size_selected)
+	map_h.add_child(_size_option)
+
+	var dur_lbl := Label.new()
+	dur_lbl.text = "   " + Loc.t("menu_duration")
+	dur_lbl.add_theme_font_size_override("font_size", 15)
+	map_h.add_child(dur_lbl)
+	_duration_option = OptionButton.new()
+	_duration_option.name = "DurationOption"
+	var default_min := Settings.getf("battle.nightfall_minutes", 12.0)
+	GameSetup.nightfall_minutes = default_min
+	var sel_dur_idx := 1
+	for i in GameSetup.DURATION_PRESETS.size():
+		var dp: Dictionary = GameSetup.DURATION_PRESETS[i]
+		_duration_option.add_item(str(dp["label"]), i)
+		_duration_option.set_item_metadata(i, float(dp["minutes"]))
+		if absf(float(dp["minutes"]) - default_min) < 0.01:
+			sel_dur_idx = i
+	_duration_option.selected = sel_dur_idx
+	_duration_option.item_selected.connect(_on_duration_selected)
+	map_h.add_child(_duration_option)
+
 	# --- army composition per team -------------------------------------------
 	_all_types.clear()
 	for type_id in UnitData.TYPES.keys():
 		if type_id != "building":
 			_all_types.append(str(type_id))
 	var default_count := maxi(int(Settings.geti("battle.units_per_column", 3)), 1)
+	var cap: int = GameSetup.army_unit_cap()
 
 	for team in TEAMS:
 		var header := Label.new()
+		header.name = "TeamHeader_%d" % team
 		header.text = Loc.t(TEAM_LABEL_KEYS[team])
 		header.add_theme_font_size_override("font_size", 17)
 		root.add_child(header)
+		_team_headers[team] = header
 		var grid := GridContainer.new()
 		grid.columns = 4
 		grid.add_theme_constant_override("h_separation", 6)
@@ -113,12 +156,14 @@ func _build_ui() -> void:
 			var cb := CheckBox.new()
 			cb.text = display
 			cb.button_pressed = true
+			cb.toggled.connect(func(_on): _enforce_team_cap(team, type_id))
 			grid.add_child(cb)
 			var sp := SpinBox.new()
 			sp.min_value = 0
-			sp.max_value = 24
+			sp.max_value = cap
 			sp.value = default_count
-			sp.custom_minimum_size = Vector2(70, 0)
+			sp.custom_minimum_size = Vector2(78, 0)
+			sp.value_changed.connect(func(_v): _enforce_team_cap(team, type_id))
 			grid.add_child(sp)
 			boxes[type_id] = cb
 			counts[type_id] = sp
@@ -145,9 +190,70 @@ func _on_map_selected(_idx: int) -> void:
 	if _map_option == null or _map_option.item_count == 0:
 		return
 	# TW_MAP (env override used by self-tests/dev) wins over menu selection.
-	if OS.get_environment("TW_MAP") != "":
+	if OS.get_environment("TW_MAP") == "":
+		GameSetup.map_path = str(_map_option.get_item_metadata(_map_option.selected))
+	_refresh_army_caps()
+
+
+func _on_size_selected(idx: int) -> void:
+	if _size_option == null or idx < 0 or idx >= _size_option.item_count:
 		return
-	GameSetup.map_path = str(_map_option.get_item_metadata(_map_option.selected))
+	GameSetup.map_size_id = str(_size_option.get_item_metadata(idx))
+	_refresh_army_caps()
+
+
+func _on_duration_selected(idx: int) -> void:
+	if _duration_option == null or idx < 0 or idx >= _duration_option.item_count:
+		return
+	GameSetup.nightfall_minutes = float(_duration_option.get_item_metadata(idx))
+
+
+func _refresh_army_caps() -> void:
+	var cap: int = GameSetup.army_unit_cap()
+	for team in TEAMS:
+		if _comp_counts.has(team):
+			for type_id in _all_types:
+				var sp: SpinBox = _comp_counts[team][type_id]
+				sp.max_value = cap
+		_enforce_team_cap(team, "")
+
+
+func _enforce_team_cap(team: int, edited_type: String) -> void:
+	if _clamping or not _comp_counts.has(team):
+		return
+	_clamping = true
+	var cap: int = GameSetup.army_unit_cap()
+	var total := 0
+	for type_id in _all_types:
+		var cb: CheckBox = _comp_boxes[team][type_id]
+		var sp: SpinBox = _comp_counts[team][type_id]
+		if cb.button_pressed:
+			total += int(sp.value)
+	if total > cap:
+		var excess := total - cap
+		if edited_type != "" and _comp_counts[team].has(edited_type) \
+				and (_comp_boxes[team][edited_type] as CheckBox).button_pressed:
+			var esp: SpinBox = _comp_counts[team][edited_type]
+			var cut := mini(excess, int(esp.value))
+			esp.value = maxf(esp.value - cut, 0.0)
+			excess -= cut
+			total -= cut
+		for i in range(_all_types.size() - 1, -1, -1):
+			if excess <= 0:
+				break
+			var tid: String = _all_types[i]
+			var cb: CheckBox = _comp_boxes[team][tid]
+			var sp: SpinBox = _comp_counts[team][tid]
+			if cb.button_pressed and int(sp.value) > 0:
+				var cut := mini(excess, int(sp.value))
+				sp.value = maxf(sp.value - cut, 0.0)
+				excess -= cut
+				total -= cut
+	if _team_headers.has(team):
+		(_team_headers[team] as Label).text = Loc.t("menu_army_total_fmt", [
+			Loc.t(TEAM_LABEL_KEYS[team]), total, cap
+		])
+	_clamping = false
 
 
 func _save_menu_shot() -> void:

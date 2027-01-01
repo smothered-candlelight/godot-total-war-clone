@@ -42,7 +42,8 @@ static var DATA := {
 		"pan_button": "none", # "none" | "middle" | "right" | "shift+middle"
 		"pan_speed": 1.0, # screen-space pan multiplier
 		"min_height": 2.0,
-		"max_height": 120.0,
+		"max_height": 360.0,
+		"shift_speed_mult": 2.5,
 	},
 	"markers": {
 		"enabled": true,
@@ -54,6 +55,8 @@ static var DATA := {
 		"grid_rebuild_interval": 0.15,
 		"parallel_scan_interval": 0.5,
 		"parallel_min_units": 40,
+		"combat_backend": "auto", # "auto" | "gpu" | "cpu"
+		"instanced_min_units": 120,
 	},
 	"battle": {
 		"units_per_column": 3,
@@ -77,6 +80,9 @@ static var DATA := {
 		# Direct positional push (m/s per unit of overlap) applied to idle units
 		# so stationary blobs never stack on top of each other.
 		"separation_push": 2.5,
+		"deployment_enabled": true,
+		"nightfall_minutes": 12.0,
+		"personality_labels": "mbti",
 	},
 	"ui": {
 		"click_pick_radius_px": 48.0,
@@ -107,6 +113,7 @@ static var DATA := {
 			"select_all": "tab",
 			"deselect": "escape",
 			"halt": "h",
+			"retreat": "k",
 			"formation": "o",
 			"screenshot": "f12",
 			"toggle_help": "f8",

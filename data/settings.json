@@ -17,7 +17,8 @@
     "pan_button": "none",
     "pan_speed": 1.0,
     "min_height": 2.0,
-    "max_height": 120.0
+    "max_height": 360.0,
+    "shift_speed_mult": 2.5
   },
   "input": {
     "group_first_key": "1",
@@ -33,6 +34,7 @@
       "select_all": "tab",
       "deselect": "escape",
       "halt": "h",
+      "retreat": "k",
       "formation": "o",
       "screenshot": "f12",
       "toggle_help": "f8"
@@ -89,7 +91,10 @@
     "default_snipe": false,
     "mixed_ranged_default": "volley",
     "mixed_snipe_default": "snipe",
-    "separation_push": 2.5
+    "separation_push": 2.5,
+    "deployment_enabled": true,
+    "nightfall_minutes": 12.0,
+    "personality_labels": "mbti"
   },
   "ui": {
     "click_pick_radius_px": 48.0,
@@ -110,5 +115,12 @@
     "arrow_scale": 1.0,
     "show_range_rings": true,
     "range_ring_alpha": 0.28
+  },
+  "sim": {
+    "grid_rebuild_interval": 0.15,
+    "parallel_scan_interval": 0.5,
+    "parallel_min_units": 40,
+    "combat_backend": "auto",
+    "instanced_min_units": 120
   }
 }

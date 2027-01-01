@@ -17,6 +17,7 @@ config/icon="res://icon.svg"
 
 [autoload]
 
+GameLogger="*res://scripts/game_logger.gd"
 ModLoader="*res://scripts/mod_loader.gd"
 GameWorld="*res://scripts/game_world.gd"
 GameSetup="*res://scripts/game_setup.gd"

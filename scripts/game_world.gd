@@ -38,6 +38,7 @@ var _grid_chars := {}
 signal terrain_changed
 
 var map_path := "res://data/terrain.json" # the map file currently loaded
+var map_scale := 1.0 # runtime map-size scale from GameSetup (Phase 18)
 var victory_rule := "" # optional custom victory rule id from map JSON (Phase 15)
 
 
@@ -50,7 +51,8 @@ func _ready() -> void:
 # a mod pack. Everything (types, patches, hills, roads, grid, buildings) is
 # read from the file — there is no hard-coded terrain in code anymore; the
 # seeded "count" patch syntax only remains as an optional legacy shortcut.
-func reload_map(path: String) -> void:
+func reload_map(path: String, size_scale: float = 1.0) -> void:
+	map_scale = clampf(size_scale, 0.5, 6.0)
 	var cfg := _load_json(path)
 	if cfg.is_empty():
 		print("[GameWorld] WARNING: could not load map '%s'" % path)
@@ -71,9 +73,9 @@ func reload_map(path: String) -> void:
 	map_path = path
 	victory_rule = str(cfg.get("victory_rule", ""))
 
-	map_half = float(cfg.get("map_half", map_half))
-	cell_size = maxf(float(cfg.get("cell_size", cell_size)), 1.0)
-	spawn_x = float(cfg.get("spawn_x", spawn_x))
+	map_half = float(cfg.get("map_half", 80.0)) * map_scale
+	cell_size = maxf(float(cfg.get("cell_size", 4.0)), 1.0) * (map_scale if map_scale > 1.5 else 1.0)
+	spawn_x = float(cfg.get("spawn_x", 45.0)) * map_scale
 	var seed_val := int(cfg.get("seed", 12345))
 
 	terrain_types.clear()
@@ -96,7 +98,7 @@ func reload_map(path: String) -> void:
 		var pts: Array = []
 		for p in r.get("points", []):
 			if p is Array and p.size() == 2:
-				pts.append(Vector2(float(p[0]), float(p[1])))
+				pts.append(Vector2(float(p[0]) * map_scale, float(p[1]) * map_scale))
 		if pts.size() >= 2:
 			_roads_poly.append({"points": pts,
 					"half_width": maxf(float(r.get("half_width", 2.5)), 0.5)})
@@ -153,8 +155,8 @@ func _generate_patches(cfg: Dictionary, seed_val: int) -> void:
 			if cc is Array and cc.size() == 2:
 				ex = float(cc[0])
 				ez = float(cc[1])
-			_patches.append({"center": Vector2(ex, ez),
-					"radius": float(p.get("radius", 8.0)),
+			_patches.append({"center": Vector2(ex * map_scale, ez * map_scale),
+					"radius": float(p.get("radius", 8.0)) * map_scale,
 					"type": str(p.get("type", "rough"))})
 			continue
 		var rmin := float(p.get("radius_min", 8.0))
@@ -174,8 +176,8 @@ func _generate_hills(cfg: Dictionary) -> void:
 		if not (h is Dictionary):
 			continue
 		var radius := maxf(float(h.get("radius", 12.0)), 1.0)
-		_hills.append({"center": Vector2(float(h.get("x", 0.0)), float(h.get("z", 0.0))),
-				"radius": radius, "height": float(h.get("height", 2.0))})
+		_hills.append({"center": Vector2(float(h.get("x", 0.0)) * map_scale, float(h.get("z", 0.0)) * map_scale),
+				"radius": radius * map_scale, "height": float(h.get("height", 2.0))})
 
 
 func _load_buildings(cfg: Dictionary) -> void:
@@ -183,8 +185,8 @@ func _load_buildings(cfg: Dictionary) -> void:
 	for b in cfg.get("buildings", []):
 		if not (b is Dictionary):
 			continue
-		var bx := clampf(float(b.get("x", 0.0)), -map_half + 4.0, map_half - 4.0)
-		var bz := clampf(float(b.get("z", 0.0)), -map_half + 4.0, map_half - 4.0)
+		var bx := clampf(float(b.get("x", 0.0)) * map_scale, -map_half + 4.0, map_half - 4.0)
+		var bz := clampf(float(b.get("z", 0.0)) * map_scale, -map_half + 4.0, map_half - 4.0)
 		buildings.append({"pos": Vector3(bx, 0.0, bz), "hp": float(b.get("hp", 150.0))})
 
 

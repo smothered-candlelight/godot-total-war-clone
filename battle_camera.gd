@@ -32,7 +32,8 @@ const Settings := preload("res://scripts/settings.gd")
 @export var zoom_speed: float = 30.0 # metres/sec along the view direction
 
 var min_height := 2.0
-var max_height := 120.0
+var max_height := 360.0
+var shift_speed_mult := 2.5
 
 # Smoothed input accumulators: metres of vertical/dolly travel, pixels of
 # rotation-drag or pan-drag.
@@ -87,6 +88,7 @@ func _apply_settings() -> void:
 	zoom_speed = Settings.getf("camera.zoom_speed", zoom_speed)
 	min_height = Settings.getf("camera.min_height", min_height)
 	max_height = Settings.getf("camera.max_height", max_height)
+	shift_speed_mult = maxf(Settings.getf("camera.shift_speed_mult", shift_speed_mult), 1.0)
 	_wheel_mode_vertical = str(Settings.gets("camera.wheel_mode", "vertical")) != "dolly_zoom"
 	_wheel_step = maxf(absf(Settings.getf("camera.wheel_step", 6.0)), 0.1)
 	_drag_smoothing = maxf(Settings.getf("camera.drag_smoothing", 12.0), 1.0)
@@ -230,6 +232,10 @@ func _process(delta: float) -> void:
 	if direction != Vector3.ZERO:
 		direction = direction.normalized()
 
+	# Hold Shift while WASD/ZX-ing to boost camera movement speed on large maps.
+	var speed_boost := shift_speed_mult if Input.is_key_pressed(KEY_SHIFT) else 1.0
+	var eff_move_speed := move_speed * speed_boost
+
 	# Total War-style movement: WASD stays aligned to the horizontal plane
 	# based on camera yaw only, so pitching the camera up/down does not tilt
 	# the movement direction. Project the camera basis onto XZ (zero out Y).
@@ -245,17 +251,22 @@ func _process(delta: float) -> void:
 		cam_right.y = 0.0
 		move_dir = cam_right * direction.x + cam_forward * (-direction.z)
 		move_dir = move_dir.normalized()
-		global_position += move_dir * move_speed * delta
+		global_position += move_dir * eff_move_speed * delta
 
 	# Vertical movement stays world-aligned (independent of camera pitch).
 	if direction.y != 0.0:
-		global_position.y += direction.y * move_speed * delta
+		global_position.y += direction.y * eff_move_speed * delta
 
 	_apply_drag(delta)
 	_apply_wheel(delta)
 
-	# Keep the camera within a sane height band.
-	global_position.y = clampf(global_position.y, min_height, max_height)
+	# Keep the camera within a sane height band (scaling ceiling with large maps
+	# so the whole Epic 4x battlefield can be viewed at once).
+	var gw := get_node_or_null("/root/GameWorld")
+	var eff_max_h := max_height
+	if gw != null:
+		eff_max_h = maxf(max_height, float(gw.map_half) * 2.2)
+	global_position.y = clampf(global_position.y, min_height, eff_max_h)
 
 	var rotation_amounts := Vector2.ZERO
 	if Input.is_action_pressed("camera_rotate_up"):

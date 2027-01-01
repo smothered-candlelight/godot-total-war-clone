@@ -1,0 +1,18 @@
+{
+  "ISTJ": {"tactical": "Stalwart",    "weights": {"light": 1.0, "heavy": 0.9, "dodge": 0.7, "block": 1.5, "parry": 1.1}, "duel_challenge": 0.15, "duel_accept": 0.55, "tactical_retreat": 0.25, "morale_resilience": 0.80},
+  "ISFJ": {"tactical": "Guardian",    "weights": {"light": 0.9, "heavy": 0.7, "dodge": 0.9, "block": 1.6, "parry": 1.0}, "duel_challenge": 0.10, "duel_accept": 0.45, "tactical_retreat": 0.35, "morale_resilience": 0.85},
+  "INFJ": {"tactical": "Sentinel",    "weights": {"light": 1.0, "heavy": 0.8, "dodge": 1.1, "block": 1.1, "parry": 1.4}, "duel_challenge": 0.18, "duel_accept": 0.50, "tactical_retreat": 0.30, "morale_resilience": 0.85},
+  "INTJ": {"tactical": "Tactician",   "weights": {"light": 1.1, "heavy": 1.0, "dodge": 1.1, "block": 1.0, "parry": 1.5}, "duel_challenge": 0.20, "duel_accept": 0.45, "tactical_retreat": 0.55, "morale_resilience": 0.82},
+  "ISTP": {"tactical": "Duelist",     "weights": {"light": 1.2, "heavy": 1.0, "dodge": 1.4, "block": 0.8, "parry": 1.5}, "duel_challenge": 0.38, "duel_accept": 0.72, "tactical_retreat": 0.45, "morale_resilience": 0.90},
+  "ISFP": {"tactical": "Skirmisher",  "weights": {"light": 1.2, "heavy": 0.8, "dodge": 1.6, "block": 0.7, "parry": 1.1}, "duel_challenge": 0.22, "duel_accept": 0.50, "tactical_retreat": 0.55, "morale_resilience": 1.10},
+  "INFP": {"tactical": "Idealist",    "weights": {"light": 1.0, "heavy": 0.9, "dodge": 1.3, "block": 0.9, "parry": 1.1}, "duel_challenge": 0.16, "duel_accept": 0.48, "tactical_retreat": 0.40, "morale_resilience": 1.15},
+  "INTP": {"tactical": "Analyst",     "weights": {"light": 1.1, "heavy": 0.8, "dodge": 1.4, "block": 0.8, "parry": 1.4}, "duel_challenge": 0.14, "duel_accept": 0.40, "tactical_retreat": 0.65, "morale_resilience": 1.05},
+  "ESTP": {"tactical": "Vanguard",    "weights": {"light": 1.3, "heavy": 1.4, "dodge": 1.3, "block": 0.7, "parry": 1.2}, "duel_challenge": 0.55, "duel_accept": 0.85, "tactical_retreat": 0.30, "morale_resilience": 0.92},
+  "ESFP": {"tactical": "Daredevil",   "weights": {"light": 1.3, "heavy": 1.3, "dodge": 1.5, "block": 0.6, "parry": 1.0}, "duel_challenge": 0.50, "duel_accept": 0.80, "tactical_retreat": 0.35, "morale_resilience": 1.15},
+  "ENFP": {"tactical": "Firebrand",   "weights": {"light": 1.2, "heavy": 1.2, "dodge": 1.4, "block": 0.7, "parry": 1.1}, "duel_challenge": 0.42, "duel_accept": 0.70, "tactical_retreat": 0.38, "morale_resilience": 1.18},
+  "ENTP": {"tactical": "Trickster",   "weights": {"light": 1.3, "heavy": 1.0, "dodge": 1.5, "block": 0.7, "parry": 1.5}, "duel_challenge": 0.45, "duel_accept": 0.72, "tactical_retreat": 0.55, "morale_resilience": 1.02},
+  "ESTJ": {"tactical": "Commander",   "weights": {"light": 1.1, "heavy": 1.2, "dodge": 0.7, "block": 1.4, "parry": 1.1}, "duel_challenge": 0.35, "duel_accept": 0.75, "tactical_retreat": 0.20, "morale_resilience": 0.78},
+  "ESFJ": {"tactical": "Loyalist",    "weights": {"light": 1.0, "heavy": 0.9, "dodge": 0.8, "block": 1.5, "parry": 1.0}, "duel_challenge": 0.22, "duel_accept": 0.60, "tactical_retreat": 0.28, "morale_resilience": 0.88},
+  "ENFJ": {"tactical": "Champion",    "weights": {"light": 1.1, "heavy": 1.2, "dodge": 1.0, "block": 1.2, "parry": 1.3}, "duel_challenge": 0.48, "duel_accept": 0.82, "tactical_retreat": 0.18, "morale_resilience": 0.76},
+  "ENTJ": {"tactical": "Warlord",     "weights": {"light": 1.1, "heavy": 1.5, "dodge": 0.9, "block": 1.1, "parry": 1.3}, "duel_challenge": 0.52, "duel_accept": 0.84, "tactical_retreat": 0.25, "morale_resilience": 0.75}
+}

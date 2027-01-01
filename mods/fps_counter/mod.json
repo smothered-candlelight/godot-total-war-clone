@@ -1,0 +1,11 @@
+{
+  "id": "fps_counter",
+  "name": "FPS & Performance Counter",
+  "version": "1.0.0",
+  "author": "godot-total-war-clone",
+  "description": "Displays a toggleable live FPS, frame-time (ms), unit count, and memory overlay during battles.",
+  "enabled": true,
+  "load_order": 50,
+  "depends": [],
+  "entry_script": "init.gd"
+}

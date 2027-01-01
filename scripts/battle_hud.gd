@@ -31,6 +31,14 @@ const PANE_GROUP_COLOR := Color(0.55, 0.75, 1.0)
 const PANE_SQUAD_COLOR := Color(0.95, 0.8, 0.4)
 const PANE_PLAIN_TEXT := Color(0.86, 0.88, 0.92)
 const TOAST_DURATION := 3.5
+# Cap loose ungrouped rows in the right pane so 1,000+ ungrouped units never
+# choke Godot's VBoxContainer layout (squads always show as 1 compact row each).
+const MAX_LOOSE_ROWS := 150
+
+static var _style_cache := {} # String key -> [normal StyleBoxFlat, hover StyleBoxFlat]
+var _last_pane_sig := ""
+var _unit_rows_map := {} # instance_id -> Button
+var _squad_rows_map := {} # sid -> Button
 
 var mgr = null
 var ui_layer: CanvasLayer
@@ -43,11 +51,21 @@ var speed_bar: HBoxContainer
 var pause_btn: Button
 var speed_slider: HSlider
 var speed_lbl: Label
+var time_label: Label
+var phase_bar: HBoxContainer
+var start_battle_btn: Button
+var claim_victory_btn: Button
+var retreat_btn: Button
+var concede_btn: Button
+var concede_dialog: ConfirmationDialog
 var drag_fill: Polygon2D
 var drag_border: Line2D
 var preview_root: Node2D
 var pane_panel: PanelContainer
+var pane_scroll: ScrollContainer
 var pane: VBoxContainer
+var pane_drag_fill: Polygon2D
+var pane_drag_border: Line2D
 var ranged_toggle: Button
 var snipe_toggle: Button
 var ability_bar: VBoxContainer
@@ -103,6 +121,7 @@ func build(p_mgr) -> void:
 	ui_layer.add_child(help_btn)
 
 	_build_speed_bar()
+	_build_phase_and_action_bars()
 	_build_mod_docks()
 	refresh_speed_ui()
 
@@ -120,6 +139,21 @@ func build(p_mgr) -> void:
 	ui_layer.add_child(preview_root)
 
 	_build_unit_pane()
+
+	pane_drag_fill = Polygon2D.new()
+	pane_drag_fill.name = "PaneDragFill"
+	pane_drag_fill.color = Color(0.3, 0.85, 1.0, 0.24)
+	pane_drag_fill.visible = false
+	pane_drag_fill.z_index = 20
+	ui_layer.add_child(pane_drag_fill)
+	pane_drag_border = Line2D.new()
+	pane_drag_border.name = "PaneDragBorder"
+	pane_drag_border.width = 2.0
+	pane_drag_border.default_color = Color(0.4, 0.9, 1.0, 0.95)
+	pane_drag_border.visible = false
+	pane_drag_border.z_index = 20
+	ui_layer.add_child(pane_drag_border)
+
 	set_focus_free(ui_layer)
 
 
@@ -183,10 +217,13 @@ func _build_unit_pane() -> void:
 	update_ranged_toggle()
 	update_snipe_toggle()
 
-	var pane_scroll := ScrollContainer.new()
+	pane_scroll = ScrollContainer.new()
 	pane_scroll.name = "PaneScroll"
 	pane_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	pane_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var vsb := pane_scroll.get_v_scroll_bar()
+	if vsb != null:
+		vsb.custom_minimum_size = Vector2(14.0, 0.0)
 	pane_body.add_child(pane_scroll)
 	pane = VBoxContainer.new()
 	pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -251,6 +288,113 @@ func _build_speed_bar() -> void:
 	refresh_speed_ui()
 
 
+func _build_phase_and_action_bars() -> void:
+	phase_bar = HBoxContainer.new()
+	phase_bar.name = "BattlePhaseBar"
+	phase_bar.add_theme_constant_override("separation", 10)
+	ui_layer.add_child(phase_bar)
+
+	time_label = Label.new()
+	time_label.name = "TimeOfDayLabel"
+	time_label.add_theme_font_size_override("font_size", 14)
+	time_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.72))
+	time_label.text = ""
+	phase_bar.add_child(time_label)
+
+	start_battle_btn = Button.new()
+	start_battle_btn.name = "StartBattleButton"
+	start_battle_btn.text = Loc.t("btn_start_battle")
+	start_battle_btn.add_theme_font_size_override("font_size", 16)
+	var ssb := StyleBoxFlat.new()
+	ssb.bg_color = Color(0.14, 0.45, 0.22, 0.96)
+	ssb.border_color = Color(0.55, 0.95, 0.65)
+	ssb.set_border_width_all(2)
+	ssb.set_content_margin_all(6.0)
+	start_battle_btn.add_theme_stylebox_override("normal", ssb)
+	start_battle_btn.add_theme_color_override("font_color", Color.WHITE)
+	start_battle_btn.visible = false
+	start_battle_btn.pressed.connect(mgr.start_battle)
+	phase_bar.add_child(start_battle_btn)
+
+	claim_victory_btn = Button.new()
+	claim_victory_btn.name = "ClaimVictoryButton"
+	claim_victory_btn.text = Loc.t("btn_claim_victory")
+	claim_victory_btn.add_theme_font_size_override("font_size", 15)
+	var csb := StyleBoxFlat.new()
+	csb.bg_color = Color(0.52, 0.40, 0.08, 0.96)
+	csb.border_color = Color(1.0, 0.88, 0.3)
+	csb.set_border_width_all(2)
+	csb.set_content_margin_all(6.0)
+	claim_victory_btn.add_theme_stylebox_override("normal", csb)
+	claim_victory_btn.add_theme_color_override("font_color", Color.WHITE)
+	claim_victory_btn.visible = false
+	claim_victory_btn.pressed.connect(mgr.claim_victory)
+	phase_bar.add_child(claim_victory_btn)
+
+	retreat_btn = Button.new()
+	retreat_btn.name = "RetreatButton"
+	retreat_btn.text = Loc.t("btn_retreat")
+	retreat_btn.add_theme_font_size_override("font_size", 13)
+	retreat_btn.pressed.connect(mgr._retreat_selected)
+	speed_bar.add_child(retreat_btn)
+
+	concede_btn = Button.new()
+	concede_btn.name = "ConcedeButton"
+	concede_btn.text = Loc.t("btn_concede")
+	concede_btn.add_theme_font_size_override("font_size", 13)
+	concede_btn.pressed.connect(show_concede_dialog)
+	speed_bar.add_child(concede_btn)
+
+	concede_dialog = ConfirmationDialog.new()
+	concede_dialog.name = "ConcedeDialog"
+	concede_dialog.title = Loc.t("concede_confirm_title")
+	concede_dialog.dialog_text = Loc.t("concede_confirm_body")
+	concede_dialog.ok_button_text = Loc.t("concede_confirm_yes")
+	concede_dialog.cancel_button_text = Loc.t("concede_confirm_no")
+	concede_dialog.confirmed.connect(mgr.concede_battle)
+	ui_layer.add_child(concede_dialog)
+
+
+func show_concede_dialog() -> void:
+	if mgr == null or mgr.battle_over or concede_dialog == null:
+		return
+	concede_dialog.popup_centered()
+
+
+func refresh_phase_ui(phase: int) -> void:
+	var is_deploy: bool = phase == int(mgr.BattlePhase.DEPLOYMENT)
+	var is_pending: bool = phase == int(mgr.BattlePhase.VICTORY_PENDING)
+	var is_ended: bool = phase == int(mgr.BattlePhase.ENDED)
+	if start_battle_btn != null:
+		start_battle_btn.visible = is_deploy
+	if claim_victory_btn != null:
+		claim_victory_btn.visible = is_pending
+	if retreat_btn != null:
+		retreat_btn.visible = not is_deploy and not is_ended
+	if concede_btn != null:
+		concede_btn.visible = not is_ended
+
+
+func refresh_time_ui(elapsed_sec: float, limit_sec: float) -> void:
+	if time_label == null:
+		return
+	# Map battle progress onto a realistic afternoon -> nightfall clock (14:00 -> 20:00).
+	var start_min := 14 * 60
+	var cur_min := start_min + int(elapsed_sec / maxf(limit_sec, 60.0) * 360.0) if limit_sec > 0.0 \
+			else start_min + int(elapsed_sec / 2.0)
+	var hh := (cur_min / 60) % 24
+	var mm := cur_min % 60
+	if limit_sec > 0.0:
+		var rem := maxf(limit_sec - elapsed_sec, 0.0)
+		time_label.text = Loc.t("hud_time_fmt", [hh, mm, int(rem / 60.0), int(fmod(rem, 60.0))])
+		if rem <= 60.0:
+			time_label.add_theme_color_override("font_color", Color(1.0, 0.55, 0.35))
+		else:
+			time_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.72))
+	else:
+		time_label.text = Loc.t("hud_time_unlimited", [hh, mm])
+
+
 static func fmt_speed(v: float) -> String:
 	return str(snappedf(v, 0.25)) + "\u00d7"
 
@@ -288,6 +432,11 @@ func refresh_speed_ui() -> void:
 		speed_bar.position = Vector2(16, maxf(sz.y - 52.0, 8.0))
 	if help_btn != null:
 		help_btn.position = Vector2(16, maxf(sz.y - 92.0, 8.0))
+	if phase_bar != null:
+		var pw := maxf(phase_bar.get_combined_minimum_size().x, 260.0)
+		var pane_w := Settings.getf("ui.pane_width", 236.0)
+		var center_x := clampf((sz.x - pane_w - pw) * 0.5, 280.0, maxf(sz.x - pane_w - pw - 24.0, 280.0))
+		phase_bar.position = Vector2(center_x, 12.0)
 	layout_mod_docks()
 
 
@@ -399,6 +548,27 @@ func set_drag_rect(a: Vector2, b: Vector2) -> void:
 	drag_border.points = pts
 
 
+func set_pane_drag_rect(a: Vector2, b: Vector2) -> void:
+	if pane_drag_fill == null or pane_drag_border == null:
+		return
+	var p1 := Vector2(minf(a.x, b.x), minf(a.y, b.y))
+	var p2 := Vector2(maxf(a.x, b.x), maxf(a.y, b.y))
+	var pts := PackedVector2Array([
+		p1, Vector2(p2.x, p1.y), p2, Vector2(p1.x, p2.y)])
+	pane_drag_fill.polygon = pts
+	pts.append(pts[0])
+	pane_drag_border.points = pts
+	pane_drag_fill.visible = true
+	pane_drag_border.visible = true
+
+
+func hide_pane_drag_rect() -> void:
+	if pane_drag_fill != null:
+		pane_drag_fill.visible = false
+	if pane_drag_border != null:
+		pane_drag_border.visible = false
+
+
 func clear_order_preview() -> void:
 	if preview_root == null:
 		return
@@ -424,7 +594,14 @@ func draw_order_preview(cam: Camera3D, col: Color, line_start: Vector3,
 		pline.add_point(cam.unproject_position(ls))
 		pline.add_point(cam.unproject_position(lp))
 		preview_root.add_child(pline)
-	for slot: Vector3 in slots:
+	# Cap preview box draw nodes to 200 (strided across `slots`) so line-dragging
+	# 2,000+ units stays responsive without allocating 2,000 Line2Ds per motion event.
+	var total_slots := slots.size()
+	var slot_stride := maxi(total_slots / 200, 1)
+	var s_idx := 0
+	while s_idx < total_slots:
+		var slot: Vector3 = slots[s_idx]
+		s_idx += slot_stride
 		var s_pos := slot
 		if has_h:
 			s_pos.y = float(gw.height_at(s_pos.x, s_pos.z)) + 0.15
@@ -447,12 +624,23 @@ func draw_order_preview(cam: Camera3D, col: Color, line_start: Vector3,
 func refresh_pane(sections: Array) -> void:
 	if pane == null:
 		return
+	var sig := _sections_signature(sections)
+	if sig == _last_pane_sig and not _last_pane_sig.is_empty():
+		_update_pane_rows_in_place(sections)
+		update_ranged_toggle()
+		update_snipe_toggle()
+		refresh_abilities()
+		return
+	_last_pane_sig = sig
+	_unit_rows_map.clear()
+	_squad_rows_map.clear()
+	var prev_scroll := pane_scroll.scroll_vertical if pane_scroll != null else 0
 	for i in range(pane.get_child_count() - 1, -1, -1):
 		var c := pane.get_child(i)
 		if c.name == PANE_TITLE_NAME or c.name == PANE_TOGGLE_NAME:
 			continue
 		pane.remove_child(c)
-		c.free()
+		c.queue_free()
 	for sec in sections:
 		var header: String = str(sec["header"])
 		if header != "":
@@ -471,10 +659,24 @@ func refresh_pane(sections: Array) -> void:
 			inner.add_theme_constant_override("separation", 1)
 			box.add_child(inner)
 			if sec.has("squad"):
-				inner.add_child(_make_squad_row(int(sec["squad"]), sec["units"]))
+				var sb_row := _make_squad_row(int(sec["squad"]), sec["units"])
+				_squad_rows_map[int(sec["squad"])] = sb_row
+				inner.add_child(sb_row)
 			else:
-				for u in sec["units"]:
-					inner.add_child(_make_row(u))
+				var list_g: Array = sec["units"]
+				var cap_g := mini(list_g.size(), MAX_LOOSE_ROWS)
+				for idx_g in cap_g:
+					var u = list_g[idx_g]
+					var rb := _make_row(u)
+					_unit_rows_map[u.get_instance_id()] = rb
+					inner.add_child(rb)
+				if list_g.size() > cap_g:
+					var more := Label.new()
+					more.text = "\u2026 +%d more units" % (list_g.size() - cap_g)
+					more.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+					more.add_theme_font_size_override("font_size", 11)
+					more.add_theme_color_override("font_color", Color(0.65, 0.7, 0.8))
+					inner.add_child(more)
 			pane.add_child(box)
 		else:
 			if sections.size() > 1:
@@ -485,11 +687,60 @@ func refresh_pane(sections: Array) -> void:
 				div.add_theme_font_size_override("font_size", 10)
 				div.add_theme_color_override("font_color", Color(0.55, 0.58, 0.63))
 				pane.add_child(div)
-			for u in sec["units"]:
-				pane.add_child(_make_row(u))
+			var list_l: Array = sec["units"]
+			var cap_l := mini(list_l.size(), MAX_LOOSE_ROWS)
+			for idx_l in cap_l:
+				var u = list_l[idx_l]
+				var rb := _make_row(u)
+				_unit_rows_map[u.get_instance_id()] = rb
+				pane.add_child(rb)
+			if list_l.size() > cap_l:
+				var more_l := Label.new()
+				more_l.name = "OverflowUnitsLabel"
+				more_l.text = "\u2026 +%d more units (use map box-select or Squad Manager)" % (list_l.size() - cap_l)
+				more_l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+				more_l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+				more_l.add_theme_font_size_override("font_size", 11)
+				more_l.add_theme_color_override("font_color", Color(0.7, 0.76, 0.88))
+				pane.add_child(more_l)
+	if pane_scroll != null:
+		pane_scroll.scroll_vertical = prev_scroll
 	update_ranged_toggle()
 	update_snipe_toggle()
 	refresh_abilities()
+
+
+func _sections_signature(sections: Array) -> String:
+	var parts: Array = []
+	for sec in sections:
+		var hdr: String = str(sec["header"])
+		if sec.has("squad"):
+			parts.append("S:%d:%s:%d" % [int(sec["squad"]), hdr, (sec["units"] as Array).size()])
+		else:
+			var list: Array = sec["units"]
+			var cap := mini(list.size(), MAX_LOOSE_ROWS)
+			var ids: Array = [hdr, str(list.size())]
+			for i in cap:
+				ids.append(str(list[i].get_instance_id()))
+			parts.append("U:" + ",".join(ids))
+	return "|".join(parts)
+
+
+func _update_pane_rows_in_place(sections: Array) -> void:
+	for sec in sections:
+		if sec.has("squad"):
+			var sid := int(sec["squad"])
+			var b: Button = _squad_rows_map.get(sid, null)
+			if b != null and is_instance_valid(b):
+				_populate_squad_row(b, sid, sec["units"])
+		else:
+			var list: Array = sec["units"]
+			var cap := mini(list.size(), MAX_LOOSE_ROWS)
+			for i in cap:
+				var u = list[i]
+				var b: Button = _unit_rows_map.get(u.get_instance_id(), null)
+				if b != null and is_instance_valid(b):
+					_populate_unit_row(b, u)
 
 
 func update_ranged_toggle() -> void:
@@ -620,45 +871,69 @@ static func font_color_for(selected: bool) -> Color:
 
 static func _apply_row_style(b: Button, accent: Color, font_color: Color,
 		selected: bool = false) -> void:
-	var normal := StyleBoxFlat.new()
-	normal.bg_color = accent.lerp(Color.WHITE, 0.25) if selected \
-			else Color(0.10, 0.12, 0.16, 0.72)
-	normal.set_content_margin_all(4.0)
-	normal.set_border_width_all(2 if selected else 0)
-	normal.border_color = accent.lightened(0.4) if selected else Color(0, 0, 0, 0)
-	var hover := StyleBoxFlat.new()
-	hover.bg_color = (accent.lerp(Color.WHITE, 0.45) if selected \
-			else Color(0.17, 0.20, 0.26, 0.85))
-	hover.set_content_margin_all(4.0)
-	hover.set_border_width_all(2 if selected else 0)
-	hover.border_color = accent.lightened(0.5) if selected else Color(0, 0, 0, 0)
+	var key := "%d_%d_%d_%d" % [
+		int(roundf(accent.r * 255.0)), int(roundf(accent.g * 255.0)),
+		int(roundf(accent.b * 255.0)), 1 if selected else 0]
+	var pair: Array
+	if _style_cache.has(key):
+		pair = _style_cache[key]
+	else:
+		var normal := StyleBoxFlat.new()
+		normal.bg_color = accent.lerp(Color.WHITE, 0.25) if selected \
+				else Color(0.10, 0.12, 0.16, 0.72)
+		normal.set_content_margin_all(4.0)
+		normal.set_border_width_all(2 if selected else 0)
+		normal.border_color = accent.lightened(0.4) if selected else Color(0, 0, 0, 0)
+		var hover := StyleBoxFlat.new()
+		hover.bg_color = (accent.lerp(Color.WHITE, 0.45) if selected \
+				else Color(0.17, 0.20, 0.26, 0.85))
+		hover.set_content_margin_all(4.0)
+		hover.set_border_width_all(2 if selected else 0)
+		hover.border_color = accent.lightened(0.5) if selected else Color(0, 0, 0, 0)
+		pair = [normal, hover]
+		_style_cache[key] = pair
 	for state in ["normal", "hover", "pressed", "disabled", "focus"]:
-		b.add_theme_stylebox_override(state, normal if state == "normal" else hover)
+		b.add_theme_stylebox_override(state, pair[0] if state == "normal" else pair[1])
 	b.add_theme_color_override("font_color", font_color)
 	b.add_theme_color_override("font_hover_color", Color(1, 1, 1))
 	b.add_theme_color_override("font_pressed_color", Color(1, 1, 1))
 
 
 func _make_row(u) -> Button:
-	var data: Dictionary = UnitData.get_data(u.type_id)
-	var pct := int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)
 	var b := Button.new()
 	b.name = "Row_%d" % u.get_instance_id()
 	b.focus_mode = Control.FOCUS_NONE
-	b.text = Loc.t("unit_row_fmt", [str(data["display"]), pct])
-	if u.ammo_left >= 0:
-		b.text += "  (%d)" % u.ammo_left
 	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
-	var accent: Color = data["color"]
-	accent.a = 1.0
-	var sel: bool = u.selected
-	if sel:
-		b.text = PANE_SELECTED_PREFIX + b.text
-	_apply_row_style(b, accent, font_color_for(sel), sel)
 	b.set_meta("row_unit", u)
+	_populate_unit_row(b, u)
 	b.gui_input.connect(mgr._on_row_gui_input.bind(b))
 	b.pressed.connect(mgr._on_pane_row.bind(u))
 	return b
+
+
+func _populate_unit_row(b: Button, u) -> void:
+	var data: Dictionary = UnitData.get_data(u.type_id)
+	var pct := int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)
+	var txt := Loc.t("unit_row_fmt", [str(data["display"]), pct])
+	if u.ammo_left >= 0:
+		txt += "  (%d)" % u.ammo_left
+	var is_routed := bool(u.routed)
+	if is_routed:
+		txt += Loc.t("unit_row_routed_tag")
+	var accent: Color = data["color"]
+	accent.a = 1.0
+	var sel: bool = bool(u.selected) and not is_routed
+	if sel:
+		txt = PANE_SELECTED_PREFIX + txt
+	if b.text != txt:
+		b.text = txt
+	var state_tag := "%s:%d:%d" % [u.type_id, 1 if sel else 0, 1 if is_routed else 0]
+	if str(b.get_meta("style_tag", "")) != state_tag:
+		b.set_meta("style_tag", state_tag)
+		if is_routed:
+			_apply_row_style(b, Color(0.55, 0.22, 0.22), Color(0.85, 0.52, 0.48), false)
+		else:
+			_apply_row_style(b, accent, font_color_for(sel), sel)
 
 
 func _make_squad_row(sid: int, members: Array) -> Button:
@@ -667,14 +942,25 @@ func _make_squad_row(sid: int, members: Array) -> Button:
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
 	b.set_meta("squad_id", sid)
+	b.tooltip_text = Loc.t("pane_squad_row_tooltip", [sid])
+	_populate_squad_row(b, sid, members)
+	b.gui_input.connect(mgr._on_row_gui_input.bind(b))
+	b.pressed.connect(mgr._on_squad_row.bind(sid))
+	return b
+
+
+func _populate_squad_row(b: Button, sid: int, members: Array) -> void:
 	var hp_sum := 0.0
 	var any_ranged := false
 	var volley_base := true
 	var volley_same := true
 	var snipe_base := true
 	var snipe_same := true
+	var sel := false
 	for m in members:
 		hp_sum += clampf(float(m.hp) / float(m.max_hp), 0.0, 1.0)
+		if m.selected:
+			sel = true
 		if not bool(UnitData.get_data(m.type_id)["ranged"]):
 			continue
 		var v := bool(m.volley_mode)
@@ -689,26 +975,23 @@ func _make_squad_row(sid: int, members: Array) -> Button:
 			if snipe_same and s != snipe_base:
 				snipe_same = false
 	var avg := int(roundf(hp_sum / maxf(float(members.size()), 1.0) * 100.0))
-	b.text = Loc.t("pane_squad_row_fmt", [sid, members.size(), avg])
+	var txt := Loc.t("pane_squad_row_fmt", [sid, members.size(), avg])
 	if any_ranged:
 		var tag := ("V" if volley_base else "C") if volley_same else "?"
 		tag += "/" + (("S" if snipe_base else "W") if snipe_same else "?")
-		b.text += "  [%s]" % tag
+		txt += "  [%s]" % tag
 	var accent: Color = Color(0.6, 0.72, 0.9)
 	if not members.is_empty():
 		accent = UnitData.get_data(members[0].type_id)["color"]
 		accent.a = 1.0
-	var sel := false
-	for m in members:
-		if m.selected:
-			sel = true
 	if sel:
-		b.text = PANE_SELECTED_PREFIX + b.text
-	_apply_row_style(b, accent, font_color_for(sel), sel)
-	b.tooltip_text = Loc.t("pane_squad_row_tooltip", [sid])
-	b.gui_input.connect(mgr._on_row_gui_input.bind(b))
-	b.pressed.connect(mgr._on_squad_row.bind(sid))
-	return b
+		txt = PANE_SELECTED_PREFIX + txt
+	if b.text != txt:
+		b.text = txt
+	var state_tag := "%s:%d" % [str(members[0].type_id) if not members.is_empty() else "", 1 if sel else 0]
+	if str(b.get_meta("style_tag", "")) != state_tag:
+		b.set_meta("style_tag", state_tag)
+		_apply_row_style(b, accent, font_color_for(sel), sel)
 
 
 # ---------------------------------------------------------------------------
@@ -716,8 +999,11 @@ func _make_squad_row(sid: int, members: Array) -> Button:
 # ---------------------------------------------------------------------------
 
 func show_battle_summary(message: String, duration_sec: float,
-		p_alive: int, p_start: int, e_alive: int, e_start: int) -> Control:
+		p_alive: int, p_start: int, e_alive: int, e_start: int,
+		p_escaped: int = 0, e_escaped: int = 0) -> Control:
 	var t_txt := "%02d:%02d" % [int(duration_sec / 60.0), int(fmod(duration_sec, 60.0))]
+	var p_surv := p_alive + p_escaped
+	var e_surv := e_alive + e_escaped
 
 	var root := Control.new()
 	root.name = "BattleSummary"
@@ -757,10 +1043,14 @@ func show_battle_summary(message: String, duration_sec: float,
 	vbox.add_child(title)
 
 	var stats := Label.new()
+	var p_line := Loc.t("end_player_retreated", [p_surv, p_start, p_escaped, maxi(p_start - p_surv, 0)]) \
+			if p_escaped > 0 else Loc.t("end_player", [p_surv, p_start, maxi(p_start - p_surv, 0)])
+	var e_line := Loc.t("end_enemy_retreated", [e_surv, e_start, e_escaped, maxi(e_start - e_surv, 0)]) \
+			if e_escaped > 0 else Loc.t("end_enemy", [e_surv, e_start, maxi(e_start - e_surv, 0)])
 	stats.text = "\n".join([
 			Loc.t("end_duration", [t_txt]),
-			Loc.t("end_player", [p_alive, p_start, maxi(p_start - p_alive, 0)]),
-			Loc.t("end_enemy", [e_alive, e_start, maxi(e_start - e_alive, 0)]),
+			p_line,
+			e_line,
 		])
 	stats.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	stats.add_theme_font_size_override("font_size", 20)

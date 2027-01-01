@@ -130,5 +130,25 @@ func _report() -> void:
 	print("[bench] C parallel dispatch->apply cycle : %.1f ms (%d frames)" % [
 		results.get("parallel_cycle_ms", -1.0), results.get("parallel_wait_frames", -1)])
 	print("[bench] C mismatches vs B     : %d" % results.get("mismatch_vs_grid", -1))
+	_bench_soa_5000()
 	print("=================================================")
 	quit.call_deferred()
+
+
+# Phase 21: benchmark the SoA combat kernel at 1,000 / 2,500 / 5,000 units!
+func _bench_soa_5000() -> void:
+	var sk = load("res://scripts/sim_kernel.gd").new()
+	var mode: String = sk.init_backend("auto")
+	print("[bench] SoA Combat Kernel     : %s" % sk.gpu_status_message())
+	for sz in [1000, 2500, 5000]:
+		sk.populate_synthetic(sz, 42)
+		# Warmup tick
+		sk.step(0.05)
+		var total_ms := 0.0
+		var iters := 10
+		for _k in iters:
+			sk.step(0.05)
+			total_ms += sk.last_step_ms
+		print("[bench] SoA %4d units (%s)  : %.2f ms/step (avg of %d steps)" % [
+			sz, mode, total_ms / float(iters), iters])
+	sk.dispose()

@@ -30,11 +30,23 @@ var mgr = null # BattleManager (set by whoever spawns this overlay)
 signal opened
 signal closed
 
+var _scroll: ScrollContainer
 var _rows_vbox: VBoxContainer
 var _row_rows: Array = [] # PanelContainer rows, each carrying meta "sid"
-var _dragging = null # Unit currently being dragged (or null)
+var _selected_units: Array = [] # Units currently multi-selected in SquadManager
+var _dragging = null # Primary Unit currently being dragged (or null)
+var _drag_units: Array = [] # All Units being dragged together
 var _hover_row = null # squad row highlighted as the current drop target
 var _ghost: Label # floating label following the cursor during a drag
+var _box_pressed := false # LMB held on background or Ctrl+chip awaiting box-drag
+var _box_active := false # box-select rectangle currently visible
+var _box_ctrl := false
+var _box_start := Vector2.ZERO
+var _box_end := Vector2.ZERO
+var _ctrl_toggle_unit = null # if Ctrl+click turned into a box-drag, revert single toggle
+var _ctrl_toggle_was_selected := false
+var _box_fill: Polygon2D
+var _box_border: Line2D
 var _add_popup = null # Control overlay for the searchable add-unit popup
 var _add_target := -1 # squad id the open add popup belongs to (-1 = ungrouped)
 
@@ -74,10 +86,12 @@ func _apply_full_rect() -> void:
 func _build() -> void:
 	var bg := ColorRect.new()
 	bg.color = Color(0.03, 0.05, 0.08, 0.92)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(bg)
 	# Reserve the right-hand unit pane so it stays visible (Phase 11 design).
 	var margin := MarginContainer.new()
+	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	margin.add_theme_constant_override("margin_right", _pane_reserve())
 	margin.add_theme_constant_override("margin_left", 16)
 	margin.add_theme_constant_override("margin_top", 12)
@@ -86,10 +100,12 @@ func _build() -> void:
 	add_child(margin)
 
 	var col := VBoxContainer.new()
+	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	col.add_theme_constant_override("separation", 6)
 	margin.add_child(col)
 
 	var header := HBoxContainer.new()
+	header.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	header.add_theme_constant_override("separation", 10)
 	col.add_child(header)
 
@@ -108,15 +124,18 @@ func _build() -> void:
 	new_btn.pressed.connect(_on_new_squad)
 	header.add_child(new_btn)
 
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	col.add_child(scroll)
+	_scroll = ScrollContainer.new()
+	_scroll.mouse_filter = Control.MOUSE_FILTER_PASS
+	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	col.add_child(_scroll)
 	_rows_vbox = VBoxContainer.new()
+	_rows_vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_rows_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rows_vbox.add_theme_constant_override("separation", 8)
-	scroll.add_child(_rows_vbox)
+	_scroll.add_child(_rows_vbox)
 
 	var footer := HBoxContainer.new()
+	footer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	footer.alignment = BoxContainer.ALIGNMENT_END
 	footer.add_theme_constant_override("separation", 8)
 	col.add_child(footer)
@@ -127,12 +146,28 @@ func _build() -> void:
 	close.pressed.connect(close_self)
 	footer.add_child(close)
 
-	# Floating ghost label used while dragging a unit chip.
+	# Selection box visuals for box-selecting unit chips inside Squad Manager.
+	_box_fill = Polygon2D.new()
+	_box_fill.name = "SquadBoxFill"
+	_box_fill.color = Color(0.3, 0.85, 1.0, 0.22)
+	_box_fill.visible = false
+	_box_fill.z_index = 10
+	add_child(_box_fill)
+	_box_border = Line2D.new()
+	_box_border.name = "SquadBoxBorder"
+	_box_border.width = 2.0
+	_box_border.default_color = Color(0.4, 0.9, 1.0, 0.95)
+	_box_border.visible = false
+	_box_border.z_index = 10
+	add_child(_box_border)
+
+	# Floating ghost label used while dragging one or more unit chips.
 	_ghost = Label.new()
 	_ghost.add_theme_font_size_override("font_size", 13)
 	_ghost.add_theme_color_override("font_color", Color(0.5, 1.0, 0.6))
 	_ghost.visible = false
 	_ghost.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ghost.z_index = 12
 	add_child(_ghost)
 
 
@@ -157,6 +192,8 @@ func rebuild() -> void:
 	if mgr == null or not is_instance_valid(mgr):
 		return
 
+	_prune_selected()
+
 	# One row per existing player squad (sorted), including newly created empty
 	# draft squads so the user can drag chips or "+ Add unit" into them.
 	var sids: Array = mgr.squads.keys()
@@ -166,7 +203,7 @@ func rebuild() -> void:
 			continue # never expose enemy squads in the player's squad manager
 		var members: Array = []
 		for u in mgr.squads[sid]:
-			if u != null and is_instance_valid(u) and not u.dead:
+			if u != null and is_instance_valid(u) and not u.dead and not u.routed:
 				members.append(u)
 		mgr.squads[int(sid)] = members
 		var row := _make_row(int(sid), members)
@@ -183,16 +220,19 @@ func rebuild() -> void:
 func _make_row(sid: int, members: Array) -> PanelContainer:
 	var panel := PanelContainer.new()
 	panel.name = "SquadRow_%d" % sid
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.08, 0.11, 0.17, 0.95)
 	style.set_content_margin_all(6.0)
 	panel.add_theme_stylebox_override("panel", style)
 
 	var v := VBoxContainer.new()
+	v.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	v.add_theme_constant_override("separation", 4)
 	panel.add_child(v)
 
 	var h := HBoxContainer.new()
+	h.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	h.add_theme_constant_override("separation", 6)
 	v.add_child(h)
 
@@ -240,6 +280,7 @@ func _add_chips_wrapped(parent: Node, units: Array) -> void:
 	for i in units.size():
 		if i % SM_CHIPS_PER_ROW == 0:
 			line = HBoxContainer.new()
+			line.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			line.add_theme_constant_override("separation", 4)
 			parent.add_child(line)
 		line.add_child(_make_chip(units[i]))
@@ -248,16 +289,19 @@ func _add_chips_wrapped(parent: Node, units: Array) -> void:
 func _make_ungrouped_row() -> PanelContainer:
 	var panel := PanelContainer.new()
 	panel.name = "UngroupedRow"
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.10, 0.09, 0.06, 0.95)
 	style.set_content_margin_all(6.0)
 	panel.add_theme_stylebox_override("panel", style)
 
 	var v := VBoxContainer.new()
+	v.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	v.add_theme_constant_override("separation", 4)
 	panel.add_child(v)
 
 	var h := HBoxContainer.new()
+	h.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	h.add_theme_constant_override("separation", 6)
 	v.add_child(h)
 
@@ -277,7 +321,7 @@ func _make_ungrouped_row() -> PanelContainer:
 
 	var loose: Array = []
 	for u in mgr.player_units:
-		if u == null or not is_instance_valid(u) or u.dead \
+		if u == null or not is_instance_valid(u) or u.dead or u.routed \
 				or int(u.squad_id) >= 0:
 			continue
 		loose.append(u)
@@ -302,17 +346,55 @@ func _make_chip(u) -> Button:
 	var chip := Button.new()
 	chip.name = "Chip_%d" % u.get_instance_id()
 	chip.focus_mode = Control.FOCUS_NONE
-	var d: Dictionary = UnitData.get_data(u.type_id)
-	chip.text = "%s (%d%%)" % [str(d["display"]), int(round(100.0 * u.hp / u.max_hp))]
 	chip.add_theme_font_size_override("font_size", 12)
 	chip.set_meta("chip_unit", u)
+	_apply_chip_style(chip, u)
 	chip.gui_input.connect(_on_chip_input.bind(chip, u))
 	return chip
 
 
+func _apply_chip_style(chip: Button, u) -> void:
+	if chip == null or not is_instance_valid(chip) or u == null or not is_instance_valid(u):
+		return
+	var d: Dictionary = UnitData.get_data(u.type_id)
+	var sel: bool = _selected_units.has(u)
+	chip.text = "%s (%d%%)" % [str(d["display"]), int(round(100.0 * u.hp / u.max_hp))]
+	var accent: Color = d["color"]
+	accent.a = 1.0
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = accent.lerp(Color.WHITE, 0.25) if sel else Color(0.14, 0.17, 0.24, 0.92)
+	normal.border_color = Color(1.0, 0.9, 0.35) if sel else Color(0.32, 0.38, 0.5, 0.85)
+	normal.set_border_width_all(2 if sel else 1)
+	normal.set_content_margin_all(4.0)
+	var hover := StyleBoxFlat.new()
+	hover.bg_color = accent.lerp(Color.WHITE, 0.4) if sel else Color(0.22, 0.26, 0.36, 0.95)
+	hover.border_color = Color(1.0, 0.95, 0.55) if sel else Color(0.5, 0.6, 0.78, 0.95)
+	hover.set_border_width_all(2 if sel else 1)
+	hover.set_content_margin_all(4.0)
+	for st in ["normal", "hover", "pressed", "disabled", "focus"]:
+		chip.add_theme_stylebox_override(st, normal if st == "normal" else hover)
+	chip.add_theme_color_override("font_color", Color.WHITE if sel else Color(0.88, 0.9, 0.95))
+
+
+func _refresh_chip_styles() -> void:
+	_prune_selected()
+	for b in find_children("*", "Button", true, false):
+		if b is Button and b.has_meta("chip_unit"):
+			_apply_chip_style(b as Button, b.get_meta("chip_unit"))
+
+
+func _prune_selected() -> void:
+	_selected_units = _selected_units.filter(func(u):
+			return u != null and is_instance_valid(u) and not u.dead and not u.routed)
+
+
 # ---------------------------------------------------------------------------
-# Drag & drop: press a chip to pick it up, release anywhere over a row to drop.
+# Multi-select (Ctrl+click, box select + Ctrl) & drag & drop (single or batch).
 # ---------------------------------------------------------------------------
+
+func _drag_threshold() -> float:
+	return maxf(Settings.getf("ui.drag_click_threshold_px", 8.0), 1.0)
+
 
 func _on_chip_input(event: InputEvent, chip: Button, u) -> void:
 	var mb := event as InputEventMouseButton
@@ -320,62 +402,191 @@ func _on_chip_input(event: InputEvent, chip: Button, u) -> void:
 		return
 	chip.accept_event()
 	mgr.get_viewport().set_input_as_handled()
+	var ctrl := mb.ctrl_pressed or mb.meta_pressed or Input.is_key_pressed(KEY_CTRL)
+	_prune_selected()
+	if ctrl:
+		# Ctrl+click toggles the chip in the multi-selection; if the user drags
+		# past the click threshold while holding Ctrl, transition into box-select.
+		_ctrl_toggle_unit = u
+		_ctrl_toggle_was_selected = _selected_units.has(u)
+		if _ctrl_toggle_was_selected:
+			_selected_units.erase(u)
+		else:
+			_selected_units.append(u)
+		_refresh_chip_styles()
+		_box_pressed = true
+		_box_active = false
+		_box_ctrl = true
+		_box_start = mb.global_position
+		_box_end = mb.global_position
+		return
+
+	if not _selected_units.has(u):
+		_selected_units = [u]
+		_refresh_chip_styles()
 	_dragging = u
-	# Phase 13 fix: while a unit is in the air, every chip/row Button must stop
+	_drag_units = _selected_units.duplicate()
+	if not _drag_units.has(u):
+		_drag_units.append(u)
+	# Phase 13 fix: while units are in the air, every chip/row Button must stop
 	# swallowing mouse events — otherwise releasing over the target row's chips
 	# or its "Disband"/"Add unit" buttons never reaches this control's _gui_input
 	# and the drop silently fails.
 	_set_drag_input(true)
-	_ghost.text = str(chip.text)
+	_ghost.text = str(chip.text) if _drag_units.size() <= 1 \
+			else Loc.t("squad_manager_dragging_multi", [_drag_units.size()])
 	_ghost.position = get_global_mouse_position() + Vector2(12, 12)
 	_ghost.visible = true
 
 
 func _gui_input(event: InputEvent) -> void:
-	if _dragging == null:
+	if _dragging != null:
+		var mm := event as InputEventMouseMotion
+		if mm != null:
+			_ghost.global_position = get_global_mouse_position() + Vector2(12, 12)
+			# Highlight the row currently under the cursor as the drop target.
+			var row = _row_under_mouse()
+			if row != _hover_row:
+				_set_row_hover(_hover_row, false)
+				_hover_row = row
+				_set_row_hover(row, true)
+		elif event is InputEventMouseButton \
+				and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
+			# Drop on release (Phase 13).
+			accept_event()
+			_finish_drag()
 		return
-	var mm := event as InputEventMouseMotion
-	if mm != null:
-		_ghost.global_position = get_global_mouse_position() + Vector2(12, 12)
-		# Highlight the row currently under the cursor as the drop target.
-		var row = _row_under_mouse()
-		if row != _hover_row:
-			_set_row_hover(_hover_row, false)
-			_hover_row = row
-			_set_row_hover(row, true)
-	elif event is InputEventMouseButton \
-			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
-		# Drop on release (Phase 13: previously only a second press completed the
-		# drop, which users read as "the drop silently failed").
+
+	# Empty-area press inside Squad Manager starts box-select (or clears
+	# selection on a plain click without Ctrl).
+	if _add_popup != null and is_instance_valid(_add_popup):
+		return
+	var mb := event as InputEventMouseButton
+	if mb != null and mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
 		accept_event()
-		_finish_drag()
+		_ctrl_toggle_unit = null
+		_box_pressed = true
+		_box_active = false
+		_box_ctrl = mb.ctrl_pressed or mb.meta_pressed or Input.is_key_pressed(KEY_CTRL)
+		_box_start = mb.global_position
+		_box_end = mb.global_position
 
 
-# A drag released outside this overlay's rect (e.g. over the battlefield) never
-# reaches _gui_input; without this fallback _dragging would stay stuck and the
-# chips would keep ignoring mouse input until the next press.
+# Handle drag release & box-select motion/release anywhere in the viewport.
 func _input(event: InputEvent) -> void:
-	if _dragging == null:
+	if _dragging != null:
+		if event is InputEventMouseButton \
+				and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT \
+				and not (event as InputEventMouseButton).pressed:
+			_finish_drag()
 		return
-	if event is InputEventMouseButton \
+	if not _box_pressed:
+		return
+	if event is InputEventMouseMotion:
+		var mm := event as InputEventMouseMotion
+		_box_end = mm.global_position
+		if not _box_active and _box_start.distance_to(_box_end) > _drag_threshold():
+			_box_active = true
+			# If this drag began with Ctrl+press on a chip, undo the immediate
+			# single-chip toggle so box-select operates cleanly on the prior set.
+			if _ctrl_toggle_unit != null:
+				if _ctrl_toggle_was_selected and not _selected_units.has(_ctrl_toggle_unit):
+					_selected_units.append(_ctrl_toggle_unit)
+				elif not _ctrl_toggle_was_selected:
+					_selected_units.erase(_ctrl_toggle_unit)
+				_ctrl_toggle_unit = null
+				_refresh_chip_styles()
+		if _box_active:
+			_set_box_rect(_box_start, _box_end)
+	elif event is InputEventMouseButton \
 			and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT \
 			and not (event as InputEventMouseButton).pressed:
-		# Release anywhere ends the drag. Inside this overlay _gui_input already
-		# completed it; this fallback only matters for releases over the
-		# battlefield, where no GUI control receives the event.
-		_finish_drag()
+		var was_box := _box_active
+		var had_ctrl_chip := _ctrl_toggle_unit != null
+		_box_pressed = false
+		_box_active = false
+		_ctrl_toggle_unit = null
+		_hide_box_rect()
+		if was_box:
+			var rect := Rect2(
+				Vector2(minf(_box_start.x, _box_end.x), minf(_box_start.y, _box_end.y)),
+				(_box_end - _box_start).abs()
+			)
+			apply_box_select(rect, _box_ctrl)
+		elif not had_ctrl_chip and not _box_ctrl:
+			_selected_units.clear()
+			_refresh_chip_styles()
+
+
+func _set_box_rect(a: Vector2, b: Vector2) -> void:
+	if _box_fill == null or _box_border == null:
+		return
+	var p1 := Vector2(minf(a.x, b.x), minf(a.y, b.y))
+	var p2 := Vector2(maxf(a.x, b.x), maxf(a.y, b.y))
+	var pts := PackedVector2Array([
+		p1, Vector2(p2.x, p1.y), p2, Vector2(p1.x, p2.y)])
+	_box_fill.polygon = pts
+	pts.append(pts[0])
+	_box_border.points = pts
+	_box_fill.visible = true
+	_box_border.visible = true
+
+
+func _hide_box_rect() -> void:
+	if _box_fill != null:
+		_box_fill.visible = false
+	if _box_border != null:
+		_box_border.visible = false
+
+
+func apply_box_select(rect: Rect2, ctrl: bool) -> void:
+	var hits: Array = []
+	var clip_rect: Rect2 = _scroll.get_global_rect() if _scroll != null else get_global_rect()
+	for b in find_children("*", "Button", true, false):
+		if not (b is Button) or not b.has_meta("chip_unit"):
+			continue
+		var chip := b as Button
+		if not chip.is_visible_in_tree():
+			continue
+		var crect := chip.get_global_rect()
+		if not crect.intersects(clip_rect) or not crect.intersects(rect):
+			continue
+		var u = chip.get_meta("chip_unit")
+		if u != null and is_instance_valid(u) and not u.dead and not u.routed and not hits.has(u):
+			hits.append(u)
+	if not ctrl:
+		_selected_units = hits
+	else:
+		_prune_selected()
+		if not hits.is_empty():
+			var all_already := true
+			for u in hits:
+				if not _selected_units.has(u):
+					all_already = false
+					break
+			if all_already:
+				for u in hits:
+					_selected_units.erase(u)
+			else:
+				for u in hits:
+					if not _selected_units.has(u):
+						_selected_units.append(u)
+	_refresh_chip_styles()
 
 
 func _finish_drag() -> void:
-	var u = _dragging
+	var units_to_move: Array = _drag_units.duplicate()
+	if units_to_move.is_empty() and _dragging != null:
+		units_to_move.append(_dragging)
 	_dragging = null
+	_drag_units.clear()
 	_ghost.visible = false
 	_set_drag_input(false)
 	_set_row_hover(_hover_row, false)
 	_hover_row = null
 	var drop = _row_under_mouse()
 	if drop != null:
-		_drop_unit(u, int(drop.get_meta("sid", -1)))
+		_drop_units(units_to_move, int(drop.get_meta("sid", -1)))
 
 
 # Toggle every Button inside the rows between STOP and IGNORE (Phase 13).
@@ -423,20 +634,24 @@ func _row_under_mouse():
 
 
 func _drop_unit(u, sid: int) -> void:
-	if u == null or not is_instance_valid(u):
-		return
-	if sid >= 0:
-		if mgr.squads.has(sid):
+	_drop_units([u], sid)
+
+
+func _drop_units(units: Array, sid: int) -> void:
+	var moved := false
+	for u in units:
+		if u == null or not is_instance_valid(u) or u.dead or u.routed:
+			continue
+		if sid >= 0:
 			mgr._squad_assign(sid, u) # pulls the unit out of its old squad too
+			moved = true
 		else:
-			u.squad_id = sid
-			mgr.squads[sid] = [u]
-			mgr.squad_teams[sid] = 0
-	else:
-		if int(u.squad_id) >= 0:
-			mgr._squad_unassign(u) # drop it out into the ungrouped section
-	rebuild()
-	mgr._refresh_pane()
+			if int(u.squad_id) >= 0:
+				mgr._squad_unassign(u) # drop it out into the ungrouped section
+				moved = true
+	if moved:
+		rebuild()
+		mgr._refresh_pane()
 
 
 # ---------------------------------------------------------------------------
@@ -525,7 +740,7 @@ func _filter_add_list() -> void:
 		return
 	var unit_data = UnitData
 	for u in mgr.player_units:
-		if u == null or not is_instance_valid(u) or u.dead:
+		if u == null or not is_instance_valid(u) or u.dead or u.routed:
 			continue
 		if _add_target >= 0 and int(u.squad_id) == _add_target:
 			continue # already in that squad
@@ -549,14 +764,10 @@ func _filter_add_list() -> void:
 
 
 func _on_add_pick(u) -> void:
-	if u == null or not is_instance_valid(u):
+	if u == null or not is_instance_valid(u) or u.dead or u.routed:
 		return
-	if _add_target >= 0 and mgr.squads.has(_add_target):
+	if _add_target >= 0:
 		mgr._squad_assign(_add_target, u)
-	elif _add_target >= 0:
-		u.squad_id = _add_target
-		mgr.squads[_add_target] = [u]
-		mgr.squad_teams[_add_target] = 0
 	else:
 		mgr._squad_unassign(u)
 	rebuild()

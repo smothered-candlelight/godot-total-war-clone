@@ -25,6 +25,9 @@ const OUTLINE_COLOR := Color(0.05, 0.07, 0.12, 0.9)
 const RING_SEGMENTS := 64
 const RING_MAX_BAND := 2.0 # a ring band is drawn at full opacity, so keep it slim
 const ONE_XZ := Vector3(1.0, 0.0, 1.0)
+# Cap simultaneous pooled ground markers so selecting 2,000+ units never spawns
+# 6,000 MeshInstance3D nodes and stalls/crashes rendering.
+const MAX_MARKERS := 160
 
 var _arrow_pool: Array = []
 var _ring_pool: Array = []
@@ -82,16 +85,21 @@ func refresh(units: Array) -> void:
 		return
 	var a := 0
 	var r := 0
-	for u in units:
-		if u == null or not is_instance_valid(u):
+	var total := units.size()
+	var stride := maxi(total / MAX_MARKERS, 1)
+	var idx := 0
+	while idx < total:
+		var u = units[idx]
+		idx += stride
+		if u == null or not is_instance_valid(u) or u.dead or u.routed:
 			continue
 		var pos: Vector3 = u.global_position
 		var target: Vector3 = _order_target(u)
-		if not target.is_zero_approx() and pos.distance_to(target) > 0.8:
+		if a < MAX_MARKERS and not target.is_zero_approx() and pos.distance_to(target) > 0.8:
 			_draw_arrow(a, pos, target, bool(u.attack_target != null
 					and is_instance_valid(u.attack_target)))
 			a += 1
-		if show_range_rings and bool(UnitData.get_data(u.type_id)["ranged"]):
+		if r < MAX_MARKERS and show_range_rings and bool(UnitData.get_data(u.type_id)["ranged"]):
 			var radius := float(UnitData.get_data(u.type_id)["atk_range"])
 			if radius > 0.5:
 				_draw_ring(r, pos, radius)

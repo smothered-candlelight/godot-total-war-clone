@@ -218,8 +218,10 @@ static func stretched_block_offsets(k: int, span_along: float, dir: Vector3,
 	for r in rows:
 		var row_count := mini(cols, k - idx)
 		for c in row_count:
+			# Rank 0 stands right ON the drag line; deeper ranks form BEHIND it
+			# along `+side` (instead of straddling both sides of the drag line).
 			offs.append(dir * ((float(c) - float(row_count - 1) * 0.5) * col_sp)
-					+ side * ((float(r) - float(rows - 1) * 0.5) * row_sp))
+					+ side * (float(r) * row_sp))
 			idx += 1
 	return offs
 
@@ -252,8 +254,9 @@ static func block_offsets_aligned(k: int, cols: int, s: float,
 	for r in rows:
 		var row_count := mini(cols, k - idx)
 		for c in row_count:
+			# Rank 0 stands right ON the drag line; deeper ranks form BEHIND it.
 			offs.append(dir * ((float(c) - float(row_count - 1) * 0.5) * s)
-					+ side * ((float(r) - float(rows - 1) * 0.5) * s))
+					+ side * (float(r) * s))
 			idx += 1
 	return offs
 
@@ -363,7 +366,26 @@ static func line_place_entries(selection: Array, squad_shapes: Dictionary,
 					u.command_move(b, Vector3.ZERO)
 		return
 	var dir := seg.normalized()
-	var side := Vector3(-dir.z, 0.0, dir.x)
+	var base_side := Vector3(-dir.z, 0.0, dir.x)
+	# Determine which side of the dragged line is "behind" the line using the
+	# current centroid of the selected units so all deeper ranks form BEHIND the
+	# drawn front line regardless of drag direction (L->R, R->L, T->B, B->T).
+	var sel_center := Vector3.ZERO
+	var sel_n := 0
+	for e in entries:
+		for u in e["units"]:
+			if u != null and is_instance_valid(u):
+				sel_center += u.global_position
+				sel_n += 1
+	var mid_line := (a + b) * 0.5
+	var side := base_side
+	if sel_n > 0:
+		sel_center /= float(sel_n)
+		var to_units := sel_center - mid_line
+		to_units.y = 0.0
+		var dot_s := to_units.dot(base_side)
+		if absf(dot_s) > 0.5:
+			side = base_side if dot_s > 0.0 else -base_side
 	var s := spacing
 
 	var scored: Array = []
@@ -455,9 +477,7 @@ static func line_place_entries(selection: Array, squad_shapes: Dictionary,
 
 	var a_lat := a.dot(side)
 	var pos_room := int(floor((bound - a_lat) / maxf(s, 0.5)))
-	var neg_room := int(floor((bound + a_lat) / maxf(s, 0.5)))
-	var lat_sign := 1.0 if pos_room >= neg_room else -1.0
-	var max_lat_steps := maxi(pos_room, neg_room)
+	var max_lat_steps := maxi(pos_room, 1)
 
 	var lat_cursor := 0.0
 	for r_idx in rows_plan.size():
@@ -465,14 +485,14 @@ static func line_place_entries(selection: Array, squad_shapes: Dictionary,
 		var max_depth := 1
 		for it in row_items:
 			max_depth = maxi(max_depth, (it["dims"] as Vector2i).y)
-		var band_center := lat_cursor + (float(max_depth - 1) * 0.5 if r_idx > 0 else 0.0)
-		if band_center > float(max_lat_steps) and not row_offs.is_empty():
-			band_center = float(abs(row_offs[mini(r_idx, row_offs.size() - 1)]))
+		var band_front := lat_cursor
+		if band_front > float(max_lat_steps) and not row_offs.is_empty():
+			band_front = float(abs(row_offs[mini(r_idx, row_offs.size() - 1)]))
 		for it in row_items:
 			var e: Dictionary = it["e"]
 			var dims: Vector2i = it["dims"]
 			var c_center := float(int(it["col_start"])) + float(dims.x) * 0.5
-			var anchor := clamp_map_point(a + side * (lat_sign * band_center * s) \
+			var anchor := clamp_map_point(a + side * (band_front * s) \
 					+ dir * (c_center * s), map_half)
 			_place_line_entry(e, anchor, issue, out, squad_shapes, spacing, map_half,
 					dir, side, 0.0, dims.x)

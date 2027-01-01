@@ -125,6 +125,24 @@ check, silently returning *the last enemy scanned* instead of the nearest.
 The grid-vs-brute-force comparison in both `bench_sim.gd` and `test_phase2.gd`
 exists precisely to make this class of bug impossible to hide.
 
+### 3.1 Phase 19–21 scale results (Verlet + RVO2 + GPU Compute SoA at 5,000 units)
+
+Measured via `bench_sim.gd` on the same machine (16-thread CPU + AMD Radeon 780M,
+Godot 4.8 D3D12 `RenderingDevice`):
+
+```
+[bench] SoA Combat Kernel (CPU headless) : 1000u = 0.85 ms | 2500u = 1.77 ms | 5000u = 3.48 ms/step
+[bench] SoA Combat Kernel (GPU D3D12)    : 1000u = 0.22 ms | 2500u = 0.25 ms | 5000u = 0.37 ms/step
+```
+
+- `shaders/sim_combat.glsl` + `scripts/sim_kernel.gd` achieves **0.37 ms/step
+  for 5,000 units** on GPU (~9.4× faster than the CPU SoA fallback), while
+  `scripts/unit_renderer.gd` batches each unit archetype into one
+  `MultiMeshInstance3D` draw call with `Label3D` LOD capping.
+- `scripts/verlet_neighbors.gd` triggers spatial rebuilds only on membership
+  change or when max unit drift exceeds `0.5 × r_skin`, feeding compact CSR
+  neighbor lists directly into `scripts/rvo2_solver.gd`.
+
 ## 4. Planned / possible next steps (MD roadmap for later phases)
 
 - **Verlet-style skip lists with validity checks** instead of fixed-cadence

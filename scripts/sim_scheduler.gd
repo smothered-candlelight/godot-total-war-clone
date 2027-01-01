@@ -14,15 +14,23 @@ extends RefCounted
 # ---------------------------------------------------------------------------
 
 const SimGrid := preload("res://scripts/sim_grid.gd")
+const VerletNeighbors := preload("res://scripts/verlet_neighbors.gd")
+const RVO2Solver := preload("res://scripts/rvo2_solver.gd")
+const RoadNavGraph := preload("res://scripts/road_nav_graph.gd")
 
 var grid_rebuild_interval := 0.15
 var par_interval := 0.5
 var par_min_units := 40
+var traffic_update_interval := 0.6
 
 var sim_grid = null # SimGrid instance
+var verlet := VerletNeighbors.new()
+var road_graph := RoadNavGraph.new()
 var _units_by_id := {} # stable sim_index -> Unit
 var _next_sim_index := 0
 var _grid_timer := 0.0
+var _traffic_timer := 0.0
+var _verlet_frame_skip := 0
 
 var _par_running := false
 var _par_flags: Array = [] # SimFlag refs, one per worker chunk
@@ -57,11 +65,21 @@ func prune() -> void:
 func maintain(delta: float, all_units: Array, battle_over: bool) -> void:
 	if battle_over:
 		return
+	# GROMACS-style Verlet neighbor list: on large battles (>=250 units) the
+	# 4 m Verlet skin safely covers several frames, so syncing every 3rd frame
+	# avoids 2,000-unit per-frame GDScript array passes with zero missed pairs.
+	var n := all_units.size()
+	if n < 250 or (_verlet_frame_skip % 3) == 0:
+		verlet.sync(all_units)
+	_verlet_frame_skip += 1
+	_traffic_timer -= delta
+	if _traffic_timer <= 0.0:
+		_traffic_timer = traffic_update_interval
+		road_graph.update_traffic(all_units)
 	_grid_timer -= delta
 	if _grid_timer <= 0.0 or sim_grid == null:
 		_grid_timer = grid_rebuild_interval
 		rebuild_grid(all_units)
-	var n := all_units.size()
 	if n < par_min_units:
 		return
 	if _par_running:
@@ -84,21 +102,60 @@ func rebuild_grid(all_units: Array) -> void:
 	var p := PackedVector3Array()
 	var t := PackedInt32Array()
 	var ids := PackedInt32Array()
+	var bldg := PackedByteArray()
 	for u in all_units:
 		if u == null or not is_instance_valid(u) or u.dead:
 			continue
 		p.append(u.global_position)
 		t.append(u.team)
 		ids.append(u.sim_index)
+		bldg.append(1 if u.is_building else 0)
 	if sim_grid == null:
 		sim_grid = SimGrid.new()
-	sim_grid.build(p, t, ids)
+	sim_grid.build(p, t, ids, bldg)
+	verlet.sync(all_units)
 
 
-# Local O(k) nearby living units from the spatial grid across ALL armies and buildings.
+func build_road_graph(gw) -> void:
+	road_graph.build_from_world(gw)
+
+
+func find_nav_path(from_pos: Vector3, to_pos: Vector3) -> PackedVector3Array:
+	return road_graph.find_path(from_pos, to_pos)
+
+
+func rvo2_velocity(u, pref_vel: Vector2, max_speed: float, goal_dist: float = 999.0,
+		exclude_sim_id: int = -1, extra_obstacles: Array = []) -> Vector2:
+	if u == null or u.sim_index < 0 or verlet.count == 0:
+		return pref_vel.limit_length(max_speed)
+	var live_pos := Vector2(u.global_position.x, u.global_position.z)
+	return RVO2Solver.compute_velocity(verlet, u.sim_index, live_pos, pref_vel,
+			max_speed, goal_dist, exclude_sim_id, extra_obstacles)
+
+
+# Local O(k) nearby living units from Verlet neighbor list (or spatial grid fallback).
 func grid_nearby_units(u) -> Array:
 	var out: Array = []
-	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
+	if u == null or u.sim_index < 0:
+		return out
+	# Fast path: reuse pre-computed Verlet CSR neighbor slice (zero cell-hash lookups).
+	if verlet != null and verlet.count > 0:
+		var slot: int = verlet.slot_for(u.sim_index)
+		if slot >= 0:
+			var r := float(u.sep_query_radius())
+			var r2 := r * r
+			var ux: float = u.global_position.x
+			var uz: float = u.global_position.z
+			for idx in range(verlet.offsets[slot], verlet.offsets[slot + 1]):
+				var j: int = verlet.neighbors[idx]
+				var dx: float = verlet.pos_x[j] - ux
+				var dz: float = verlet.pos_z[j] - uz
+				if dx * dx + dz * dz <= r2:
+					var other = unit_by_sim_index(verlet.ids[j])
+					if other != null and other != u and not other.dead:
+						out.append(other)
+			return out
+	if sim_grid == null or sim_grid.count == 0:
 		return out
 	for id in sim_grid.nearby(u.global_position, u.sep_query_radius()):
 		if id == u.sim_index:
@@ -131,11 +188,14 @@ func scan_nearest_for(u, chase_range: float, all_units: Array):
 				return t
 	if sim_grid != null and sim_grid.count > 0 and u.sim_index >= 0:
 		var id: int = sim_grid.nearest_enemy(u.global_position, u.team, chase_range)
-		var t = unit_by_sim_index(id) if id >= 0 else null
+		if id < 0:
+			return null # grid already excluded buildings; avoid O(N) brute-force stall
+		var t = unit_by_sim_index(id)
 		if t != null and not t.dead and t != u and not t.is_building \
 				and _is_hostile(u.team, t.team):
 			return t
-	# Grid cold or nearest hit was a building/ally: brute-force fallback.
+		return null
+	# Grid cold (not built yet): brute-force fallback.
 	var best = null
 	var best_d := chase_range
 	for o in all_units:

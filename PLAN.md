@@ -583,6 +583,123 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   instead of spinning toward nearby targets.
 - Self-test suite expanded to **291 checks** (289 on alternate maps).
 
+## Phase 17 (shipped): routed unit detachment, Unit Stats Inspector, Squad Manager multi-select & right-pane box select
+
+- **Melee stand-off collision relief (`scripts/unit.gd`)**: added directional
+  AABB contact calculation (`_melee_stand_off()`) so melee attackers halt right
+  outside the separation boundary instead of overlapping `sep_ext` and
+  vibrating in combat (interim relief ahead of Phase 19's RVO2 overhaul).
+- **Routed unit detachment & unselectability (`scripts/unit.gd`,
+  `scripts/battle_manager.gd`, `scripts/order_markers.gd`, `scripts/battle_hud.gd`)**:
+  breaking morale immediately detaches a unit from its squad and all hot-key
+  groups, cancels active orders, deselects it, hides its order arrows, blocks
+  all selection/squad assignment while routed, and tags its row `[ROUTED]` in
+  the right-hand pane.
+- **Unified right-click context menu & Unit Stats Inspector
+  (`scripts/unit_stats_panel.gd`, `scripts/battle_manager.gd`)**: right-clicking
+  either a squad row OR a non-squad unit row now offers **Open Squad Manager…**
+  and **Unit Stats…** (keeping quick join/leave/new-squad shortcuts on unit
+  rows). The Unit Stats Inspector displays live HP/Morale bars, full combat
+  attributes, matchup bonuses, abilities/buffs, and—when the unit belongs to a
+  squad—a clickable squad-member roster row to switch between individual
+  squadmates directly.
+- **Squad Manager multi-select & batch drag (`scripts/squad_manager.gd`)**:
+  added `Ctrl+click` chip toggling, click-and-drag box selection (with `Ctrl`
+  add/toggle support), and batch drag-and-drop so dragging any selected chip
+  moves the entire multi-selection into the target squad/Unassigned row. Also
+  fixed a pre-existing `_drop_unit` / `_on_add_pick` bug that could leave a
+  moved unit duplicated in its old squad.
+- **Battle right-pane box-select with Ctrl (`scripts/battle_hud.gd`,
+  `scripts/battle_manager.gd`)**: click-and-drag inside the right-hand unit
+  pane draws a selection rectangle over visible unit/squad rows with `Ctrl`
+  add/toggle support.
+- Self-test suite expanded to **315 checks** (313 on alternate maps), all
+  passing with zero errors.
+
+## Phase 18 (shipped): deployment phase, map-size army caps & battle-ending rules
+
+- **Map-size scaling & dynamic total army cap (`scripts/game_setup.gd`,
+  `scripts/game_world.gd`, `menu/main_menu.gd`)**: removed the hardcoded 24/type
+  `SpinBox` cap; added 5 map-size tiers (*Small 0.75×* up to *Epic 4×*, scaling
+  `map_half`, `spawn_x`, roads, hills, patches, and buildings) and enforced a
+  map-size-scaled total army cap per team (60 → 5,000 units) with multi-rank
+  spawning in `BattleManager._spawn_armies()`.
+- **Pre-battle deployment phase (`scripts/battle_manager.gd`,
+  `scripts/battle_hud.gd`)**: battles start in `BattlePhase.DEPLOYMENT` with a
+  translucent friendly deployment zone overlay, frozen sim/AI, instant clamped
+  repositioning & formations/Squad Manager, and a prominent **Start Battle**
+  button (bypassed under automated `TW_SELFTEST`/`TW_AUTOSTART` hooks).
+- **Battle-ending adjustments & retreating (`scripts/battle_manager.gd`,
+  `scripts/battle_hud.gd`, `scripts/unit.gd`)**:
+  - **Retreat (`K` / HUD button)** and routed units can flee off the map edge
+    and are tracked in `escaped_survivors[team]` (counted as survivors in the
+    end summary).
+  - **Concede** HUD button with confirmation dialog ends the battle early in
+    defeat while preserving living + retreated survivors.
+  - **Claim Victory vs. buildings**: defeating all enemy fighters while
+    buildings remain enters `VICTORY_PENDING` with a non-blocking **Claim
+    Victory** button; forced victory triggers only once all enemy fighters AND
+    all buildings are destroyed.
+  - **Time-of-Day / Nightfall timer**: configurable duration presets in the
+    setup menu & `data/settings.json` (10 / 12 / 15 / 20 min / Unlimited), HUD
+    afternoon-to-dusk clock, `DirectionalLight3D` sunset progression, and
+    nightfall battle conclusion.
+
+## Phase 19 (shipped): Verlet neighbor lists, RVO2 collision avoidance & traffic road graph
+
+- **GROMACS-style Verlet neighbor lists (`scripts/verlet_neighbors.gd`)**:
+  uniform spatial grid + compact CSR neighbor lists within `r_cutoff + r_skin`
+  that rebuild only on membership change or when max displacement exceeds
+  `0.5 × r_skin`, skipping redundant rebuilds during lulls.
+- **2D RVO2 / ORCA collision avoidance (`scripts/rvo2_solver.gd`)**:
+  velocity-space half-plane linear program over Verlet neighbors (reciprocal
+  avoidance for moving peers, full mover responsibility + symmetry breaking
+  around static buildings/parked units, plus live-position teleport guard and
+  duel-ring soft obstacle hooks).
+- **Traffic-aware coarse road graph (`scripts/road_nav_graph.gd`)**: builds
+  coarse terrain + road polyline/bridge nodes from `GameWorld`, updates live
+  node congestion periodically, and runs macro A\* routing around traffic jams
+  to feed local waypoints into RVO2.
+
+## Phase 20 (shipped): Brawlhalla-style action frames, 16 MBTI personalities, stronger morale & duels
+
+- **Single-action frame combat (`scripts/combat_actions.gd`, `scripts/unit.gd`)**:
+  units commit to one action at a time (`LIGHT_ATTACK`, `HEAVY_ATTACK`,
+  `RANGED_SHOT`, `DODGE`, `BLOCK`, `PARRY`, `STAGGERED`) with explicit
+  `startup`/`active`/`recovery` durations scaled by `atk_rate` (Dexterity).
+  Dodging exits recovery faster than heavy/light attacks (opening punish
+  windows); active `PARRY` negates melee hits and inflicts `STAGGERED` hitstun;
+  recovering/staggered units cannot passively dodge/parry.
+- **16 Personalities (`data/personalities.json`, `scripts/personalities.gd`)**:
+  16 MBTI-keyed profiles driving action probabilities, duel decisions, tactical
+  retreat thresholds, and morale resilience, with a `battle.personality_labels`
+  toggle (`"mbti"` default vs `"tactical"` archetype names), displayed live in
+  `UnitStatsPanel`.
+- **Stronger morale (`scripts/morale_system.gd`)**: non-linear army casualty
+  shock calibrated to break average/low-morale armies at 10–20% casualties,
+  plus local ally death/rout contagion, outnumbered pressure, and duel morale
+  swings.
+- **Individual duels (`scripts/duel_manager.gd`)**: personality-driven
+  challenge/accept/refuse, golden duel ring + RVO2 non-interference exclusion
+  zone (with `can_interfere_in_duel()` hook reserved for future unit
+  relationships), death / morale-break / tactical-retreat endings, and strong
+  AoE + army morale impact.
+
+## Phase 21 (shipped): 5,000+ unit SoA kernel, GPU compute shaders & MultiMesh rendering
+
+- **GLSL Compute Shader + Unified SoA Kernel (`shaders/sim_combat.glsl`,
+  `scripts/sim_kernel.gd`)**: std430 2-pass race-free GLSL 450 compute shader
+  running action-frame combat, 16-personality selection, dodge/parry/block,
+  armor/AP, and morale erosion via Godot `RenderingDevice`, with an automatic
+  CPU SoA fallback for headless CI. Measured **0.37 ms/step for 5,000 units**
+  on AMD Radeon 780M (`d3d12`) vs **3.48 ms/step** on CPU SoA (`bench_sim.gd`).
+- **Instanced unit rendering (`scripts/unit_renderer.gd`)**: batches each unit
+  archetype into a single `MultiMeshInstance3D` draw call (plus instanced
+  selection rings) and caps floating `Label3D` visibility to `MAX_LOD_LABELS`
+  for large battles.
+- Self-test suite expanded to **359 checks** on the default map (**357** on
+  each alternate map), all passing with zero errors.
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

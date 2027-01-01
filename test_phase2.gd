@@ -558,6 +558,22 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 16: Launcher UI, external mods & load-order JSON --------------
 	await _run_phase16_launcher_tests(mgr)
 
+	# --- Phase 17: Routed detachment, Unit Stats, Squad Manager multi-select,
+	#               and right-pane box-select with Ctrl -----------------------
+	await _run_phase17_tests(mgr, cam)
+
+	# --- Phase 18: Map scaling, Deployment phase, Retreat/Concede/Victory/Nightfall
+	await _run_phase18_tests(mgr, cam)
+
+	# --- Phase 19: Verlet neighbor lists, RVO2 avoidance & traffic road graph
+	await _run_phase19_tests(mgr, cam)
+
+	# --- Phase 20: Single-action frames, 16 MBTI personalities, morale & duels
+	await _run_phase20_tests(mgr, cam)
+
+	# --- Phase 21: 5,000+ unit SoA kernel, compute shader & MultiMesh renderer
+	await _run_phase21_tests(mgr, cam)
+
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
 	mgr._select_all()
@@ -686,7 +702,15 @@ func _run_phase8_feature_tests(mgr, cam) -> void:
 	if shooter != null and foe != null:
 		shooter.global_position = foe.global_position + Vector3(5.0, 0.0, 0.0)
 		shooter.ammo_left = 1
+		shooter.routed = false
+		shooter.morale = 100.0
 		shooter._attack_cd = 0.0
+		shooter.combat_action = 0
+		shooter.combat_phase = 0
+		shooter.combat_phase_timer = 0.0
+		foe.duel_partner = null
+		foe.combat_action = 0
+		foe.combat_phase = 0
 		# Pin the target explicitly: the spatial grid may be one rebuild stale
 		# after the teleport below, and a stale grid query would randomly miss
 		# the foe (the grid-vs-brute-force test covers acquisition separately).
@@ -933,15 +957,18 @@ func _run_phase9_tests(mgr, cam) -> void:
 			srow.pressed.emit()
 			check("squad row click selects all members",
 					mgr.selection.size() == 2 and mgr.selection.has(r1) and mgr.selection.has(r2))
-			# RMB on the squad row opens the full-screen squad manager (Phase 11
-			# replaced the long per-unit membership popup with drag & drop).
+			# RMB on the squad row opens the context menu (Squad Manager / Unit Stats).
 			var ev := InputEventMouseButton.new()
 			ev.button_index = MOUSE_BUTTON_RIGHT
 			ev.pressed = true
 			ev.global_position = srow.global_position + Vector2(5.0, 5.0)
 			srow.gui_input.emit(ev)
+			var sq_pop = mgr._popup_menu
+			check("RMB on a squad row opens the squad context menu",
+					sq_pop != null and is_instance_valid(sq_pop) and sq_pop.name == "SquadRowMenu")
+			mgr._on_squad_context_item(sid, mgr.UNIT_MENU_OPEN_SQUAD_MGR_ID)
 			var sm = mgr._squad_manager
-			check("RMB on a squad row opens the squad manager",
+			check("Squad Manager opens from the squad row context menu",
 					sm != null and is_instance_valid(sm))
 			if sm != null and is_instance_valid(sm):
 				# Drag r2 out of the squad by dropping it on the ungrouped row.
@@ -979,7 +1006,7 @@ func _run_phase10_tests(mgr, cam) -> void:
 	# --- Halt command -------------------------------------------------------
 	var alive_p: Array = []
 	for u in mgr.player_units:
-		if is_instance_valid(u) and not u.dead:
+		if is_instance_valid(u) and not u.dead and not u.routed:
 			alive_p.append(u)
 	var hu = alive_p[0]
 	hu.command_move(hu.global_position + Vector3(10.0, 0.0, 10.0), Vector3.ZERO)
@@ -1312,7 +1339,7 @@ func _run_phase11_tests(mgr, cam) -> void:
 			if sb != null and ulist != null:
 				var total := 0
 				for u in mgr.player_units:
-					if is_instance_valid(u) and not u.dead \
+					if is_instance_valid(u) and not u.dead and not u.routed \
 							and int(u.squad_id) != sid11:
 						total += 1
 				check("popup lists every unit not in the squad",
@@ -1701,6 +1728,7 @@ func _run_phase13_tests(mgr, cam) -> void:
 		mgr._end_panel.queue_free()
 	mgr._end_panel = null
 	mgr.battle_over = false
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
 	mgr._status_label.text = ""
 
 
@@ -2410,6 +2438,730 @@ func _run_phase16_launcher_tests(mgr) -> void:
 	p16_mover._die()
 	p16_blocker._die()
 	p16_cav._die()
+
+
+func _run_phase17_tests(mgr, _cam) -> void:
+	# --- 1. Melee stand-off relief: stops outside AABB overlap inside range ---
+	var m_att = mgr._spawn_unit("sword", 0, Vector3(-20.0, 0.0, -54.0))
+	var m_def = mgr._spawn_unit("sword", 1, Vector3(-16.0, 0.0, -54.0))
+	var atk_r := float(UnitDataRef.get_data("sword")["atk_range"])
+	var stand_off: float = m_att._melee_stand_off(m_def, atk_r)
+	check("melee stand-off stays outside AABB separation boundary and inside weapon range",
+			stand_off >= m_att.sep_ext.x + m_def.sep_ext.x and stand_off <= atk_r + 0.5)
+	m_att._die()
+	m_def._die()
+
+	# --- 2. Routed unit detachment & unselectability -------------------------
+	var r_a = mgr._spawn_unit("sword", 0, Vector3(-30.0, 0.0, 52.0))
+	var r_b = mgr._spawn_unit("sword", 0, Vector3(-27.0, 0.0, 52.0))
+	var r_sid: int = mgr._create_squad([r_a, r_b], 0)
+	mgr._clear_selection()
+	mgr.selection = [r_a, r_b]
+	r_a.set_selected(true)
+	r_b.set_selected(true)
+	mgr._assign_group(2)
+	r_a.command_move(Vector3(20.0, 0.0, 52.0), Vector3.ZERO)
+	# Drive r_a's morale below MORALE_ROUT via wound.
+	r_a.morale = 20.0
+	r_a.take_damage(1.0)
+	check("breaking morale routes unit and detaches it from squad and groups",
+			r_a.routed and int(r_a.squad_id) == -1
+			and not (mgr.squads.get(r_sid, []) as Array).has(r_a)
+			and not (mgr.unit_groups.get(2, []) as Array).has(r_a))
+	check("routed unit is deselected and its active move order is cleared",
+			not r_a.selected and not mgr.selection.has(r_a) and not r_a.has_move_order)
+	# Attempt to select the routed unit through all selection paths.
+	mgr._select_all()
+	var in_select_all: bool = mgr.selection.has(r_a)
+	mgr._clear_selection()
+	mgr._on_pane_row(r_a)
+	var in_pane_click: bool = mgr.selection.has(r_a)
+	check("routed unit cannot be selected by Tab or right-pane click",
+			not in_select_all and not in_pane_click)
+	mgr._refresh_pane()
+	var r_row := _find_row(mgr, r_a)
+	check("routed unit row displays [ROUTED] tag in right pane",
+			r_row != null and str(r_row.text).contains("[ROUTED]"))
+	mgr._disband_squad(r_sid)
+	mgr.unit_groups.erase(2)
+	r_a._die()
+	r_b._die()
+
+	# --- 3. Right-click on non-squad unit offers Squad Manager & Unit Stats ---
+	var was_paused_17: bool = mgr.battle_paused
+	mgr.battle_paused = true
+	var u_solo = mgr._spawn_unit("archer", 0, Vector3(-18.0, 0.0, 56.0))
+	var u_sq1 = mgr._spawn_unit("spear", 0, Vector3(-14.0, 0.0, 56.0))
+	var u_sq2 = mgr._spawn_unit("cavalry", 0, Vector3(-10.0, 0.0, 56.0))
+	var u_sq3 = mgr._spawn_unit("axemen", 0, Vector3(-6.0, 0.0, 56.0))
+	var sq17: int = mgr._create_squad([u_sq1, u_sq2, u_sq3], 0)
+	mgr._refresh_pane()
+	await get_tree().process_frame
+	var solo_row := _find_row(mgr, u_solo)
+	check("non-squad unit has a right-pane row", solo_row != null)
+	if solo_row != null:
+		var rmb := InputEventMouseButton.new()
+		rmb.button_index = MOUSE_BUTTON_RIGHT
+		rmb.pressed = true
+		rmb.global_position = solo_row.global_position + Vector2(4.0, 4.0)
+		solo_row.gui_input.emit(rmb)
+		var pop: PopupMenu = mgr._popup_menu
+		check("RMB on non-squad unit shows Squad Manager and Unit Stats options",
+				pop != null and is_instance_valid(pop)
+				and pop.get_item_index(mgr.UNIT_MENU_OPEN_SQUAD_MGR_ID) >= 0
+				and pop.get_item_index(mgr.UNIT_MENU_UNIT_STATS_ID) >= 0)
+		# Open Squad Manager from the non-squad unit menu.
+		mgr._on_unit_menu_item(u_solo, mgr.UNIT_MENU_OPEN_SQUAD_MGR_ID)
+		check("Squad Manager opens from a non-squad unit context menu",
+				mgr._squad_manager != null and is_instance_valid(mgr._squad_manager))
+		mgr._close_squad_manager()
+		await get_tree().process_frame
+
+		# Open Unit Stats Inspector for the solo unit.
+		mgr._on_unit_menu_item(u_solo, mgr.UNIT_MENU_UNIT_STATS_ID)
+		await get_tree().process_frame
+		var sp = mgr._stats_panel
+		check("Unit Stats panel opens for a non-squad unit",
+				sp != null and is_instance_valid(sp) and sp.unit == u_solo
+				and sp.find_child("UnassignedBadge", true, false) != null)
+		# Open Unit Stats for a squad member -> squad switcher row appears!
+		mgr._open_unit_stats(u_sq1)
+		await get_tree().process_frame
+		sp = mgr._stats_panel
+		var roster = sp.find_child("SquadRosterBox", true, false) if sp != null else null
+		var btn_sq2 = sp.find_child("StatsSquadBtn_%d" % u_sq2.get_instance_id(), true, false) if sp != null else null
+		check("Unit Stats shows clickable squad roster row for squad members",
+				roster != null and btn_sq2 != null)
+		if btn_sq2 != null:
+			(btn_sq2 as Button).pressed.emit()
+			check("clicking a squadmate in Unit Stats switches the inspected unit",
+					sp.unit == u_sq2)
+		# Esc closes Unit Stats panel.
+		mgr._handle_key(_key(KEY_ESCAPE))
+		await get_tree().process_frame
+		check("Esc closes the Unit Stats panel", mgr._stats_panel == null)
+
+	# --- 4. Squad Manager: Ctrl+click, box-select + Ctrl, and multi-unit drag -
+	var sq_dest: int = mgr._create_empty_squad(0)
+	mgr._open_squad_manager()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var sm17 = mgr._squad_manager
+	check("Squad Manager opens for Phase 17 multi-select tests", sm17 != null)
+	if sm17 != null:
+		var chip_1: Button = sm17.find_child("Chip_%d" % u_sq1.get_instance_id(), true, false)
+		var chip_2: Button = sm17.find_child("Chip_%d" % u_sq2.get_instance_id(), true, false)
+		var chip_3: Button = sm17.find_child("Chip_%d" % u_sq3.get_instance_id(), true, false)
+		check("squad chips present in Squad Manager",
+				chip_1 != null and chip_2 != null and chip_3 != null)
+		if chip_1 != null and chip_2 != null and chip_3 != null:
+			# Ctrl+click selects two chips into _selected_units.
+			var c_ev := _mouse(MOUSE_BUTTON_LEFT, true, chip_1.global_position + Vector2(4, 4))
+			c_ev.ctrl_pressed = true
+			sm17._on_chip_input(c_ev, chip_1, u_sq1)
+			sm17._box_pressed = false
+			var c_ev2 := _mouse(MOUSE_BUTTON_LEFT, true, chip_2.global_position + Vector2(4, 4))
+			c_ev2.ctrl_pressed = true
+			sm17._on_chip_input(c_ev2, chip_2, u_sq2)
+			sm17._box_pressed = false
+			check("Ctrl+click multi-selects chips in Squad Manager",
+					sm17._selected_units.size() == 2
+					and sm17._selected_units.has(u_sq1) and sm17._selected_units.has(u_sq2))
+			# Box-select with Ctrl adds chip_3 without dropping chip_1/chip_2.
+			var r_c3: Rect2 = chip_3.get_global_rect().grow(2.0)
+			sm17.apply_box_select(r_c3, true)
+			check("Ctrl+box-select adds chips to Squad Manager selection",
+					sm17._selected_units.size() == 3 and sm17._selected_units.has(u_sq3))
+			# Plain box-select (no Ctrl) replaces selection with chip_1 + chip_2.
+			var r_12: Rect2 = chip_1.get_global_rect().merge(chip_2.get_global_rect())
+			sm17.apply_box_select(r_12, false)
+			check("plain box-select in Squad Manager replaces selection",
+					sm17._selected_units.size() == 2
+					and sm17._selected_units.has(u_sq1) and sm17._selected_units.has(u_sq2)
+					and not sm17._selected_units.has(u_sq3))
+			# Dragging one selected chip drags ALL selected chips together to sq_dest!
+			var drag_press := _mouse(MOUSE_BUTTON_LEFT, true, chip_1.global_position + Vector2(4, 4))
+			sm17._on_chip_input(drag_press, chip_1, u_sq1)
+			check("dragging a selected chip grabs all selected chips as a batch",
+					sm17._drag_units.size() == 2)
+			var dummy_row := PanelContainer.new()
+			dummy_row.set_meta("sid", sq_dest)
+			dummy_row.set_anchors_preset(Control.PRESET_FULL_RECT)
+			sm17.add_child(dummy_row)
+			sm17._row_rows.insert(0, dummy_row)
+			await get_tree().process_frame
+			sm17._gui_input(_mouse(MOUSE_BUTTON_LEFT, false, Vector2.ZERO))
+			await get_tree().process_frame
+			check("dropping a multi-selection moves every selected unit into the target squad",
+					int(u_sq1.squad_id) == sq_dest and int(u_sq2.squad_id) == sq_dest
+					and int(u_sq3.squad_id) == sq17)
+		sm17.close_self()
+		await get_tree().process_frame
+
+	# --- 5. Battle Scene Right Pane: box-select with Ctrl support ------------
+	mgr._clear_selection()
+	mgr._refresh_pane()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var srow_dest := _find_squad_row(mgr, sq_dest)
+	var srow_sq17 := _find_squad_row(mgr, sq17)
+	check("both squad rows visible in right pane for box-select test",
+			srow_dest != null and srow_sq17 != null)
+	if srow_dest != null and srow_sq17 != null:
+		# Plain box-select over srow_dest selects u_sq1 & u_sq2.
+		mgr._apply_pane_box_select(srow_dest.get_global_rect(), false)
+		check("right-pane box-select selects rows inside the drag box",
+				mgr.selection.size() == 2
+				and mgr.selection.has(u_sq1) and mgr.selection.has(u_sq2))
+		# Ctrl+box-select over srow_sq17 adds u_sq3 while keeping u_sq1 & u_sq2.
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var srow_sq17_b := _find_squad_row(mgr, sq17)
+		mgr._apply_pane_box_select(srow_sq17_b.get_global_rect(), true)
+		check("Ctrl+box-select in right pane adds to existing selection",
+				mgr.selection.size() == 3 and mgr.selection.has(u_sq3))
+		# Ctrl+box-select again over srow_sq17 toggles u_sq3 back off.
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var srow_sq17_c := _find_squad_row(mgr, sq17)
+		mgr._apply_pane_box_select(srow_sq17_c.get_global_rect(), true)
+		check("Ctrl+box-select on already-selected rows toggles them off",
+				mgr.selection.size() == 2 and not mgr.selection.has(u_sq3))
+		# Pressing on the right-pane scrollbar must NOT arm box-select.
+		var vsb: VScrollBar = mgr.hud.pane_scroll.get_v_scroll_bar()
+		var srect_p: Rect2 = mgr.hud.pane_scroll.get_global_rect()
+		var sb_pos := Vector2(srect_p.end.x - 4.0, srect_p.position.y + 40.0)
+		if vsb != null and vsb.visible:
+			sb_pos = vsb.get_global_rect().get_center()
+		mgr._pane_box_pressed = false
+		mgr._handle_pane_box_button(_mouse(MOUSE_BUTTON_LEFT, true, sb_pos))
+		check("clicking the right-pane scrollbar does not trigger box-select",
+				not mgr._pane_box_pressed or (vsb != null and not vsb.visible))
+		mgr._pane_box_pressed = false
+
+	# Cleanup Phase 17 test units & squads.
+	mgr._clear_selection()
+	mgr._disband_squad(sq17)
+	mgr._disband_squad(sq_dest)
+	for u in [u_solo, u_sq1, u_sq2, u_sq3]:
+		u._die()
+	mgr.battle_paused = was_paused_17
+	mgr._refresh_pane()
+
+
+func _run_phase18_tests(mgr, _cam) -> void:
+	var was_paused_18: bool = mgr.battle_paused
+	mgr.battle_paused = true
+
+	# --- 1. Map size scaling & dynamic total army unit cap (no 24/type limit) -
+	var gs = get_node_or_null("/root/GameSetup")
+	check("GameSetup scales army unit cap by map size up to 5000+",
+			gs != null
+			and gs.army_unit_cap("small") < gs.army_unit_cap("standard")
+			and gs.army_unit_cap("standard") < gs.army_unit_cap("large")
+			and gs.army_unit_cap("epic") >= 5000)
+	var mscene: PackedScene = load("res://menu/main_menu.tscn") as PackedScene
+	if mscene != null:
+		var old_size_id: String = str(gs.map_size_id)
+		gs.map_size_id = "large"
+		var mm := mscene.instantiate()
+		mm._build_ui()
+		var cap_large: int = gs.army_unit_cap("large")
+		var first_tid: String = str(mm._all_types[0])
+		var sp0: SpinBox = mm._comp_counts[0][first_tid]
+		check("main menu SpinBox allows >24 units per type and scales to map cap",
+				int(sp0.max_value) == cap_large and int(sp0.max_value) > 24)
+		# Setting a single type above remaining budget clamps total to cap.
+		sp0.value = cap_large
+		mm._enforce_team_cap(0, first_tid)
+		var sum_t0 := 0
+		for tid in mm._all_types:
+			if (mm._comp_boxes[0][tid] as CheckBox).button_pressed:
+				sum_t0 += int((mm._comp_counts[0][tid] as SpinBox).value)
+		check("main menu enforces map-size-scaled total army unit limit",
+				sum_t0 <= cap_large)
+		mm.free()
+		gs.map_size_id = old_size_id
+
+	# GameWorld scales map_half and spawn_x when map_size_scale != 1.0.
+	var gw = get_node_or_null("/root/GameWorld")
+	var orig_map := str(gw.map_path)
+	var orig_half := float(gw.map_half)
+	gw.reload_map(orig_map, 1.5)
+	check("GameWorld scales map_half proportionally with map_size_scale",
+			absf(float(gw.map_half) - orig_half * 1.5) < 1.0)
+	gw.reload_map(orig_map, 1.0)
+
+	# --- 2. Pre-battle Deployment Phase --------------------------------------
+	var dep_u = mgr._spawn_unit("sword", 0, Vector3(-45.0, 0.0, 10.0))
+	mgr.enter_deployment_phase()
+	check("deployment phase freezes simulation and shows Start Battle button",
+			mgr.battle_phase == mgr.BattlePhase.DEPLOYMENT
+			and mgr.get_sim_scale() == 0.0
+			and mgr.hud.start_battle_btn.visible
+			and mgr._deploy_overlay != null and mgr._deploy_overlay.visible)
+	mgr._clear_selection()
+	mgr.selection.append(dep_u)
+	dep_u.set_selected(true)
+	# Order unit past the deployment zone (deep into enemy territory): must snap
+	# immediately and clamp inside the friendly deployment zone!
+	mgr._issue_orders_to(Vector3(60.0, 0.0, 12.0))
+	var zr: Rect2 = mgr.deployment_zone_rect()
+	check("deployment move clamps and snaps unit inside friendly deployment zone",
+			dep_u.global_position.x <= zr.end.x + 0.01
+			and dep_u.global_position.x >= zr.position.x - 0.01
+			and not dep_u.has_move_order)
+	mgr.start_battle()
+	check("start_battle transitions to ACTIVE and hides deployment overlay",
+			mgr.battle_phase == mgr.BattlePhase.ACTIVE
+			and not mgr.hud.start_battle_btn.visible
+			and not mgr._deploy_overlay.visible)
+	dep_u._die()
+
+	# --- 3. Retreat order & off-map escape counted as survivors --------------
+	mgr.battle_paused = false
+	var esc_before := int(mgr.escaped_survivors.get(0, 0))
+	var ret_u = mgr._spawn_unit("cavalry", 0, Vector3(-GameWorld.map_half + 3.0, 0.0, 0.0))
+	mgr._clear_selection()
+	mgr.selection.append(ret_u)
+	ret_u.set_selected(true)
+	mgr._retreat_selected()
+	check("retreat command puts selected unit into retreating state", ret_u.retreating)
+	for i in 30:
+		if not is_instance_valid(ret_u) or ret_u.escaped:
+			break
+		ret_u._process(0.1)
+	check("retreating unit exits map edge and counts as survivor",
+			int(mgr.escaped_survivors.get(0, 0)) == esc_before + 1)
+
+	# Routed unit near map edge also flees off-map and counts as survivor.
+	var esc_before2 := int(mgr.escaped_survivors.get(0, 0))
+	var flee_u = mgr._spawn_unit("cavalry", 0, Vector3(-GameWorld.map_half + 3.0, 0.0, 8.0))
+	flee_u.morale = 10.0
+	flee_u.routed = true
+	for i in 30:
+		if not is_instance_valid(flee_u) or flee_u.escaped:
+			break
+		flee_u._process(0.1)
+	check("routed unit flees off map edge and counts as survivor",
+			int(mgr.escaped_survivors.get(0, 0)) == esc_before2 + 1)
+	mgr.battle_paused = true
+
+	# --- 4. Battle ending conditions: Claim Victory vs Buildings, Concede, Nightfall
+	var saved_enemies: Array = mgr.enemy_units.duplicate()
+	var saved_bldgs: Array = mgr._building_refs.duplicate()
+	var tmp_bldg = load("res://scripts/building.gd").new()
+	mgr.add_child(tmp_bldg)
+	tmp_bldg.setup("building", 2)
+	mgr.enemy_units = [tmp_bldg]
+	mgr._building_refs = [tmp_bldg]
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
+	mgr.battle_over = false
+	mgr._check_victory()
+	check("all enemy fighters dead with building standing enters VICTORY_PENDING (no forced end)",
+			mgr.battle_phase == mgr.BattlePhase.VICTORY_PENDING
+			and not mgr.battle_over and mgr.hud.claim_victory_btn.visible)
+	mgr.claim_victory()
+	check("Claim Victory ends the battle immediately",
+			mgr.battle_over and mgr.battle_phase == mgr.BattlePhase.ENDED)
+	if mgr._end_panel != null and is_instance_valid(mgr._end_panel):
+		mgr._end_panel.queue_free()
+	mgr._end_panel = null
+
+	# Force-end once all buildings are ALSO destroyed.
+	tmp_bldg.dead = true
+	mgr.battle_over = false
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
+	mgr._check_victory()
+	check("all enemy fighters AND all buildings destroyed forcefully ends battle",
+			mgr.battle_over and mgr.battle_phase == mgr.BattlePhase.ENDED)
+	if mgr._end_panel != null and is_instance_valid(mgr._end_panel):
+		mgr._end_panel.queue_free()
+	mgr._end_panel = null
+	tmp_bldg.queue_free()
+
+	# Concede button ends battle in defeat.
+	mgr.enemy_units = saved_enemies
+	mgr._building_refs = saved_bldgs
+	mgr.battle_over = false
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
+	mgr.concede_battle()
+	check("Concede Battle ends battle before all player units are lost",
+			mgr.battle_over and mgr._status_label.text.contains("conceded"))
+	if mgr._end_panel != null and is_instance_valid(mgr._end_panel):
+		mgr._end_panel.queue_free()
+	mgr._end_panel = null
+
+	# Nightfall time-of-day limit ends battle when darkness falls.
+	mgr.battle_over = false
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
+	var saved_limit := float(mgr.nightfall_limit_sec)
+	var saved_elapsed := float(mgr.battle_elapsed_sim)
+	mgr.nightfall_limit_sec = 60.0
+	mgr.battle_elapsed_sim = 59.5
+	mgr._tick_nightfall(1.0)
+	check("Nightfall time limit ends battle at dusk",
+			mgr.battle_over and mgr._status_label.text.contains("NIGHTFALL"))
+	if mgr._end_panel != null and is_instance_valid(mgr._end_panel):
+		mgr._end_panel.queue_free()
+	mgr._end_panel = null
+
+	# Restore clean manager state for trailing Esc/group checks.
+	mgr.nightfall_limit_sec = saved_limit
+	mgr.battle_elapsed_sim = saved_elapsed
+	mgr.battle_over = false
+	mgr.battle_phase = mgr.BattlePhase.ACTIVE
+	mgr.hud.refresh_phase_ui(mgr.battle_phase)
+	mgr._status_label.text = ""
+	mgr.battle_paused = was_paused_18
+
+
+func _run_phase19_tests(mgr, _cam) -> void:
+	var was_paused_19: bool = mgr.battle_paused
+	mgr.battle_paused = false
+
+	# --- 1. GROMACS-style Verlet neighbor list skin caching ------------------
+	var v_a = mgr._spawn_unit("sword", 0, Vector3(-55.0, 0.0, 58.0))
+	var v_b = mgr._spawn_unit("sword", 0, Vector3(-51.0, 0.0, 58.0))
+	mgr.sim.verlet.sync(mgr._all_units)
+	var rb0: int = mgr.sim.verlet.rebuild_count
+	var sk0: int = mgr.sim.verlet.skin_skips
+	var slot_a: int = mgr.sim.verlet.slot_for(v_a.sim_index)
+	check("Verlet neighbor list populates nearby slots",
+			slot_a >= 0 and mgr.sim.verlet.neighbor_count(slot_a) >= 1)
+	# Small drift (< 0.5 * r_skin) must skip rebuild.
+	v_a.global_position.x += 0.3
+	mgr.sim.verlet.sync(mgr._all_units)
+	check("Verlet skin skips unnecessary rebuild on small displacement",
+			mgr.sim.verlet.rebuild_count == rb0 and mgr.sim.verlet.skin_skips > sk0)
+	# Large drift (> 0.5 * r_skin) triggers automatic rebuild.
+	v_a.global_position.x += mgr.sim.verlet.r_skin * 0.65
+	mgr.sim.verlet.sync(mgr._all_units)
+	check("Verlet skin automatically triggers rebuild past half-skin drift",
+			mgr.sim.verlet.rebuild_count > rb0)
+	v_a._die()
+	v_b._die()
+
+	# --- 2. RVO2 crowded opposing-formation crossing -------------------------
+	var group_l: Array = []
+	var group_r: Array = []
+	for i in 4:
+		var ul = mgr._spawn_unit("sword", 0, Vector3(-18.0, 0.0, 56.0 + float(i) * 2.6))
+		ul.command_move(Vector3(6.0, 0.0, 56.0 + float(i) * 2.6), Vector3.ZERO)
+		group_l.append(ul)
+		var ur = mgr._spawn_unit("sword", 0, Vector3(6.0, 0.0, 56.0 + float(i) * 2.6))
+		ur.command_move(Vector3(-18.0, 0.0, 56.0 + float(i) * 2.6), Vector3.ZERO)
+		group_r.append(ur)
+	mgr._rebuild_grid()
+	var crowd_all: Array = group_l + group_r
+	for step in 220:
+		mgr.sim.verlet.sync(mgr._all_units)
+		if step % 10 == 0:
+			mgr._rebuild_grid()
+		for u in crowd_all:
+			u._process(0.05)
+	var crossed_ok := true
+	for ul in group_l:
+		if ul.global_position.x < -2.0:
+			crossed_ok = false
+	for ur in group_r:
+		if ur.global_position.x > -10.0:
+			crossed_ok = false
+	var min_crowd_sep := 999.0
+	for i in crowd_all.size():
+		for j in range(i + 1, crowd_all.size()):
+			var d := Vector2(
+				crowd_all[i].global_position.x - crowd_all[j].global_position.x,
+				crowd_all[i].global_position.z - crowd_all[j].global_position.z
+			).length()
+			min_crowd_sep = minf(min_crowd_sep, d)
+	check("RVO2 lets opposing crowded formations pass each other without deadlocking",
+			crossed_ok)
+	check("RVO2 maintains healthy separation in crowded crossing",
+			min_crowd_sep > 1.2)
+	for u in crowd_all:
+		u._die()
+
+	# --- 3. Coarse road graph with traffic awareness -------------------------
+	var rg = mgr.sim.road_graph
+	check("coarse road navigation graph built from GameWorld",
+			rg != null and rg.nodes.size() >= 25)
+	var start_p := Vector3(-60.0, 0.0, -4.0)
+	var end_p := Vector3(60.0, 0.0, 4.0)
+	var path_clear: PackedVector3Array = rg.find_path(start_p, end_p)
+	check("road nav graph produces multi-waypoint macro path",
+			path_clear.size() >= 2 and path_clear[path_clear.size() - 1].distance_to(end_p) < 0.1)
+	# Heavily congest the midpoint node of `path_clear` and confirm rerouting!
+	if path_clear.size() >= 3:
+		var mid_wp := path_clear[path_clear.size() / 2]
+		var mid_nid: int = rg.nearest_node(Vector2(mid_wp.x, mid_wp.z))
+		var old_t: float = rg.node_traffic[mid_nid]
+		rg.set_node_traffic(mid_nid, 120.0)
+		var path_congested: PackedVector3Array = rg.find_path(start_p, end_p)
+		var avoided_jam := true
+		for wp in path_congested:
+			if Vector2(wp.x - mid_wp.x, wp.z - mid_wp.z).length() < 1.0:
+				avoided_jam = false
+				break
+		check("traffic-aware road graph reroutes around heavily congested chokepoints",
+				avoided_jam)
+		rg.set_node_traffic(mid_nid, old_t)
+
+	mgr.battle_paused = was_paused_19
+
+
+func _run_phase20_tests(mgr, _cam) -> void:
+	var pers = load("res://scripts/personalities.gd")
+	var cact = load("res://scripts/combat_actions.gd")
+	var msys = load("res://scripts/morale_system.gd")
+	var was_paused_20: bool = mgr.battle_paused
+	mgr.battle_paused = true
+
+	# --- 1. 16 MBTI Personalities & tactical label toggle --------------------
+	pers.ensure_loaded()
+	check("all 16 MBTI personality profiles loaded", pers.PROFILES.size() == 16)
+	check("MBTI default label returns MBTI code",
+			pers.display_label("ESTP", "mbti") == "ESTP")
+	check("tactical label toggle returns archetype name",
+			pers.display_label("ESTP", "tactical") == "Vanguard")
+
+	var u_estp = mgr._spawn_unit("sword", 0, Vector3(-40.0, 0.0, 62.0))
+	var u_isfj = mgr._spawn_unit("sword", 1, Vector3(-37.8, 0.0, 62.0))
+	u_estp.personality_id = "ESTP"
+	u_isfj.personality_id = "ISFJ"
+	var sword_d: Dictionary = UnitDataRef.get_data("sword")
+	# Put u_estp in startup so defender reactions are exercised.
+	u_estp.start_action(cact.Action.HEAVY_ATTACK, u_isfj)
+	var isfj_blocks := 0
+	var estp_heavies := 0
+	for _i in 300:
+		if cact.choose_action(u_isfj, u_estp, sword_d, false) == cact.Action.BLOCK:
+			isfj_blocks += 1
+		if cact.choose_action(u_estp, null, sword_d, false) == cact.Action.HEAVY_ATTACK:
+			estp_heavies += 1
+	var isfj_heavies := 0
+	for _i in 300:
+		if cact.choose_action(u_isfj, null, sword_d, false) == cact.Action.HEAVY_ATTACK:
+			isfj_heavies += 1
+	check("16 personalities measurably impact action selection probabilities",
+			isfj_blocks > 25 and estp_heavies > isfj_heavies)
+
+	# --- 2. Brawlhalla-style single-action frames & punish windows -----------
+	# Dodge avoids damage completely and exits cooldown faster than Heavy Attack!
+	var t_dodge: Array = cact.scaled_timings(cact.Action.DODGE, 1.0)
+	var t_heavy: Array = cact.scaled_timings(cact.Action.HEAVY_ATTACK, 1.0)
+	var dodge_total: float = float(t_dodge[0]) + float(t_dodge[1]) + float(t_dodge[2])
+	var heavy_total: float = float(t_heavy[0]) + float(t_heavy[1]) + float(t_heavy[2])
+	check("dodge completes faster than heavy attack (punish window exists)",
+			dodge_total < heavy_total - 0.3)
+
+	u_isfj.start_action(cact.Action.DODGE)
+	u_isfj.combat_phase = cact.Phase.ACTIVE
+	var hp_pre_dodge: float = u_isfj.hp
+	u_isfj.resolve_hit(35.0, "sword", true, u_estp)
+	check("active DODGE avoids incoming damage completely", u_isfj.hp == hp_pre_dodge)
+
+	# Active PARRY negates melee hit and staggers attacker into STAGGERED hitstun!
+	u_isfj.start_action(cact.Action.PARRY)
+	u_isfj.combat_phase = cact.Phase.ACTIVE
+	u_estp.start_action(cact.Action.LIGHT_ATTACK, u_isfj)
+	var hp_pre_parry: float = u_isfj.hp
+	u_isfj.resolve_hit(35.0, "sword", true, u_estp)
+	check("active PARRY negates melee blow and staggers attacker",
+			u_isfj.hp == hp_pre_parry and u_estp.combat_action == cact.Action.STAGGERED)
+
+	# Active BLOCK reduces melee damage compared to an unguarded recovery hit.
+	u_isfj.hp = u_isfj.max_hp
+	u_isfj.start_action(cact.Action.BLOCK)
+	u_isfj.combat_phase = cact.Phase.ACTIVE
+	u_isfj.resolve_hit(20.0, "sword", true, u_estp)
+	var dmg_blocked: float = u_isfj.max_hp - u_isfj.hp
+	u_isfj.hp = u_isfj.max_hp
+	u_isfj.start_action(cact.Action.HEAVY_ATTACK)
+	u_isfj.combat_phase = cact.Phase.RECOVERY
+	u_isfj.resolve_hit(20.0, "sword", true, u_estp)
+	var dmg_punish: float = u_isfj.max_hp - u_isfj.hp
+	check("active BLOCK reduces damage while recovery punish takes full armor-net hit",
+			dmg_blocked < dmg_punish * 0.75)
+
+	# --- 3. Stronger morale system (10–20% army casualties + ally contagion) -
+	var p_15: float = msys.army_casualty_pressure(0.15)
+	var p_20: float = msys.army_casualty_pressure(0.20)
+	check("army casualty shock breaks average/low morale armies at 15–20% losses",
+			p_15 >= 30.0 and p_20 >= 48.0)
+
+	var ally_watch = mgr._spawn_unit("archer", 0, Vector3(-40.0, 0.0, 56.0))
+	var ally_dying = mgr._spawn_unit("archer", 0, Vector3(-37.0, 0.0, 56.0))
+	ally_watch.morale = 70.0
+	var mor_before: float = ally_watch.morale
+	ally_dying._die(u_isfj)
+	check("nearby ally death erodes friendly morale via contagion",
+			ally_watch.morale < mor_before - 5.0)
+	ally_watch._die()
+
+	# --- 4. Individual duels (refuse, accept, non-interference, morale swing) -
+	var d_a = mgr._spawn_unit("sword", 0, Vector3(32.0, 0.0, 62.0))
+	var d_b = mgr._spawn_unit("sword", 1, Vector3(35.0, 0.0, 62.0))
+	var bystander = mgr._spawn_unit("sword", 0, Vector3(30.0, 0.0, 62.0))
+	var d_mor_before: float = d_b.morale
+	var refused: bool = not mgr.duel_mgr.attempt_duel(mgr, d_a, d_b, "refuse")
+	check("refusing a duel keeps units unpaired and applies refusal morale hit",
+			refused and d_a.duel_partner == null and d_b.morale < d_mor_before)
+
+	var accepted: bool = mgr.duel_mgr.attempt_duel(mgr, d_a, d_b, "accept")
+	var by_obs: Array = mgr.duel_mgr.obstacles_for(bystander)
+	var da_obs: Array = mgr.duel_mgr.obstacles_for(d_a)
+	check("accepting a duel pairs duelists and spawns a duel ring obstacle",
+			accepted and d_a.duel_partner == d_b and d_b.duel_partner == d_a
+			and by_obs.size() == da_obs.size() + 1)
+	# Bystander auto-targeting skips active duelists (non-interference).
+	bystander.cached_enemy = d_b
+	bystander._tgt_timer = 10.0
+	var resolved_by = bystander._resolve_enemy(bystander.chase_range())
+	check("surrounding units avoid auto-targeting active duelists",
+			resolved_by != d_b)
+
+	# Duel ending by morale break (without death) triggers strong morale swing!
+	var cheer_ally = mgr._spawn_unit("sword", 0, Vector3(26.0, 0.0, 62.0))
+	cheer_ally.morale = 50.0
+	d_b.morale = 10.0
+	d_b.routed = true
+	mgr.duel_mgr.tick(mgr, 0.1)
+	check("duel ends cleanly on morale break and boosts nearby victorious allies",
+			d_a.duel_partner == null and cheer_ally.morale > 65.0)
+
+	# Cleanup Phase 20 units.
+	for u in [u_estp, u_isfj, d_a, d_b, bystander, cheer_ally]:
+		if u != null and is_instance_valid(u) and not u.dead:
+			u._die()
+	mgr.battle_paused = was_paused_20
+
+
+func _run_phase21_tests(mgr, _cam) -> void:
+	var sk_script = load("res://scripts/sim_kernel.gd")
+	check("GPU combat compute shader file exists (shaders/sim_combat.glsl)",
+			FileAccess.file_exists("res://shaders/sim_combat.glsl"))
+
+	# Initialize SimKernel (auto-falls back to CPU in headless mode, or GPU when available).
+	var sk = sk_script.new()
+	var backend: String = sk.init_backend("auto")
+	check("SimKernel initializes cleanly with a valid backend",
+			backend == "gpu" or backend == "cpu")
+
+	# Populate & step a full 5,000-unit SoA combat simulation!
+	sk.populate_synthetic(5000, 123)
+	check("SimKernel allocates 5,000-unit SoA buffers cleanly", sk.count == 5000)
+	for _s in 12:
+		sk.step(0.08)
+	if sk.active_backend == "gpu":
+		sk.readback_from_gpu()
+	var damaged_count := 0
+	var active_actions := 0
+	for i in sk.count:
+		if sk.hp[i] < sk.max_hp[i]:
+			damaged_count += 1
+		if sk.action[i] != 0:
+			active_actions += 1
+	check("5,000-unit SoA combat kernel advances actions and resolves damage",
+			damaged_count > 1000 and active_actions > 100)
+	sk.dispose()
+
+	# UnitRenderer batches living units into MultiMeshInstance3D per archetype
+	# and caps visible Label3D count to MAX_LOD_LABELS.
+	check("UnitRenderer attached to BattleManager", mgr.unit_renderer != null)
+	if mgr.unit_renderer != null:
+		mgr.unit_renderer.sync(mgr._all_units, _cam, true)
+		var expected_non_bldg := 0
+		for u in mgr._all_units:
+			if u != null and is_instance_valid(u) and not u.dead and not u.is_building:
+				expected_non_bldg += 1
+		check("UnitRenderer batches every living fighter into MultiMesh instances",
+				mgr.unit_renderer.enabled
+				and mgr.unit_renderer.total_instanced_count() == expected_non_bldg)
+		var vis_labels := 0
+		for u in mgr._all_units:
+			if u != null and is_instance_valid(u) and not u.dead and not u.is_building \
+					and u._label != null and u._label.visible:
+				vis_labels += 1
+		check("UnitRenderer enforces LOD cap on floating Label3D nodes",
+				vis_labels <= mgr.unit_renderer.MAX_LOD_LABELS)
+		# Restore individual nodes below threshold.
+		mgr.unit_renderer.sync(mgr._all_units, _cam, false)
+
+	# --- Playtest feedback regressions (4000-unit fixes, logger, UX, FPS mod) -
+	var gl = get_node_or_null("/root/GameLogger")
+	check("GameLogger autoload is active and writing latest.log",
+			gl != null and FileAccess.file_exists("user://logs/latest.log"))
+
+	# Behind-the-line drag formation: units positioned at z=+30 dragging a line
+	# at z=0 must place rank 0 at z=0 and deeper ranks strictly BEHIND (z >= 0).
+	var bl_units: Array = []
+	for i in 9:
+		bl_units.append(mgr._spawn_unit("sword", 0, Vector3(-10.0 + float(i) * 2.0, 0.0, 30.0)))
+	var bl_sid: int = mgr._create_squad(bl_units.duplicate(), 0)
+	mgr._clear_selection()
+	for u in bl_units:
+		mgr.selection.append(u)
+	var bl_slots: Array = mgr._line_preview_slots(Vector3(-4.0, 0.0, 0.0), Vector3(4.0, 0.0, 0.0))
+	var all_behind := bl_slots.size() == 9
+	for p in bl_slots:
+		if (p as Vector3).z < -0.05:
+			all_behind = false
+	check("line drag forms all deeper ranks BEHIND the drag line (never in front)", all_behind)
+
+	# Right panel: Ctrl+click on an already-selected squad row deselects it!
+	mgr._refresh_pane()
+	mgr._ctrl_held_at_press = true
+	mgr._on_squad_row(bl_sid)
+	check("Ctrl+click on selected squad row deselects the whole squad",
+			mgr.selection.is_empty())
+	# Ctrl+click again re-selects the squad.
+	mgr._on_squad_row(bl_sid)
+	check("Ctrl+click on unselected squad row adds the whole squad",
+			mgr.selection.size() == 9)
+	mgr._ctrl_held_at_press = false
+
+	# Right panel: selected loose units sort to the TOP of the ungrouped list.
+	mgr._disband_squad(bl_sid)
+	mgr._clear_selection()
+	var last_loose = bl_units[bl_units.size() - 1]
+	last_loose.set_selected(true)
+	mgr.selection = [last_loose]
+	var secs_sel: Array = mgr._pane_sections()
+	var loose_list: Array = secs_sel[secs_sel.size() - 1]["units"]
+	check("selected units move to the top of the right-panel unit list",
+			not loose_list.is_empty() and loose_list[0] == last_loose)
+
+	# Unit Stats Panel: side-by-side split layout with scrollable squad list.
+	var sq_big: int = mgr._create_squad(bl_units.duplicate(), 0)
+	mgr._open_unit_stats(bl_units[0])
+	await get_tree().process_frame
+	var sp_split = mgr._stats_panel
+	check("Unit Stats panel uses side-by-side split with scrollable SquadRosterScroll",
+			sp_split != null
+			and sp_split.find_child("StatsSplit", true, false) != null
+			and sp_split.find_child("SquadRosterScroll", true, false) is ScrollContainer
+			and sp_split.find_child("UnitStatsColumn", true, false) != null)
+	mgr._close_unit_stats()
+	mgr._disband_squad(sq_big)
+	mgr._clear_selection()
+	for u in bl_units:
+		u._die()
+
+	# Camera defaults: max_height raised and Shift speed boost configured.
+	if _cam != null:
+		check("camera max_height raised for large maps (>=300) and Shift boost > 1",
+				_cam.max_height >= 300.0 and _cam.shift_speed_mult > 1.5)
+
+	# FPS Counter mod pack loaded & HUD toggle registered.
+	var ml_fps = get_node_or_null("/root/ModLoader")
+	var fps_found := false
+	if ml_fps != null:
+		for m in ml_fps.discovered_mods:
+			if str(m["id"]) == "fps_counter":
+				fps_found = true
+	check("fps_counter mod pack discovered and HUD button registered",
+			fps_found and mgr.hud.mod_bar.find_child("ModBtn_fps_counter_toggle", true, false) != null)
 
 
 static func _write_text(path: String, content: String) -> void:

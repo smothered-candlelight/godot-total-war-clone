@@ -16,7 +16,7 @@ func _init() -> void:
 	is_building = true
 
 
-func setup(p_type_id: String, p_team: int) -> void:
-	super.setup(p_type_id, p_team)
+func setup(p_type_id: String, p_team: int, p_lightweight: bool = false) -> void:
+	super.setup(p_type_id, p_team, p_lightweight)
 	# Buildings never reposition, so an accidental move order is a no-op.
 	has_move_order = false
