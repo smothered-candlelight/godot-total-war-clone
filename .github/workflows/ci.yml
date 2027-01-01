@@ -11,6 +11,7 @@ jobs:
   test:
     name: Godot 4.8 headless self-tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       GODOT_VERSION: 4.8-stable
 
@@ -35,21 +36,25 @@ jobs:
           chmod +x ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64
           rm /tmp/godot.zip
 
+      - name: Import project class cache (fresh checkout)
+        run: |
+          timeout 60 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --import --path . || true
+
       - name: Run standalone combat smoke test
         run: |
-          ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s test_combat.gd
+          timeout 60 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s test_combat.gd
 
       - name: Run full self-test suite (default map)
         run: |
-          TW_SELFTEST=1 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path .
+          TW_SELFTEST=1 timeout 120 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path .
 
       - name: Run self-test suite on alternate maps
         run: |
           for map in data/maps/highland_pass.json data/maps/river_valley.json data/maps/village_war.json; do
             echo "=== Testing $map ==="
-            TW_SELFTEST=1 TW_MAP="res://$map" ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path . | tail -n 10
+            TW_SELFTEST=1 TW_MAP="res://$map" timeout 120 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path . | tail -n 10
           done
 
       - name: Run simulation benchmark sanity check
         run: |
-          ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s bench_sim.gd -- --bench-units=200
+          timeout 90 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s bench_sim.gd -- --bench-units=200
