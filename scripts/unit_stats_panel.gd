@@ -357,10 +357,12 @@ func _refresh_squad_row(force: bool) -> void:
 		members = mgr._squad_alive(sid)
 		members.sort_custom(func(a, b): return int(a.sim_index) < int(b.sim_index))
 
-	var key_parts: Array = [str(sid), str(unit.get_instance_id()), str(members.size())]
-	for m in members:
+	var max_roster := mini(members.size(), 80)
+	var key_parts: Array = [str(sid), str(unit.sim_index), str(members.size())]
+	for i in max_roster:
+		var m = members[i]
 		var pct := int(roundf(clampf(float(m.hp) / maxf(float(m.max_hp), 1.0), 0.0, 1.0) * 100.0))
-		key_parts.append("%d:%d" % [m.get_instance_id(), pct])
+		key_parts.append("%d:%d" % [int(m.sim_index), pct])
 	var key := "|".join(key_parts)
 	if not force and key == _last_squad_key:
 		return
@@ -381,7 +383,8 @@ func _refresh_squad_row(force: bool) -> void:
 	_squad_scroll.visible = true
 	_squad_title.text = "%s (%d)" % [Loc.t("stats_squad_row_title", [sid]), members.size()]
 
-	for m in members:
+	for i in max_roster:
+		var m = members[i]
 		var md: Dictionary = UnitData.get_data(str(m.type_id))
 		var mpct := int(roundf(clampf(float(m.hp) / maxf(float(m.max_hp), 1.0), 0.0, 1.0) * 100.0))
 		var pers_s := Personalities.display_label(str(m.personality_id))
@@ -391,7 +394,7 @@ func _refresh_squad_row(force: bool) -> void:
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		b.add_theme_font_size_override("font_size", 12)
-		var is_cur: bool = (m == unit)
+		var is_cur: bool = (int(m.sim_index) == int(unit.sim_index))
 		b.text = "%s%s  %d%%  [%s]" % [
 			"\u25b6 " if is_cur else "", str(md.get("display", m.type_id)), mpct, pers_s
 		]
@@ -406,6 +409,12 @@ func _refresh_squad_row(force: bool) -> void:
 		var target_m = m
 		b.pressed.connect(func(): inspect(target_m))
 		_squad_list.add_child(b)
+	if members.size() > max_roster:
+		var more_lbl := Label.new()
+		more_lbl.text = "\u2026 +%d more squad members" % (members.size() - max_roster)
+		more_lbl.add_theme_font_size_override("font_size", 11)
+		more_lbl.add_theme_color_override("font_color", Color(0.68, 0.76, 0.88))
+		_squad_list.add_child(more_lbl)
 	_squad_scroll.scroll_vertical = prev_scroll
 
 

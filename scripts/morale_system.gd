@@ -124,39 +124,49 @@ func tick(mgr, sim_delta: float) -> void:
 					u.adjust_morale(apply_resilience(u, drain))
 
 
-# Immediate AoE morale contagion when a unit is killed.
+# Immediate AoE morale contagion when a unit is killed (O(k) via spatial grid).
 func on_unit_killed(mgr, victim) -> void:
 	if mgr == null or victim == null or victim.is_building:
 		return
 	var team := int(victim.team)
-	var list: Array = mgr.player_units if team == 0 else mgr.enemy_units
 	var vpos: Vector3 = victim.global_position
 	var r2 := CONTAGION_RADIUS * CONTAGION_RADIUS
-	for u in list:
+	var full_list: Array = mgr.player_units if team == 0 else mgr.enemy_units
+	var use_grid: bool = full_list.size() >= 100 and mgr.sim != null \
+			and mgr.sim.has_method("grid_nearby_in_radius") \
+			and mgr.sim.sim_grid != null and mgr.sim.sim_grid.count > 0
+	var candidates: Array = mgr.sim.grid_nearby_in_radius(vpos, CONTAGION_RADIUS, team) if use_grid else full_list
+	for u in candidates:
 		if u == null or u == victim or not is_instance_valid(u) or u.dead or u.is_building or u.routed:
 			continue
 		var d: Vector3 = u.global_position - vpos
 		d.y = 0.0
-		if d.length_squared() <= r2:
-			var falloff := 1.0 - (d.length() / CONTAGION_RADIUS) * 0.5
+		var d2 := d.length_squared()
+		if d2 <= r2:
+			var falloff := 1.0 - (sqrt(d2) / CONTAGION_RADIUS) * 0.5
 			u.adjust_morale(apply_resilience(u, -ALLY_DEATH_SHOCK * falloff))
 
 
-# Immediate AoE morale contagion when a friendly unit breaks and routs.
+# Immediate AoE morale contagion when a friendly unit breaks and routs (O(k) via spatial grid).
 func on_unit_routed(mgr, router) -> void:
 	if mgr == null or router == null or router.is_building:
 		return
 	var team := int(router.team)
-	var list: Array = mgr.player_units if team == 0 else mgr.enemy_units
 	var rpos: Vector3 = router.global_position
 	var r2 := CONTAGION_RADIUS * CONTAGION_RADIUS
-	for u in list:
+	var full_list: Array = mgr.player_units if team == 0 else mgr.enemy_units
+	var use_grid: bool = full_list.size() >= 100 and mgr.sim != null \
+			and mgr.sim.has_method("grid_nearby_in_radius") \
+			and mgr.sim.sim_grid != null and mgr.sim.sim_grid.count > 0
+	var candidates: Array = mgr.sim.grid_nearby_in_radius(rpos, CONTAGION_RADIUS, team) if use_grid else full_list
+	for u in candidates:
 		if u == null or u == router or not is_instance_valid(u) or u.dead or u.is_building or u.routed:
 			continue
 		var d: Vector3 = u.global_position - rpos
 		d.y = 0.0
-		if d.length_squared() <= r2:
-			var falloff := 1.0 - (d.length() / CONTAGION_RADIUS) * 0.5
+		var d2 := d.length_squared()
+		if d2 <= r2:
+			var falloff := 1.0 - (sqrt(d2) / CONTAGION_RADIUS) * 0.5
 			u.adjust_morale(apply_resilience(u, -ALLY_ROUT_SHOCK * falloff))
 
 

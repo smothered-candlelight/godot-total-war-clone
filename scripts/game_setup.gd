@@ -16,11 +16,12 @@ const UnitData := preload("res://scripts/unit_data.gd")
 const DEFAULT_MAP := "res://data/terrain.json"
 
 const MAP_SIZES := [
-	{"id": "small",    "label": "Small (0.75×)",  "scale": 0.75, "unit_cap": 60},
-	{"id": "standard", "label": "Standard (1×)",  "scale": 1.0,  "unit_cap": 120},
-	{"id": "large",    "label": "Large (1.5×)",   "scale": 1.5,  "unit_cap": 300},
-	{"id": "huge",     "label": "Huge (2.5×)",    "scale": 2.5,  "unit_cap": 1000},
-	{"id": "epic",     "label": "Epic (4×)",      "scale": 4.0,  "unit_cap": 5000},
+	{"id": "small",    "label": "Small (0.75×)",    "scale": 0.75, "unit_cap": 60},
+	{"id": "standard", "label": "Standard (1×)",    "scale": 1.0,  "unit_cap": 120},
+	{"id": "large",    "label": "Large (1.5×)",     "scale": 1.5,  "unit_cap": 300},
+	{"id": "huge",     "label": "Huge (2.5×)",      "scale": 2.5,  "unit_cap": 1000},
+	{"id": "epic",     "label": "Epic (4×)",        "scale": 4.0,  "unit_cap": 5000},
+	{"id": "colossal", "label": "Colossal (6×)",    "scale": 6.0,  "unit_cap": 15000},
 ]
 
 const DURATION_PRESETS := [

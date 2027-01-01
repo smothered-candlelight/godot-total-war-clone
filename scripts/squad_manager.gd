@@ -273,17 +273,35 @@ func _make_row(sid: int, members: Array) -> PanelContainer:
 # fully visible inside the pane-width-limited overlay (a single HBox would run
 # off the right edge and clip most chips).
 const SM_CHIPS_PER_ROW := 7
+const SM_MAX_CHIPS_PER_GROUP := 56
 
 
 func _add_chips_wrapped(parent: Node, units: Array) -> void:
+	var shown := mini(units.size(), SM_MAX_CHIPS_PER_GROUP)
 	var line: HBoxContainer = null
-	for i in units.size():
+	for i in shown:
 		if i % SM_CHIPS_PER_ROW == 0:
 			line = HBoxContainer.new()
 			line.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			line.add_theme_constant_override("separation", 4)
 			parent.add_child(line)
 		line.add_child(_make_chip(units[i]))
+	if units.size() > shown:
+		var rem_counts := {}
+		for i in range(shown, units.size()):
+			var u = units[i]
+			var tid := str(u.type_id) if u != null and is_instance_valid(u) else "unit"
+			rem_counts[tid] = int(rem_counts.get(tid, 0)) + 1
+		var parts: Array = []
+		for tid in rem_counts:
+			parts.append("%s ×%d" % [str(UnitData.get_data(tid).get("display", tid)), int(rem_counts[tid])])
+		var more := Label.new()
+		more.name = "MoreUnitsHint"
+		more.text = "+ %d more (%s)" % [units.size() - shown, ", ".join(parts)]
+		more.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		more.add_theme_font_size_override("font_size", 12)
+		more.add_theme_color_override("font_color", Color(0.68, 0.78, 0.90))
+		parent.add_child(more)
 
 
 func _make_ungrouped_row() -> PanelContainer:

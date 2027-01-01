@@ -27,6 +27,8 @@ const MoraleSystem := preload("res://scripts/morale_system.gd")
 const DuelManager := preload("res://scripts/duel_manager.gd")
 const SimKernel := preload("res://scripts/sim_kernel.gd")
 const UnitRenderer := preload("res://scripts/unit_renderer.gd")
+const MegaArmySim := preload("res://scripts/mega_army_sim.gd")
+const MegaUnitProxy := preload("res://scripts/mega_unit_proxy.gd")
 
 const ARMY_LAYOUT := {
 	"pike": -6.0,
@@ -54,6 +56,14 @@ var hud := BattleHud.new()
 var morale_sys := MoraleSystem.new()
 var duel_mgr := DuelManager.new()
 var sim_kernel := SimKernel.new()
+var mega_sim: MegaArmySim = null
+var mega_sim_active := false
+var mega_sim_threshold := 600
+var mega_selection := PackedInt32Array()
+var mega_squads := {} # sid -> PackedInt32Array (slots)
+var mega_groups := {} # group_num -> PackedInt32Array (slots)
+var _mega_proxies := {} # slot -> MegaUnitProxy (lazy UI cache)
+var _mega_selected_set := {} # slot -> true (O(1) lookup)
 var unit_renderer: UnitRenderer = null
 var _markers = null # OrderMarkers
 
@@ -258,8 +268,10 @@ func _ready() -> void:
 	var gl := get_node_or_null("/root/GameLogger")
 	if gl != null:
 		gl.info("BattleManager", "Battle ready | map=%s (scale=%.2f) | units=%d | backend=%s | phase=%d" % [
-			GameWorld.map_path, GameWorld.map_scale, _all_units.size(),
-			sim_kernel.gpu_status_message(), battle_phase
+			GameWorld.map_path, GameWorld.map_scale,
+			mega_sim.count if mega_sim_active else _all_units.size(),
+			mega_sim.status_message() if mega_sim_active else sim_kernel.gpu_status_message(),
+			battle_phase
 		])
 	_emit_mod_hook("battle_init", {"mgr": self})
 	_shot_dir = OS.get_user_data_dir() + "/screenshots"
@@ -283,6 +295,9 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if sim_kernel != null:
 		sim_kernel.dispose()
+	if mega_sim != null:
+		mega_sim.dispose()
+		mega_sim = null
 
 
 func _load_settings() -> void:
@@ -295,6 +310,7 @@ func _load_settings() -> void:
 	sim.grid_rebuild_interval = maxf(Settings.getf("sim.grid_rebuild_interval", sim.grid_rebuild_interval), 0.01)
 	sim.par_interval = maxf(Settings.getf("sim.parallel_scan_interval", sim.par_interval), 0.05)
 	sim.par_min_units = maxi(Settings.geti("sim.parallel_min_units", sim.par_min_units), 1)
+	mega_sim_threshold = maxi(Settings.geti("sim.mega_sim_threshold", 600), 60)
 	speed_min = clampf(Settings.getf("battle.speed_min", speed_min), 0.05, 1.0)
 	speed_max = maxf(Settings.getf("battle.speed_max", speed_max), speed_min * 2.0)
 	speed_step = clampf(Settings.getf("battle.speed_step", speed_step), 0.05, speed_max)
@@ -419,8 +435,13 @@ func _spawn_armies() -> void:
 		for team in [0, 1]:
 			for entry in menu_comps[team]:
 				team_totals[team] += maxi(int(entry.get("count", 0)), 0)
+		var total_requested := int(team_totals[0]) + int(team_totals[1])
+		var force_nodes := OS.get_environment("TW_SELFTEST") != ""
+		if total_requested >= mega_sim_threshold and not force_nodes:
+			_spawn_mega_armies(ordered, menu_comps, team_totals)
+			return
 		var inst_thresh := unit_renderer.instanced_threshold if unit_renderer != null else 120
-		_lightweight_spawn = (int(team_totals[0]) + int(team_totals[1])) >= inst_thresh
+		_lightweight_spawn = total_requested >= inst_thresh
 		var team_cursor := {0: 0, 1: 0}
 		for type_id in ordered:
 			for team in [0, 1]:
@@ -722,6 +743,21 @@ func _apply_pane_box_select(rect: Rect2, ctrl: bool) -> void:
 	if hud.pane == null or hud.pane_scroll == null:
 		return
 	var clip_rect: Rect2 = hud.pane_scroll.get_global_rect()
+	if mega_sim_active:
+		var hit_sids: Array = []
+		for b in hud.pane.find_children("*", "Button", true, false):
+			if not (b is Button) or not (b as Button).is_visible_in_tree():
+				continue
+			var br: Rect2 = (b as Button).get_global_rect()
+			if not br.intersects(clip_rect) or not br.intersects(rect):
+				continue
+			if b.has_meta("squad_id"):
+				var sid := int(b.get_meta("squad_id"))
+				if not hit_sids.has(sid):
+					hit_sids.append(sid)
+		if not hit_sids.is_empty():
+			_mega_apply_squad_box_select(hit_sids, ctrl)
+		return
 	var hits: Array = []
 	for b in hud.pane.find_children("*", "Button", true, false):
 		if not (b is Button) or not (b as Button).is_visible_in_tree():
@@ -869,9 +905,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			hud.clear_order_preview()
 			var was_pan := _right_is_pan_button \
 					and mb.position.distance_to(_drag_start) > drag_click_threshold_px
-			if selection.size() > 0 and not was_pan:
+			var sel_sz := mega_selection.size() if mega_sim_active else selection.size()
+			if sel_sz > 0 and not was_pan:
 				var line_min_px := Settings.getf("ui.line_drag_min_px", 48.0)
-				if mb.position.distance_to(_drag_start) > line_min_px and selection.size() > 1:
+				if mb.position.distance_to(_drag_start) > line_min_px and sel_sz > 1:
 					_issue_line_order(_line_start, _ground_point_from_screen(mb.position))
 				else:
 					_issue_move_order(mb.position)
@@ -1062,6 +1099,9 @@ func _ground_point_from_screen(screen_pos: Vector2) -> Vector3:
 
 
 func _click_select(screen_pos: Vector2) -> void:
+	if mega_sim_active:
+		_mega_click_select(screen_pos)
+		return
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		return
@@ -1086,6 +1126,9 @@ func _click_select(screen_pos: Vector2) -> void:
 
 
 func _box_select() -> void:
+	if mega_sim_active:
+		_mega_box_select()
+		return
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		return
@@ -1115,6 +1158,9 @@ func _box_select() -> void:
 
 
 func _select_all() -> void:
+	if mega_sim_active:
+		_mega_select_all()
+		return
 	_clear_selection()
 	for u in player_units:
 		if _selectable(u):
@@ -1123,6 +1169,9 @@ func _select_all() -> void:
 
 
 func _clear_selection() -> void:
+	if mega_sim_active:
+		_mega_clear_selection()
+		return
 	for u in selection:
 		if is_instance_valid(u):
 			u.set_selected(false)
@@ -1135,6 +1184,9 @@ func _clear_selection() -> void:
 
 
 func _assign_group(n: int) -> void:
+	if mega_sim_active:
+		_mega_assign_group(n)
+		return
 	if selection.is_empty():
 		_show_status(Loc.t("status_nothing_selected"))
 		return
@@ -1160,6 +1212,9 @@ func _assign_group(n: int) -> void:
 
 
 func _select_group(n: int) -> void:
+	if mega_sim_active:
+		_mega_select_group(n)
+		return
 	_clear_selection()
 	if unit_groups.has(n):
 		for u in unit_groups[n]:
@@ -1177,6 +1232,8 @@ func _select_group(n: int) -> void:
 
 
 func _squad_alive(sid: int) -> Array:
+	if mega_sim_active:
+		return _mega_squad_proxies(sid, 120)
 	var out: Array = []
 	if squads.has(sid):
 		for u in squads[sid]:
@@ -1335,6 +1392,8 @@ func _apply_ranged_defaults(u) -> void:
 # ---------------------------------------------------------------------------
 
 func _pane_sections() -> Array:
+	if mega_sim_active:
+		return _mega_pane_sections()
 	var sections: Array = []
 	var in_squad := {}
 	var sids: Array = squads.keys()
@@ -1417,6 +1476,8 @@ func _refresh_pane() -> void:
 
 
 func _ranged_will_apply() -> bool:
+	if mega_sim_active:
+		return not _ranged_state_now()
 	var ts := _selection_ranged()
 	if ts.is_empty():
 		return ranged_order_mode == "melee"
@@ -1428,6 +1489,12 @@ func _ranged_will_apply() -> bool:
 
 
 func _ranged_state_now() -> bool:
+	if mega_sim_active:
+		if mega_sim != null and not mega_selection.is_empty():
+			for s in mega_selection:
+				if bool(UnitData.get_data(mega_sim.get_unit_type_id(s)).get("ranged", false)):
+					return mega_sim.is_unit_volley(s)
+		return ranged_order_mode != "melee"
 	var ts := _selection_ranged()
 	if ts.is_empty():
 		return ranged_order_mode != "melee"
@@ -1440,6 +1507,14 @@ func _ranged_state_now() -> bool:
 
 func _on_ranged_toggle() -> void:
 	var v := _ranged_will_apply()
+	if mega_sim_active:
+		if mega_sim != null and not mega_selection.is_empty():
+			mega_sim.set_volley(mega_selection, v)
+		else:
+			ranged_order_mode = "range" if v else "melee"
+		hud.update_ranged_toggle()
+		_pane_dirty = true
+		return
 	var ts := _selection_ranged()
 	for t in ts:
 		t.volley_mode = v
@@ -1449,6 +1524,8 @@ func _on_ranged_toggle() -> void:
 
 
 func _snipe_will_apply() -> bool:
+	if mega_sim_active:
+		return not _snipe_state_now()
 	var ts := _selection_ranged()
 	if ts.is_empty():
 		return not default_snipe
@@ -1460,6 +1537,12 @@ func _snipe_will_apply() -> bool:
 
 
 func _snipe_state_now() -> bool:
+	if mega_sim_active:
+		if mega_sim != null and not mega_selection.is_empty():
+			for s in mega_selection:
+				if bool(UnitData.get_data(mega_sim.get_unit_type_id(s)).get("ranged", false)):
+					return mega_sim.is_unit_snipe(s)
+		return default_snipe
 	var ts := _selection_ranged()
 	if ts.is_empty():
 		return default_snipe
@@ -1472,6 +1555,14 @@ func _snipe_state_now() -> bool:
 
 func _on_snipe_toggle() -> void:
 	var v := _snipe_will_apply()
+	if mega_sim_active:
+		if mega_sim != null and not mega_selection.is_empty():
+			mega_sim.set_snipe(mega_selection, v)
+		else:
+			default_snipe = v
+		hud.update_snipe_toggle()
+		_pane_dirty = true
+		return
 	var ts := _selection_ranged()
 	for t in ts:
 		t.snipe_mode = v
@@ -1516,6 +1607,9 @@ func _on_pane_row(u) -> void:
 
 func _on_squad_row(sid: int) -> void:
 	if _suppress_pane_click:
+		return
+	if mega_sim_active:
+		_mega_on_squad_row(sid)
 		return
 	var members := _squad_alive(sid)
 	if members.is_empty():
@@ -1739,6 +1833,9 @@ func _issue_move_order(screen_pos: Vector2) -> void:
 
 
 func _issue_orders_to(point: Vector3) -> void:
+	if mega_sim_active:
+		_mega_issue_orders_to(point)
+		return
 	if selection.is_empty():
 		return
 	if battle_phase == BattlePhase.DEPLOYMENT:
@@ -1767,6 +1864,9 @@ func _issue_orders_to(point: Vector3) -> void:
 func _retreat_selected() -> void:
 	if battle_phase == BattlePhase.DEPLOYMENT or battle_over:
 		return
+	if mega_sim_active:
+		_mega_retreat_selected()
+		return
 	var n := 0
 	for u in selection:
 		if _selectable(u):
@@ -1778,6 +1878,9 @@ func _retreat_selected() -> void:
 
 
 func _halt_selected() -> void:
+	if mega_sim_active:
+		_mega_halt_selected()
+		return
 	var n := 0
 	for u in selection:
 		if _selectable(u):
@@ -1809,6 +1912,9 @@ func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
 	return out
 
 func _issue_line_order(a: Vector3, b: Vector3) -> void:
+	if mega_sim_active:
+		_mega_issue_line_order(a, b)
+		return
 	var out: Array = []
 	if battle_phase == BattlePhase.DEPLOYMENT:
 		var ca := clamp_to_deployment_zone(a)
@@ -1829,7 +1935,7 @@ func _issue_line_order(a: Vector3, b: Vector3) -> void:
 
 
 func _open_formation_popup() -> void:
-	if selection.is_empty():
+	if (mega_selection.is_empty() if mega_sim_active else selection.is_empty()):
 		_show_status(Loc.t("status_nothing_selected"))
 		return
 	var menu := _new_popup(FORMATION_POPUP_NAME)
@@ -1850,6 +1956,9 @@ func _on_formation_item(idx: int) -> void:
 
 
 func _apply_formation(kind: String) -> void:
+	if mega_sim_active:
+		_mega_apply_formation(kind)
+		return
 	var n := FormationLayout.apply_formation(selection, squad_shapes, kind,
 			get_viewport().get_camera_3d(), formation_spacing, GameWorld.map_half)
 	if battle_phase == BattlePhase.DEPLOYMENT:
@@ -1867,6 +1976,9 @@ func _apply_formation(kind: String) -> void:
 
 func _update_order_preview() -> void:
 	hud.clear_order_preview()
+	if mega_sim_active:
+		_mega_update_order_preview()
+		return
 	if not _rmb_dragging or selection.is_empty():
 		return
 	var cam := get_viewport().get_camera_3d()
@@ -1890,6 +2002,10 @@ func _process(delta: float) -> void:
 	var sim_scale := get_sim_scale()
 	var sim_delta := delta * sim_scale
 	var sim_active := not battle_over and sim_delta > 0.0
+
+	if mega_sim_active:
+		_mega_process(delta, sim_delta, sim_active)
+		return
 
 	# Only run O(N) array compaction & squad pruning when units were spawned/killed/escaped,
 	# or in small battles (<250 units) where external test code may free nodes directly.
@@ -1994,6 +2110,8 @@ func _step_batched_units(sim_delta: float) -> void:
 
 
 func _count_living_buildings() -> int:
+	if mega_sim_active and mega_sim != null:
+		return mega_sim.alive_buildings
 	var n := 0
 	for b in _building_refs:
 		if b != null and is_instance_valid(b) and not b.dead:
@@ -2078,11 +2196,17 @@ func _physics_process(_delta: float) -> void:
 		tag = "   [DEPLOYMENT]"
 	elif battle_paused:
 		tag = Loc.t("status_paused_tag")
+	var p_cnt := mega_sim.alive_team0 if (mega_sim_active and mega_sim != null) else player_units.size()
 	hud.status_label.text = Loc.t("status_army_counts", [
-		player_units.size(), _count_fighters(enemy_units), tag])
+		p_cnt, _count_fighters(enemy_units), tag])
 
 
 func _count_fighters(list) -> int:
+	if mega_sim_active and mega_sim != null:
+		if list == player_units:
+			return mega_sim.alive_team0
+		if list == enemy_units:
+			return mega_sim.alive_team1
 	if _batch_mode_active:
 		if list == player_units:
 			return player_units.size()
@@ -2152,7 +2276,7 @@ func _maintain_sim(delta: float) -> void:
 	sim.maintain(delta, _all_units, battle_over)
 
 func _rebuild_grid() -> void:
-	sim.rebuild_grid(_all_units)
+	sim.rebuild_grid(_all_units, true)
 
 
 func _on_terrain_changed() -> void:
@@ -2296,3 +2420,602 @@ func _debug_projection() -> void:
 	for u in player_units:
 		var sp := cam.unproject_position(u.global_position + Vector3(0, 1.2, 0))
 		print("[PROJ] %s world=%s screen=%s" % [u.name, u.global_position, sp])
+
+
+# ---------------------------------------------------------------------------
+# Node-less GPU-Resident Mega-Army Simulation Integration (Phase 22)
+# ---------------------------------------------------------------------------
+
+func _spawn_mega_armies(ordered: Array, menu_comps: Array, team_totals: Dictionary) -> void:
+	mega_sim_active = true
+	mega_sim = MegaArmySim.new()
+	mega_sim.init_backend(GameWorld, Settings.gets("sim.combat_backend", "auto"))
+	var total_n := int(team_totals[0]) + int(team_totals[1]) + GameWorld.buildings.size()
+	mega_sim.begin_spawn(total_n)
+	mega_squads.clear()
+	mega_groups.clear()
+	mega_selection = PackedInt32Array()
+	_mega_selected_set.clear()
+	_mega_proxies.clear()
+	squads.clear()
+	squad_teams.clear()
+
+	var def_volley := ranged_order_mode != "melee"
+	var z_span := maxf((GameWorld.map_half - 6.0) * 2.0, 24.0)
+	var x_depth := maxf(GameWorld.map_half * 0.68, 24.0)
+	var team_cursor := {0: 0, 1: 0}
+
+	for team in [0, 1]:
+		var tm_total := maxi(int(team_totals[team]), 1)
+		var avail_area := z_span * x_depth
+		var spacing := clampf(minf(column_gap * 0.85, sqrt(avail_area / float(tm_total)) * 0.84), 1.85, 3.2)
+		var rows_z := maxi(int(floorf(z_span / spacing)), 8)
+		var x_dir := -1.0 if team == 0 else 1.0
+		var x_front := -GameWorld.map_half * 0.28 if team == 0 else GameWorld.map_half * 0.28
+
+		for type_id_v in ordered:
+			var type_id := str(type_id_v)
+			var cnt := 0
+			for entry in menu_comps[team]:
+				if str(entry.get("type", "")) == type_id:
+					cnt = maxi(int(entry.get("count", 0)), 0)
+			if cnt <= 0:
+				continue
+			_squad_counter += 1
+			var sid := _squad_counter
+			squad_teams[sid] = team
+			var slots := PackedInt32Array()
+			slots.resize(cnt)
+			var d: Dictionary = UnitData.get_data(type_id)
+			var v_flag := bool(d.get("default_volley", def_volley))
+			var s_flag := bool(d.get("default_snipe", default_snipe))
+			for i in cnt:
+				var idx_t: int = int(team_cursor[team])
+				team_cursor[team] = idx_t + 1
+				var col_z: int = idx_t % rows_z
+				var rank_x: int = idx_t / rows_z
+				var px := clampf(x_front + float(rank_x) * spacing * x_dir,
+						-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
+				var pz := clampf(-z_span * 0.5 + float(col_z) * spacing,
+						-GameWorld.map_half + 4.0, GameWorld.map_half - 4.0)
+				var py := float(GameWorld.height_at(px, pz)) if GameWorld.has_method("height_at") else 0.0
+				slots[i] = mega_sim.add_unit(type_id, team, Vector3(px, py, pz), sid, false, null, v_flag, s_flag)
+			mega_squads[sid] = slots
+
+	# Spawn static destructible Building nodes and register them in MegaArmySim.
+	_spawn_buildings()
+	for b in _building_refs:
+		if b != null and is_instance_valid(b):
+			mega_sim.add_unit("building", 2, b.global_position, -1, true, b)
+
+	mega_sim.finalize_spawn()
+	if unit_renderer != null:
+		unit_renderer.setup_mega_sim(mega_sim, GameWorld.map_half)
+
+	_battle_start_msec = Time.get_ticks_msec()
+	_initial_fighters[0] = mega_sim.initial_fighters_0
+	_initial_fighters[1] = mega_sim.initial_fighters_1
+	_spawn_layout_clean = true
+	_pane_dirty = true
+	_emit_mod_hook("unit_spawn_batch", {
+		"mgr": self,
+		"mega_sim": mega_sim,
+		"count": mega_sim.count,
+		"team0": mega_sim.initial_fighters_0,
+		"team1": mega_sim.initial_fighters_1,
+	})
+
+
+func _mega_process(delta: float, sim_delta: float, sim_active: bool) -> void:
+	if mega_sim == null:
+		return
+	var need_step := sim_active or mega_sim._orders_dirty
+	if need_step:
+		var step_res := mega_sim.step(sim_delta if sim_active else 0.0, sim_active, separation_push)
+		if unit_renderer != null:
+			unit_renderer.sync_mega_sim(mega_sim)
+		escaped_survivors[0] = mega_sim.escaped_team0
+		escaped_survivors[1] = mega_sim.escaped_team1
+		var d0 := int(step_res.get("deaths_0", 0))
+		var d1 := int(step_res.get("deaths_1", 0))
+		if d0 > 0 or d1 > 0:
+			_emit_mod_hook("unit_death_batch", {
+				"mgr": self, "mega_sim": mega_sim, "deaths_0": d0, "deaths_1": d1
+			})
+
+	if sim_active:
+		_tick_nightfall(sim_delta)
+		_emit_mod_hook("battle_tick", {"delta": delta, "sim_delta": sim_delta, "mgr": self})
+		_perf_log_timer -= delta
+		if _perf_log_timer <= 0.0:
+			_perf_log_timer = 10.0
+			var gl_p := get_node_or_null("/root/GameLogger")
+			if gl_p != null:
+				gl_p.perf("MegaBattleTick", {
+					"units": mega_sim.count,
+					"p_alive": mega_sim.alive_team0,
+					"e_alive": mega_sim.alive_team1,
+					"sim_ms": snappedf(mega_sim.last_step_ms, 0.01),
+					"backend": mega_sim.active_backend,
+				})
+
+	hud.tick_toast(delta)
+	_pane_refresh -= delta
+	if _pane_refresh <= 0.0:
+		_pane_refresh = maxf(_pane_refresh_interval * 2.0, 0.45)
+		if not _pane_box_dragging and (sim_active or _pane_dirty):
+			_refresh_pane()
+
+	if not battle_over:
+		_check_victory()
+
+
+func _mega_set_selection(slots: PackedInt32Array) -> void:
+	mega_selection = slots
+	_mega_selected_set.clear()
+	for s in slots:
+		_mega_selected_set[s] = true
+	if mega_sim != null:
+		mega_sim.set_selection_slots(slots)
+		if battle_phase == BattlePhase.DEPLOYMENT or battle_paused:
+			mega_sim.step(0.0, false, separation_push)
+			if unit_renderer != null:
+				unit_renderer.sync_mega_sim(mega_sim)
+	hud.update_ranged_toggle()
+	hud.update_snipe_toggle()
+	hud.refresh_abilities()
+	_pane_dirty = true
+
+
+func _mega_clear_selection() -> void:
+	_mega_set_selection(PackedInt32Array())
+
+
+func _mega_select_all() -> void:
+	if mega_sim == null:
+		return
+	var out: Array[int] = []
+	for i in mega_sim.count:
+		if mega_sim.team[i] == 0 and mega_sim.is_bldg[i] == 0 \
+				and not mega_sim.is_unit_dead(i) and not mega_sim.is_unit_routed(i):
+			out.append(i)
+	_mega_set_selection(PackedInt32Array(out))
+
+
+func _mega_click_select(screen_pos: Vector2) -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null or mega_sim == null:
+		return
+	var best := -1
+	var best_d := click_pick_radius_px
+	var rf := mega_sim.render_floats
+	var cam_pos := cam.global_position
+	var cam_z := cam.global_basis.z
+	for i in mega_sim.count:
+		if mega_sim.team[i] != 0 or mega_sim.is_bldg[i] != 0:
+			continue
+		var o := i * 8
+		var vf := int(roundf(rf[o + 5]))
+		if (vf & (MegaArmySim.VIS_DEAD | MegaArmySim.VIS_ROUTED)) != 0:
+			continue
+		var wp := Vector3(rf[o], rf[o + 1] + 1.0, rf[o + 2])
+		if (wp - cam_pos).dot(cam_z) > 0.0:
+			continue
+		var d := screen_pos.distance_to(cam.unproject_position(wp))
+		if d < best_d:
+			best_d = d
+			best = i
+	if best < 0:
+		_mega_clear_selection()
+		return
+	var sid := mega_sim.squad_id[best]
+	if sid >= 0 and mega_squads.has(sid):
+		var out: Array[int] = []
+		for s in (mega_squads[sid] as PackedInt32Array):
+			if not mega_sim.is_unit_dead(s) and not mega_sim.is_unit_routed(s):
+				out.append(s)
+		_mega_set_selection(PackedInt32Array(out))
+	else:
+		_mega_set_selection(PackedInt32Array([best]))
+
+
+func _mega_box_select() -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null or mega_sim == null:
+		return
+	var rect := Rect2(
+		Vector2(minf(_drag_start.x, _drag_end.x), minf(_drag_start.y, _drag_end.y)),
+		(_drag_end - _drag_start).abs()
+	)
+	var out: Array[int] = []
+	var rf := mega_sim.render_floats
+	var cam_pos := cam.global_position
+	var cam_z := cam.global_basis.z
+	for i in mega_sim.count:
+		if mega_sim.team[i] != 0 or mega_sim.is_bldg[i] != 0:
+			continue
+		var o := i * 8
+		var vf := int(roundf(rf[o + 5]))
+		if (vf & (MegaArmySim.VIS_DEAD | MegaArmySim.VIS_ROUTED)) != 0:
+			continue
+		var wp := Vector3(rf[o], rf[o + 1] + 1.0, rf[o + 2])
+		if (wp - cam_pos).dot(cam_z) > 0.0:
+			continue
+		if rect.has_point(cam.unproject_position(wp)):
+			out.append(i)
+	_mega_set_selection(PackedInt32Array(out))
+
+
+func _mega_assign_group(n: int) -> void:
+	if mega_selection.is_empty():
+		_show_status(Loc.t("status_nothing_selected"))
+		return
+	mega_groups[n] = mega_selection.duplicate()
+	_show_status(Loc.t("status_grouped", [mega_selection.size(), n]))
+
+
+func _mega_select_group(n: int) -> void:
+	if not mega_groups.has(n) or mega_sim == null:
+		_mega_clear_selection()
+		return
+	var out: Array[int] = []
+	for s in (mega_groups[n] as PackedInt32Array):
+		if not mega_sim.is_unit_dead(s) and not mega_sim.is_unit_routed(s):
+			out.append(s)
+	_mega_set_selection(PackedInt32Array(out))
+
+
+func _mega_proxy_for(slot: int):
+	if _mega_proxies.has(slot):
+		return _mega_proxies[slot]
+	var p := MegaUnitProxy.new(mega_sim, slot)
+	_mega_proxies[slot] = p
+	return p
+
+
+func _mega_squad_proxies(sid: int, max_count: int = 120) -> Array:
+	var out: Array = []
+	if mega_sim == null or not mega_squads.has(sid):
+		return out
+	for s in (mega_squads[sid] as PackedInt32Array):
+		if not mega_sim.is_unit_dead(s) and not mega_sim.is_unit_routed(s):
+			out.append(_mega_proxy_for(s))
+			if out.size() >= max_count:
+				break
+	return out
+
+
+func _mega_pane_sections() -> Array:
+	var sections: Array = []
+	if mega_sim == null:
+		return sections
+	var rf := mega_sim.render_floats
+	var sids := mega_squads.keys()
+	sids.sort()
+	var sel_secs: Array = []
+	var unsel_secs: Array = []
+	for sid_v in sids:
+		var sid := int(sid_v)
+		if int(squad_teams.get(sid, 0)) != 0:
+			continue
+		var slots: PackedInt32Array = mega_squads[sid]
+		var alive_n := 0
+		var hp_sum := 0.0
+		var any_sel := false
+		var first_slot := -1
+		for s in slots:
+			var o := s * 8
+			var vf := int(roundf(rf[o + 5]))
+			if (vf & (MegaArmySim.VIS_DEAD | MegaArmySim.VIS_ROUTED)) != 0:
+				continue
+			alive_n += 1
+			hp_sum += rf[o + 6]
+			if first_slot < 0:
+				first_slot = s
+			if _mega_selected_set.has(s):
+				any_sel = true
+		if alive_n == 0:
+			continue
+		var tid := mega_sim.get_unit_type_id(first_slot)
+		var is_rng := bool(UnitData.get_data(tid).get("ranged", false))
+		var sec := {
+			"header": Loc.t("pane_squad_header", [sid, ""]),
+			"squad": sid,
+			"units": [],
+			"mega_summary": {
+				"count": alive_n,
+				"avg_hp": int(roundf(hp_sum / float(alive_n) * 100.0)),
+				"type_id": tid,
+				"selected": any_sel,
+				"any_ranged": is_rng,
+				"volley": mega_sim.is_unit_volley(first_slot),
+				"snipe": mega_sim.is_unit_snipe(first_slot),
+			},
+		}
+		if any_sel:
+			sel_secs.append(sec)
+		else:
+			unsel_secs.append(sec)
+	sections.append_array(sel_secs)
+	sections.append_array(unsel_secs)
+	return sections
+
+
+func _mega_on_squad_row(sid: int) -> void:
+	if mega_sim == null or not mega_squads.has(sid):
+		return
+	var ctrl := _ctrl_held_at_press or Input.is_key_pressed(KEY_CTRL)
+	var live_slots: Array[int] = []
+	var all_sel := true
+	for s in (mega_squads[sid] as PackedInt32Array):
+		if not mega_sim.is_unit_dead(s) and not mega_sim.is_unit_routed(s):
+			live_slots.append(s)
+			if not _mega_selected_set.has(s):
+				all_sel = false
+	if not ctrl:
+		_mega_set_selection(PackedInt32Array(live_slots))
+	else:
+		var next_set := _mega_selected_set.duplicate()
+		if all_sel and not live_slots.is_empty():
+			for s in live_slots:
+				next_set.erase(s)
+		else:
+			for s in live_slots:
+				next_set[s] = true
+		var next_arr: Array[int] = []
+		for k in next_set.keys():
+			next_arr.append(int(k))
+		_mega_set_selection(PackedInt32Array(next_arr))
+	_refresh_pane()
+
+
+func _mega_apply_squad_box_select(sids: Array, ctrl: bool) -> void:
+	if mega_sim == null:
+		return
+	var hit_slots: Array[int] = []
+	var all_sel := true
+	for sid_v in sids:
+		var sid := int(sid_v)
+		if not mega_squads.has(sid):
+			continue
+		for s in (mega_squads[sid] as PackedInt32Array):
+			if not mega_sim.is_unit_dead(s) and not mega_sim.is_unit_routed(s):
+				hit_slots.append(s)
+				if not _mega_selected_set.has(s):
+					all_sel = false
+	if not ctrl:
+		_mega_set_selection(PackedInt32Array(hit_slots))
+	else:
+		var next_set := _mega_selected_set.duplicate()
+		if all_sel and not hit_slots.is_empty():
+			for s in hit_slots:
+				next_set.erase(s)
+		else:
+			for s in hit_slots:
+				next_set[s] = true
+		var next_arr: Array[int] = []
+		for k in next_set.keys():
+			next_arr.append(int(k))
+		_mega_set_selection(PackedInt32Array(next_arr))
+	_refresh_pane()
+
+
+func _mega_block_goals(point: Vector3, slots: PackedInt32Array, kind: String = "default") -> PackedVector3Array:
+	var n := slots.size()
+	var out := PackedVector3Array()
+	out.resize(n)
+	if n == 0:
+		return out
+	var sp := clampf(formation_spacing * 0.72, 2.0, 3.0)
+	var cols := maxi(int(ceilf(sqrt(float(n) * 2.2))), 1)
+	if kind == "line":
+		cols = maxi(int(ceilf(sqrt(float(n) * 5.0))), 1)
+	elif kind == "column":
+		cols = maxi(int(ceilf(sqrt(float(n) * 0.35))), 1)
+	elif kind == "skirmish":
+		sp *= 1.55
+	var rows := maxi(int(ceilf(float(n) / float(cols))), 1)
+	var bound := GameWorld.map_half - 4.0
+	for i in n:
+		var c: int = i % cols
+		var r: int = i / cols
+		var ox := 0.0
+		var oz := 0.0
+		if kind == "circle":
+			var ring := int(floorf(sqrt(float(i) / PI)))
+			var ang := float(i) * 2.3999632
+			var rad := sp * 0.75 * sqrt(float(i))
+			ox = cos(ang) * rad
+			oz = sin(ang) * rad
+		elif kind == "wedge":
+			var rw := int(floorf((sqrt(8.0 * float(i) + 1.0) - 1.0) * 0.5))
+			var ci := i - (rw * (rw + 1)) / 2
+			ox = -float(rw) * sp
+			oz = (float(ci) - float(rw) * 0.5) * sp
+		else:
+			ox = -(float(r) - float(rows - 1) * 0.5) * sp
+			oz = (float(c) - float(cols - 1) * 0.5) * sp
+		var gx := clampf(point.x + ox, -bound, bound)
+		var gz := clampf(point.z + oz, -bound, bound)
+		var gy := float(GameWorld.height_at(gx, gz)) if GameWorld.has_method("height_at") else 0.0
+		out[i] = Vector3(gx, gy, gz)
+	return out
+
+
+func _mega_line_goals(a: Vector3, b: Vector3, slots: PackedInt32Array) -> PackedVector3Array:
+	var n := slots.size()
+	var out := PackedVector3Array()
+	out.resize(n)
+	if n == 0:
+		return out
+	var span := Vector3(b.x - a.x, 0.0, b.z - a.z)
+	var length := maxf(span.length(), 1.0)
+	var dir := span / length
+	# Behind-the-line depth vector (same convention as FormationLayout)
+	var back := Vector3(-dir.z, 0.0, dir.x)
+	var sp := clampf(formation_spacing * 0.72, 2.0, 3.0)
+	var cols := maxi(int(floorf(length / sp)) + 1, 1)
+	var bound := GameWorld.map_half - 4.0
+	for i in n:
+		var c: int = i % cols
+		var r: int = i / cols
+		var t := (float(c) / float(maxi(cols - 1, 1))) if cols > 1 else 0.5
+		var base := a.lerp(b, t)
+		var p := base + back * (float(r) * sp)
+		var gx := clampf(p.x, -bound, bound)
+		var gz := clampf(p.z, -bound, bound)
+		var gy := float(GameWorld.height_at(gx, gz)) if GameWorld.has_method("height_at") else 0.0
+		out[i] = Vector3(gx, gy, gz)
+	return out
+
+
+func _mega_issue_orders_to(point: Vector3) -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		return
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		var cp := clamp_to_deployment_zone(point)
+		var goals := _mega_block_goals(cp, mega_selection)
+		for i in goals.size():
+			goals[i] = clamp_to_deployment_zone(goals[i])
+		mega_sim.snap_positions(mega_selection, goals)
+		mega_sim.step(0.0, false, separation_push)
+		if unit_renderer != null:
+			unit_renderer.sync_mega_sim(mega_sim)
+		return
+	point = _clamp_map_point(point)
+	var foe_slot := mega_sim.find_nearest_enemy_slot(point, 5.0)
+	if foe_slot >= 0:
+		mega_sim.issue_attack_order(mega_selection, foe_slot)
+		return
+	var goals := _mega_block_goals(point, mega_selection)
+	mega_sim.issue_move_orders(mega_selection, goals)
+
+
+func _mega_issue_line_order(a: Vector3, b: Vector3) -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		return
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		var ca := clamp_to_deployment_zone(a)
+		var cb := clamp_to_deployment_zone(b)
+		var goals := _mega_line_goals(ca, cb, mega_selection)
+		for i in goals.size():
+			goals[i] = clamp_to_deployment_zone(goals[i])
+		mega_sim.snap_positions(mega_selection, goals)
+		mega_sim.step(0.0, false, separation_push)
+		if unit_renderer != null:
+			unit_renderer.sync_mega_sim(mega_sim)
+		_show_status(Loc.t("status_line_up", [mega_selection.size()]))
+		return
+	var goals := _mega_line_goals(_clamp_map_point(a), _clamp_map_point(b), mega_selection)
+	mega_sim.issue_move_orders(mega_selection, goals)
+	_show_status(Loc.t("status_line_up", [mega_selection.size()]))
+
+
+func _mega_apply_formation(kind: String) -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		return
+	var center := Vector3.ZERO
+	var sample_n := mini(mega_selection.size(), 64)
+	var stride := maxi(mega_selection.size() / sample_n, 1)
+	var cnt := 0
+	var k := 0
+	while k < mega_selection.size():
+		center += mega_sim.get_unit_pos(mega_selection[k])
+		cnt += 1
+		k += stride
+	if cnt > 0:
+		center /= float(cnt)
+	var goals := _mega_block_goals(center, mega_selection, kind)
+	if battle_phase == BattlePhase.DEPLOYMENT:
+		for i in goals.size():
+			goals[i] = clamp_to_deployment_zone(goals[i])
+		mega_sim.snap_positions(mega_selection, goals)
+		mega_sim.step(0.0, false, separation_push)
+		if unit_renderer != null:
+			unit_renderer.sync_mega_sim(mega_sim)
+	else:
+		mega_sim.issue_move_orders(mega_selection, goals)
+	_show_status(Loc.t("status_formation", [kind.capitalize(), mega_selection.size()]))
+
+
+func _mega_halt_selected() -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		_show_status(Loc.t("status_halt_none"))
+		return
+	mega_sim.issue_halt(mega_selection)
+	_show_status(Loc.t("status_halted", [mega_selection.size()]))
+
+
+func _mega_retreat_selected() -> void:
+	if mega_sim == null or mega_selection.is_empty():
+		_show_status(Loc.t("status_nothing_selected"))
+		return
+	mega_sim.issue_retreat(mega_selection)
+	_show_status(Loc.t("status_retreat_ordered", [mega_selection.size()]))
+
+
+func _mega_update_order_preview() -> void:
+	if not _rmb_dragging or mega_selection.is_empty() or mega_sim == null:
+		return
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var point := _clamp_map_point(_ground_point_from_screen(_last_mouse_pos))
+	var over_enemy := mega_sim.find_nearest_enemy_slot(point, 5.0) >= 0
+	var col := Color(1.0, 0.45, 0.45, 0.9) if over_enemy else Color(0.6, 1.0, 0.7, 0.9)
+	var line_min_px := Settings.getf("ui.line_drag_min_px", 48.0)
+	var is_line := mega_selection.size() > 1 and _last_mouse_pos.distance_to(_drag_start) > line_min_px
+	var goals := _mega_line_goals(_clamp_map_point(_line_start), point, mega_selection) \
+			if is_line else _mega_block_goals(point, mega_selection)
+	var arr: Array = []
+	var stride := maxi(goals.size() / 160, 1)
+	var i := 0
+	while i < goals.size():
+		arr.append(goals[i])
+		i += stride
+	hud.draw_order_preview(cam, col, _line_start, point, is_line, arr)
+
+
+# ---------------------------------------------------------------------------
+# Unified ID-Based Mod API (works identically in Mega-Sim & standard modes)
+# ---------------------------------------------------------------------------
+
+func get_unit_count() -> int:
+	return mega_sim.count if (mega_sim_active and mega_sim != null) else _all_units.size()
+
+
+func get_unit_hp(slot: int) -> float:
+	if mega_sim_active and mega_sim != null:
+		return mega_sim.get_unit_hp(slot)
+	var u = sim.unit_by_sim_index(slot)
+	return float(u.hp) if u != null else 0.0
+
+
+func set_unit_hp(slot: int, value: float) -> void:
+	if mega_sim_active and mega_sim != null:
+		mega_sim.set_unit_hp(slot, value)
+		return
+	var u = sim.unit_by_sim_index(slot)
+	if u != null and not u.dead:
+		u.hp = clampf(value, 0.0, float(u.max_hp))
+
+
+func get_unit_pos(slot: int) -> Vector3:
+	if mega_sim_active and mega_sim != null:
+		return mega_sim.get_unit_pos(slot)
+	var u = sim.unit_by_sim_index(slot)
+	return u.global_position if u != null else Vector3.ZERO
+
+
+func get_unit_morale(slot: int) -> float:
+	if mega_sim_active and mega_sim != null:
+		return mega_sim.get_unit_morale(slot)
+	var u = sim.unit_by_sim_index(slot)
+	return float(u.morale) if u != null else 0.0
+
+
+func get_unit_team(slot: int) -> int:
+	if mega_sim_active and mega_sim != null:
+		return mega_sim.get_unit_team(slot)
+	var u = sim.unit_by_sim_index(slot)
+	return int(u.team) if u != null else -1

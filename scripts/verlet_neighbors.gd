@@ -37,7 +37,14 @@ var ids := PackedInt32Array()      # stable unit.sim_index
 
 var _build_pos_x := PackedFloat32Array()
 var _build_pos_z := PackedFloat32Array()
-var _cells := {}          # Vector2i -> Array[int] (slot indices)
+var _gx0 := 0
+var _gz0 := 0
+var _gw := 1
+var _gh := 1
+var _cell_start := PackedInt32Array()
+var _cell_count := PackedInt32Array()
+var _sorted_slots := PackedInt32Array()
+var _slot_cell := PackedInt32Array()
 var slot_of_id := {}      # sim_index -> slot index
 var offsets := PackedInt32Array()   # size = count + 1
 var neighbors := PackedInt32Array() # flat neighbor slot indices
@@ -114,9 +121,18 @@ func rebuild(live_units: Array, mhash: int = -1) -> void:
 	_build_pos_x.resize(n)
 	_build_pos_z.resize(n)
 	slot_of_id.clear()
-	_cells.clear()
+
+	if n == 0:
+		offsets.resize(1); offsets[0] = 0
+		neighbors.resize(0)
+		rebuild_count += 1
+		return
 
 	var inv_cell := 1.0 / maxf(cell_size, 1.0)
+	var min_cx := 2147483647
+	var max_cx := -2147483647
+	var min_cz := 2147483647
+	var max_cz := -2147483647
 	for i in n:
 		var u = live_units[i]
 		var px: float = u.global_position.x
@@ -134,14 +150,42 @@ func rebuild(live_units: Array, mhash: int = -1) -> void:
 		var sid := int(u.sim_index)
 		ids[i] = sid
 		slot_of_id[sid] = i
-		var ck := Vector2i(int(floori(px * inv_cell)), int(floori(pz * inv_cell)))
-		if not _cells.has(ck):
-			_cells[ck] = []
-		(_cells[ck] as Array).append(i)
+		var cx := int(floori(px * inv_cell))
+		var cz := int(floori(pz * inv_cell))
+		if cx < min_cx: min_cx = cx
+		if cx > max_cx: max_cx = cx
+		if cz < min_cz: min_cz = cz
+		if cz > max_cz: max_cz = cz
 
-	# Build compact CSR Verlet neighbor list within r_list = r_cutoff + r_skin,
-	# capped to MAX_NEIGHBORS_PER_SLOT per unit so dense 2,000+ unit formations
-	# stay strictly O(N) without blowing up neighbor memory or RVO2 cost.
+	# Flat counting-sort uniform grid (zero Dictionary<Vector2i, Array> allocations).
+	_gx0 = min_cx
+	_gz0 = min_cz
+	_gw = maxi(max_cx - min_cx + 1, 1)
+	_gh = maxi(max_cz - min_cz + 1, 1)
+	var total_cells := _gw * _gh
+	_cell_count.resize(total_cells)
+	_cell_count.fill(0)
+	_slot_cell.resize(n)
+	for i in n:
+		var c := (int(floori(pos_z[i] * inv_cell)) - _gz0) * _gw + (int(floori(pos_x[i] * inv_cell)) - _gx0)
+		_slot_cell[i] = c
+		_cell_count[c] += 1
+
+	_cell_start.resize(total_cells)
+	var acc := 0
+	for c in total_cells:
+		_cell_start[c] = acc
+		acc += _cell_count[c]
+
+	var write_ptr := _cell_start.duplicate()
+	_sorted_slots.resize(n)
+	for i in n:
+		var c := _slot_cell[i]
+		var dst := write_ptr[c]
+		_sorted_slots[dst] = i
+		write_ptr[c] = dst + 1
+
+	# Build compact CSR Verlet neighbor list within r_list = r_cutoff + r_skin.
 	var r_list := r_cutoff + r_skin
 	var r_list2 := r_list * r_list
 	offsets.resize(n + 1)
@@ -150,15 +194,23 @@ func rebuild(live_units: Array, mhash: int = -1) -> void:
 		offsets[i] = flat.size()
 		var px := pos_x[i]
 		var pz := pos_z[i]
-		var cx := int(floori(px * inv_cell))
-		var cz := int(floori(pz * inv_cell))
+		var cx := int(floori(px * inv_cell)) - _gx0
+		var cz := int(floori(pz * inv_cell)) - _gz0
+		var x_lo := maxi(cx - 1, 0)
+		var x_hi := mini(cx + 1, _gw - 1)
+		var z_lo := maxi(cz - 1, 0)
+		var z_hi := mini(cz + 1, _gh - 1)
 		var added := 0
-		for dx_c in range(-1, 2):
+		for ncz in range(z_lo, z_hi + 1):
 			if added >= MAX_NEIGHBORS_PER_SLOT:
 				break
-			for dz_c in range(-1, 2):
-				var bucket: Array = _cells.get(Vector2i(cx + dx_c, cz + dz_c), [])
-				for j in bucket:
+			var row := ncz * _gw
+			for ncx in range(x_lo, x_hi + 1):
+				var c := row + ncx
+				var st := _cell_start[c]
+				var en := st + _cell_count[c]
+				for k in range(st, en):
+					var j := _sorted_slots[k]
 					if j == i:
 						continue
 					var dx := pos_x[j] - px

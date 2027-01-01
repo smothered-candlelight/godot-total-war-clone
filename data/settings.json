@@ -118,6 +118,7 @@
   },
   "sim": {
     "grid_rebuild_interval": 0.15,
+    "mega_sim_threshold": 600,
     "parallel_scan_interval": 0.5,
     "parallel_min_units": 40,
     "combat_backend": "auto",

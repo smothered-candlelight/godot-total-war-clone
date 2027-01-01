@@ -30,7 +30,17 @@ var pos := PackedVector3Array()   # [cell-slot] position at build time
 var team := PackedInt32Array()    # [cell-slot] team id
 var ids := PackedInt32Array()     # [cell-slot] global sim_index of the unit
 var is_bldg := PackedByteArray()  # [cell-slot] 1 if static building
-var _cells := {}                  # Vector2i cell -> Array[int] cell-slots
+
+# Flat counting-sort cell grid (Phase 22): zero Dictionary<Vector2i, Array>
+# heap allocations per rebuild, cache-friendly O(N) build and O(k) queries.
+var _gx0 := 0
+var _gz0 := 0
+var _gw := 1
+var _gh := 1
+var _cell_start := PackedInt32Array()
+var _cell_count := PackedInt32Array()
+var _sorted_slots := PackedInt32Array()
+var _slot_cell := PackedInt32Array()
 var _team_slots := {}             # team -> PackedInt32Array of non-building slots
 
 
@@ -46,19 +56,64 @@ func build(p_pos: PackedVector3Array, p_team: PackedInt32Array,
 		is_bldg = PackedByteArray()
 		is_bldg.resize(count)
 		is_bldg.fill(0)
-	_cells.clear()
 	_team_slots.clear()
+	if count == 0:
+		_gw = 1
+		_gh = 1
+		_cell_start.resize(1); _cell_start[0] = 0
+		_cell_count.resize(1); _cell_count[0] = 0
+		_sorted_slots.resize(0)
+		return
+
+	var inv_cell := 1.0 / CELL_SIZE
+	var min_cx := int(floori(pos[0].x * inv_cell))
+	var max_cx := min_cx
+	var min_cz := int(floori(pos[0].z * inv_cell))
+	var max_cz := min_cz
+	for i in range(1, count):
+		var cx := int(floori(pos[i].x * inv_cell))
+		var cz := int(floori(pos[i].z * inv_cell))
+		if cx < min_cx: min_cx = cx
+		elif cx > max_cx: max_cx = cx
+		if cz < min_cz: min_cz = cz
+		elif cz > max_cz: max_cz = cz
+
+	_gx0 = min_cx
+	_gz0 = min_cz
+	_gw = maxi(max_cx - min_cx + 1, 1)
+	_gh = maxi(max_cz - min_cz + 1, 1)
+	var total_cells := _gw * _gh
+	_cell_count.resize(total_cells)
+	_cell_count.fill(0)
+	_slot_cell.resize(count)
+
 	var tmp_teams := {}
 	for i in count:
-		var k := _cell_key(pos[i].x, pos[i].z)
-		if not _cells.has(k):
-			_cells[k] = []
-		(_cells[k] as Array).append(i)
+		var cx := int(floori(pos[i].x * inv_cell)) - _gx0
+		var cz := int(floori(pos[i].z * inv_cell)) - _gz0
+		var c := cz * _gw + cx
+		_slot_cell[i] = c
+		_cell_count[c] += 1
 		if is_bldg[i] == 0:
 			var t := team[i]
 			if not tmp_teams.has(t):
 				tmp_teams[t] = []
 			(tmp_teams[t] as Array).append(i)
+
+	_cell_start.resize(total_cells)
+	var acc := 0
+	for c in total_cells:
+		_cell_start[c] = acc
+		acc += _cell_count[c]
+
+	var write_ptr := _cell_start.duplicate()
+	_sorted_slots.resize(count)
+	for i in count:
+		var c := _slot_cell[i]
+		var dst := write_ptr[c]
+		_sorted_slots[dst] = i
+		write_ptr[c] = dst + 1
+
 	for t in tmp_teams:
 		_team_slots[t] = PackedInt32Array(tmp_teams[t])
 
@@ -71,49 +126,74 @@ func _key_at(p: Vector3) -> Vector2i:
 	return _cell_key(p.x, p.z)
 
 
-# Sim-indices of every unit within `radius` of point p. Returns a fresh Array
-# (neighbour sets are tiny thanks to the cutoff), caller may mutate it.
+# Sim-indices of every unit within `radius` of point p.
 func nearby(p: Vector3, radius: float) -> Array:
 	var out: Array = []
+	if count == 0:
+		return out
+	var inv_cell := 1.0 / CELL_SIZE
 	var cr := int(ceilf(radius / CELL_SIZE))
-	var c := _key_at(p) # Vector2i; .y is the z axis
+	var cx0 := int(floori(p.x * inv_cell)) - _gx0
+	var cz0 := int(floori(p.z * inv_cell)) - _gz0
+	var x_lo := maxi(cx0 - cr, 0)
+	var x_hi := mini(cx0 + cr, _gw - 1)
+	var z_lo := maxi(cz0 - cr, 0)
+	var z_hi := mini(cz0 + cr, _gh - 1)
 	var r2 := radius * radius
-	for dx in range(-cr, cr + 1):
-		for dz in range(-cr, cr + 1):
-			var bucket: Array = _cells.get(Vector2i(c.x + dx, c.y + dz), [])
-			for i in bucket:
-				var d := pos[i] - p
-				d.y = 0.0
-				if d.length_squared() <= r2:
+	for cz in range(z_lo, z_hi + 1):
+		var row := cz * _gw
+		for cx in range(x_lo, x_hi + 1):
+			var c := row + cx
+			var st := _cell_start[c]
+			var en := st + _cell_count[c]
+			for k in range(st, en):
+				var i := _sorted_slots[k]
+				var dx := pos[i].x - p.x
+				var dz := pos[i].z - p.z
+				if dx * dx + dz * dz <= r2:
 					out.append(ids[i])
 	return out
 
 
 # Sim-index of the nearest non-building enemy within max_range, or -1.
-# Uses expanding concentric cell shells (capped at 7 cells = 56 m) so long-range
-# queries (e.g. 200 m AI advance) never scan 51x51 empty cells; beyond 56 m it
-# performs a fast strided sample over opposing-team slots in O(1).
 func nearest_enemy(from: Vector3, my_team: int, max_range: float) -> int:
+	if count == 0:
+		return -1
 	var best := -1
 	var best_d2 := max_range * max_range
+	var inv_cell := 1.0 / CELL_SIZE
 	var cr := mini(int(ceilf(max_range / CELL_SIZE)), 7)
-	var c := _key_at(from) # Vector2i; .y is the z axis
+	var cx0 := int(floori(from.x * inv_cell)) - _gx0
+	var cz0 := int(floori(from.z * inv_cell)) - _gz0
 	for ring in range(0, cr + 1):
 		if ring == 0:
-			var b0: Array = _cells.get(c, [])
-			for i in b0:
-				if team[i] == my_team or is_bldg[i] != 0:
-					continue
-				var d := pos[i] - from
-				var d2 := d.length_squared()
-				if d2 < best_d2:
-					best_d2 = d2
-					best = ids[i]
+			if cx0 >= 0 and cx0 < _gw and cz0 >= 0 and cz0 < _gh:
+				var c := cz0 * _gw + cx0
+				var st := _cell_start[c]
+				var en := st + _cell_count[c]
+				for k in range(st, en):
+					var i := _sorted_slots[k]
+					if team[i] == my_team or is_bldg[i] != 0:
+						continue
+					var d := pos[i] - from
+					var d2 := d.length_squared()
+					if d2 < best_d2:
+						best_d2 = d2
+						best = ids[i]
 		else:
 			for dx in range(-ring, ring + 1):
-				for dz in [-ring, ring]:
-					var bucket: Array = _cells.get(Vector2i(c.x + dx, c.y + dz), [])
-					for i in bucket:
+				var cx: int = cx0 + dx
+				if cx < 0 or cx >= _gw:
+					continue
+				for dz_v in [-ring, ring]:
+					var cz: int = cz0 + int(dz_v)
+					if cz < 0 or cz >= _gh:
+						continue
+					var c: int = cz * _gw + cx
+					var st := _cell_start[c]
+					var en := st + _cell_count[c]
+					for k in range(st, en):
+						var i := _sorted_slots[k]
 						if team[i] == my_team or is_bldg[i] != 0:
 							continue
 						var d := pos[i] - from
@@ -122,9 +202,18 @@ func nearest_enemy(from: Vector3, my_team: int, max_range: float) -> int:
 							best_d2 = d2
 							best = ids[i]
 			for dz in range(-ring + 1, ring):
-				for dx in [-ring, ring]:
-					var bucket: Array = _cells.get(Vector2i(c.x + dx, c.y + dz), [])
-					for i in bucket:
+				var cz: int = cz0 + dz
+				if cz < 0 or cz >= _gh:
+					continue
+				for dx_v in [-ring, ring]:
+					var cx: int = cx0 + int(dx_v)
+					if cx < 0 or cx >= _gw:
+						continue
+					var c: int = cz * _gw + cx
+					var st := _cell_start[c]
+					var en := st + _cell_count[c]
+					for k in range(st, en):
+						var i := _sorted_slots[k]
 						if team[i] == my_team or is_bldg[i] != 0:
 							continue
 						var d := pos[i] - from
@@ -132,7 +221,6 @@ func nearest_enemy(from: Vector3, my_team: int, max_range: float) -> int:
 						if d2 < best_d2:
 							best_d2 = d2
 							best = ids[i]
-		# Once we found a foe closer than the inner edge of the next ring, stop!
 		if best >= 0:
 			var inner_r := float(ring) * CELL_SIZE
 			if best_d2 <= inner_r * inner_r:

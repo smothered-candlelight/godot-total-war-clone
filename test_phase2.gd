@@ -3163,6 +3163,47 @@ func _run_phase21_tests(mgr, _cam) -> void:
 	check("fps_counter mod pack discovered and HUD button registered",
 			fps_found and mgr.hud.mod_bar.find_child("ModBtn_fps_counter_toggle", true, false) != null)
 
+	# --- Phase 22: Tier 1 + GPU MegaArmySim + Colossal 6x + ID Mod API -------
+	var gs22 := get_node_or_null("/root/GameSetup")
+	if gs22 != null:
+		check("Colossal (6x) map size tier registered with 15,000/team cap",
+				int(gs22.army_unit_cap("colossal")) >= 15000 and gs22.map_size_scale("colossal") >= 6.0)
+	var gw22 := get_node_or_null("/root/GameWorld")
+	if gw22 != null and gw22.has_method("get_baked_terrain_lut"):
+		var lut: Dictionary = gw22.get_baked_terrain_lut()
+		check("GameWorld bakes 2D height & speed LUT for O(1) CPU + GPU sampling",
+				int(lut.get("res", 0)) >= 128 and (lut.get("heights", PackedFloat32Array()) as PackedFloat32Array).size() == int(lut["res"]) * int(lut["res"]))
+	check("GPU MegaArmySim compute shader & zero-copy render shaders exist",
+			FileAccess.file_exists("res://shaders/sim_mega.glsl")
+			and FileAccess.file_exists("res://shaders/unit_instanced.gdshader")
+			and FileAccess.file_exists("res://shaders/ring_instanced.gdshader"))
+
+	var MegaSim := load("res://scripts/mega_army_sim.gd")
+	var ms = MegaSim.new()
+	ms.init_backend(gw22, "auto")
+	ms.begin_spawn(40)
+	for i in 20:
+		ms.add_unit("sword", 0, Vector3(-1.5, 0.0, float(i) * 2.0), 1)
+		ms.add_unit("sword", 1, Vector3(1.5, 0.0, float(i) * 2.0), 2)
+	ms.finalize_spawn()
+	check("MegaArmySim spawns 40 units in flat SoA with exact team counts",
+			ms.count == 40 and ms.alive_team0 == 20 and ms.alive_team1 == 20)
+	ms.snap_positions(PackedInt32Array([0]), PackedVector3Array([Vector3(-20.0, 0.0, 5.0)]))
+	ms.step(0.0, false, 1.0)
+	check("MegaArmySim deployment snap teleports slot idempotently",
+			ms.get_unit_pos(0).distance_to(Vector3(-20.0, ms.get_unit_pos(0).y, 5.0)) < 0.2)
+	var hp_pre := float(ms.get_unit_hp(2))
+	for _k in 40:
+		ms.step(0.1, true, 1.0)
+	var damaged_or_dead: bool = float(ms.get_unit_hp(2)) < hp_pre or int(ms.dead_team0) > 0 or int(ms.dead_team1) > 0
+	check("MegaArmySim advances movement, avoidance, and combat damage", damaged_or_dead)
+	ms.dispose()
+
+	check("BattleManager exposes unified ID-based Mod API",
+			mgr.has_method("get_unit_count") and mgr.has_method("get_unit_hp")
+			and mgr.has_method("set_unit_hp") and mgr.has_method("get_unit_pos")
+			and mgr.has_method("get_unit_morale"))
+
 
 static func _write_text(path: String, content: String) -> void:
 	var f := FileAccess.open(path, FileAccess.WRITE)

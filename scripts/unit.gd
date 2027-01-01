@@ -156,6 +156,12 @@ var batch_managed := false # when true, BattleManager drives step_sim() in slice
 # Cached BattleManager (the parent). Null when running standalone
 # (e.g. `godot -s test_combat.gd`), in which case brute-force fallbacks run.
 var _mgr = null
+var _mod_loader_cached = null
+var _mod_loader_checked := false
+var _atk_range_c := 2.4
+var _is_ranged_c := false
+var _chase_range_c := 4.4
+var _imm_threat_c := IMMEDIATE_THREAT_MIN
 
 var _blob: MeshInstance3D
 var _label: Label3D
@@ -197,6 +203,10 @@ func setup(p_type_id: String, p_team: int, p_lightweight: bool = false) -> void:
 	_action_target = null
 	duel_partner = null
 	_apply_body_size(data)
+	_atk_range_c = float(data["atk_range"])
+	_is_ranged_c = bool(data["ranged"])
+	_chase_range_c = _atk_range_c * CHASE_RANGE_FACTOR if _is_ranged_c else _atk_range_c + 2.0
+	_imm_threat_c = IMMEDIATE_THREAT_MIN if _is_ranged_c else maxf(_atk_range_c + 1.5, IMMEDIATE_THREAT_MIN)
 	_build_visuals(data)
 
 
@@ -440,18 +450,13 @@ func _has_ammo() -> bool:
 
 # Max distance at which this unit will consider an enemy worth chasing/fighting.
 func chase_range() -> float:
-	var data: Dictionary = UnitData.get_data(type_id)
-	var atk_range := float(data["atk_range"])
-	return atk_range * CHASE_RANGE_FACTOR if bool(data["ranged"]) else atk_range + 2.0
+	return _chase_range_c
 
 
 # Distance within which an intervening enemy counts as an immediate threat
 # that should be engaged before continuing toward a distant designated target.
 func immediate_threat_range() -> float:
-	var data: Dictionary = UnitData.get_data(type_id)
-	if bool(data["ranged"]):
-		return IMMEDIATE_THREAT_MIN
-	return maxf(float(data["atk_range"]) + 1.5, IMMEDIATE_THREAT_MIN)
+	return _imm_threat_c
 
 
 # Maintain the designated attack target: if the target died and belonged to a
@@ -551,7 +556,10 @@ func _request_scan(chase_range: float) -> void:
 
 
 func _mod_loader():
-	return get_node_or_null("/root/ModLoader")
+	if not _mod_loader_checked:
+		_mod_loader_checked = true
+		_mod_loader_cached = get_node_or_null("/root/ModLoader")
+	return _mod_loader_cached
 
 
 func _is_hostile_to(other_team: int) -> bool:

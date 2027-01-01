@@ -659,7 +659,7 @@ func refresh_pane(sections: Array) -> void:
 			inner.add_theme_constant_override("separation", 1)
 			box.add_child(inner)
 			if sec.has("squad"):
-				var sb_row := _make_squad_row(int(sec["squad"]), sec["units"])
+				var sb_row := _make_squad_row(int(sec["squad"]), sec["units"], sec.get("mega_summary", {}))
 				_squad_rows_map[int(sec["squad"])] = sb_row
 				inner.add_child(sb_row)
 			else:
@@ -715,7 +715,9 @@ func _sections_signature(sections: Array) -> String:
 	for sec in sections:
 		var hdr: String = str(sec["header"])
 		if sec.has("squad"):
-			parts.append("S:%d:%s:%d" % [int(sec["squad"]), hdr, (sec["units"] as Array).size()])
+			var ms: Dictionary = sec.get("mega_summary", {})
+			var cnt := int(ms.get("count", (sec["units"] as Array).size()))
+			parts.append("S:%d:%s:%d" % [int(sec["squad"]), hdr, cnt])
 		else:
 			var list: Array = sec["units"]
 			var cap := mini(list.size(), MAX_LOOSE_ROWS)
@@ -732,7 +734,7 @@ func _update_pane_rows_in_place(sections: Array) -> void:
 			var sid := int(sec["squad"])
 			var b: Button = _squad_rows_map.get(sid, null)
 			if b != null and is_instance_valid(b):
-				_populate_squad_row(b, sid, sec["units"])
+				_populate_squad_row(b, sid, sec["units"], sec.get("mega_summary", {}))
 		else:
 			var list: Array = sec["units"]
 			var cap := mini(list.size(), MAX_LOOSE_ROWS)
@@ -936,20 +938,42 @@ func _populate_unit_row(b: Button, u) -> void:
 			_apply_row_style(b, accent, font_color_for(sel), sel)
 
 
-func _make_squad_row(sid: int, members: Array) -> Button:
+func _make_squad_row(sid: int, members: Array, mega_summary: Dictionary = {}) -> Button:
 	var b := Button.new()
 	b.name = "SquadRow_%d" % sid
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", Settings.geti("ui.pane_row_font", 12))
 	b.set_meta("squad_id", sid)
 	b.tooltip_text = Loc.t("pane_squad_row_tooltip", [sid])
-	_populate_squad_row(b, sid, members)
+	_populate_squad_row(b, sid, members, mega_summary)
 	b.gui_input.connect(mgr._on_row_gui_input.bind(b))
 	b.pressed.connect(mgr._on_squad_row.bind(sid))
 	return b
 
 
-func _populate_squad_row(b: Button, sid: int, members: Array) -> void:
+func _populate_squad_row(b: Button, sid: int, members: Array, mega_summary: Dictionary = {}) -> void:
+	if not mega_summary.is_empty():
+		var mcnt := int(mega_summary.get("count", 0))
+		var mavg := int(mega_summary.get("avg_hp", 100))
+		var mtid := str(mega_summary.get("type_id", "sword"))
+		var msel := bool(mega_summary.get("selected", false))
+		var mdisplay := str(UnitData.get_data(mtid).get("display", mtid))
+		var mtxt := "Sq %d: %s \u00d7%d  %d%%" % [sid, mdisplay, mcnt, mavg]
+		if bool(mega_summary.get("any_ranged", false)):
+			var tag := ("V" if bool(mega_summary.get("volley", true)) else "C")
+			tag += "/" + ("S" if bool(mega_summary.get("snipe", false)) else "W")
+			mtxt += "  [%s]" % tag
+		if msel:
+			mtxt = PANE_SELECTED_PREFIX + mtxt
+		if b.text != mtxt:
+			b.text = mtxt
+		var mtag := "M:%s:%d" % [mtid, 1 if msel else 0]
+		if str(b.get_meta("style_tag", "")) != mtag:
+			b.set_meta("style_tag", mtag)
+			var maccent: Color = UnitData.get_data(mtid)["color"]
+			maccent.a = 1.0
+			_apply_row_style(b, maccent, font_color_for(msel), msel)
+		return
 	var hp_sum := 0.0
 	var any_ranged := false
 	var volley_base := true

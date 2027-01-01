@@ -98,7 +98,7 @@ func maintain(delta: float, all_units: Array, battle_over: bool) -> void:
 			dispatch_parallel_scan(all_units)
 
 
-func rebuild_grid(all_units: Array) -> void:
+func rebuild_grid(all_units: Array, sync_verlet: bool = false) -> void:
 	var p := PackedVector3Array()
 	var t := PackedInt32Array()
 	var ids := PackedInt32Array()
@@ -113,7 +113,22 @@ func rebuild_grid(all_units: Array) -> void:
 	if sim_grid == null:
 		sim_grid = SimGrid.new()
 	sim_grid.build(p, t, ids, bldg)
-	verlet.sync(all_units)
+	if sync_verlet:
+		verlet.sync(all_units)
+
+
+func grid_nearby_in_radius(pos: Vector3, radius: float, team_filter: int = -1) -> Array:
+	var out: Array = []
+	if sim_grid == null or sim_grid.count == 0:
+		return out
+	for id in sim_grid.nearby(pos, radius):
+		var other = unit_by_sim_index(id)
+		if other == null or other.dead:
+			continue
+		if team_filter >= 0 and int(other.team) != team_filter:
+			continue
+		out.append(other)
+	return out
 
 
 func build_road_graph(gw) -> void:

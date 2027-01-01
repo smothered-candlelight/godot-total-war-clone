@@ -138,12 +138,30 @@ func _build_ui() -> void:
 	var cap: int = GameSetup.army_unit_cap()
 
 	for team in TEAMS:
+		var hdr_row := HBoxContainer.new()
+		hdr_row.add_theme_constant_override("separation", 8)
+		root.add_child(hdr_row)
 		var header := Label.new()
 		header.name = "TeamHeader_%d" % team
 		header.text = Loc.t(TEAM_LABEL_KEYS[team])
+		header.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		header.add_theme_font_size_override("font_size", 17)
-		root.add_child(header)
+		hdr_row.add_child(header)
 		_team_headers[team] = header
+		var fill_half := Button.new()
+		fill_half.name = "FillHalf_%d" % team
+		fill_half.text = "50% Balanced"
+		fill_half.focus_mode = Control.FOCUS_NONE
+		fill_half.add_theme_font_size_override("font_size", 12)
+		fill_half.pressed.connect(func(): _fill_team_balanced(team, 0.5))
+		hdr_row.add_child(fill_half)
+		var fill_max := Button.new()
+		fill_max.name = "FillMax_%d" % team
+		fill_max.text = "Max Balanced"
+		fill_max.focus_mode = Control.FOCUS_NONE
+		fill_max.add_theme_font_size_override("font_size", 12)
+		fill_max.pressed.connect(func(): _fill_team_balanced(team, 1.0))
+		hdr_row.add_child(fill_max)
 		var grid := GridContainer.new()
 		grid.columns = 4
 		grid.add_theme_constant_override("h_separation", 6)
@@ -216,6 +234,31 @@ func _refresh_army_caps() -> void:
 				var sp: SpinBox = _comp_counts[team][type_id]
 				sp.max_value = cap
 		_enforce_team_cap(team, "")
+
+
+func _fill_team_balanced(team: int, fraction: float) -> void:
+	if not _comp_counts.has(team):
+		return
+	var cap: int = GameSetup.army_unit_cap()
+	var target_total := maxi(int(roundf(float(cap) * clampf(fraction, 0.05, 1.0))), 1)
+	var active_types: Array = []
+	for tid in _all_types:
+		var cb: CheckBox = _comp_boxes[team][tid]
+		if cb.button_pressed:
+			active_types.append(tid)
+	if active_types.is_empty():
+		active_types = _all_types.duplicate()
+		for tid in active_types:
+			(_comp_boxes[team][tid] as CheckBox).button_pressed = true
+	var per_type := target_total / active_types.size()
+	var rem := target_total % active_types.size()
+	_clamping = true
+	for i in active_types.size():
+		var tid: String = active_types[i]
+		var sp: SpinBox = _comp_counts[team][tid]
+		sp.value = per_type + (1 if i < rem else 0)
+	_clamping = false
+	_enforce_team_cap(team, "")
 
 
 func _enforce_team_cap(team: int, edited_type: String) -> void:

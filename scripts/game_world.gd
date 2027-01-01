@@ -41,6 +41,13 @@ var map_path := "res://data/terrain.json" # the map file currently loaded
 var map_scale := 1.0 # runtime map-size scale from GameSetup (Phase 18)
 var victory_rule := "" # optional custom victory rule id from map JSON (Phase 15)
 
+# Baked 2D O(1) terrain lookup grid (Phase 22): eliminates per-unit hill/road/patch
+# loops in height_at() / speed_mult_at() and uploads directly to GPU compute shaders.
+const BAKED_LUT_RES := 256
+var _baked_ready := false
+var _baked_heights := PackedFloat32Array()
+var _baked_speeds := PackedFloat32Array()
+
 
 func _ready() -> void:
 	reload_map(map_path)
@@ -52,7 +59,7 @@ func _ready() -> void:
 # read from the file — there is no hard-coded terrain in code anymore; the
 # seeded "count" patch syntax only remains as an optional legacy shortcut.
 func reload_map(path: String, size_scale: float = 1.0) -> void:
-	map_scale = clampf(size_scale, 0.5, 6.0)
+	map_scale = clampf(size_scale, 0.5, 8.0)
 	var cfg := _load_json(path)
 	if cfg.is_empty():
 		print("[GameWorld] WARNING: could not load map '%s'" % path)
@@ -123,7 +130,38 @@ func reload_map(path: String, size_scale: float = 1.0) -> void:
 	_generate_hills(cfg)
 	_load_buildings(cfg)
 	_ready_done = true
+	_bake_terrain_lut()
 	terrain_changed.emit()
+
+
+func _bake_terrain_lut() -> void:
+	var res := BAKED_LUT_RES
+	var total := res * res
+	_baked_heights.resize(total)
+	_baked_speeds.resize(total)
+	var span := map_half * 2.0
+	var inv_n := 1.0 / float(res - 1)
+	_baked_ready = false
+	for iz in res:
+		var wz := -map_half + (float(iz) * inv_n) * span
+		var row_off := iz * res
+		for ix in res:
+			var wx := -map_half + (float(ix) * inv_n) * span
+			_baked_heights[row_off + ix] = _raw_height_at(wx, wz)
+			var t := cell_type_at(wx, wz)
+			_baked_speeds[row_off + ix] = float(terrain_types[t]["speed_mult"]) if terrain_types.has(t) else 1.0
+	_baked_ready = true
+
+
+func get_baked_terrain_lut() -> Dictionary:
+	if not _baked_ready:
+		_bake_terrain_lut()
+	return {
+		"res": BAKED_LUT_RES,
+		"map_half": map_half,
+		"heights": _baked_heights,
+		"speeds": _baked_speeds,
+	}
 
 
 func register_terrain_type(type_id: String, def: Dictionary) -> void:
@@ -190,10 +228,33 @@ func _load_buildings(cfg: Dictionary) -> void:
 		buildings.append({"pos": Vector3(bx, 0.0, bz), "hp": float(b.get("hp", 150.0))})
 
 
-# Ground elevation at a world XZ position (metres). Smooth cosine-ish bumps;
-# flat ground returns 0. Units and buildings sample this to sit on the 3D
-# terrain instead of floating over / sinking into slopes.
+# Ground elevation at a world XZ position (metres). O(1) bilinear lookup into
+# the baked 256×256 heightfield grid (exact smoothstep hills; GPU-shareable).
 func height_at(x: float, z: float) -> float:
+	if _hills.is_empty():
+		return 0.0
+	if not _baked_ready:
+		return _raw_height_at(x, z)
+	var res := BAKED_LUT_RES
+	var inv_span := float(res - 1) / maxf(map_half * 2.0, 1.0)
+	var fx := clampf((x + map_half) * inv_span, 0.0, float(res - 1))
+	var fz := clampf((z + map_half) * inv_span, 0.0, float(res - 1))
+	var x0 := int(fx)
+	var z0 := int(fz)
+	var x1 := mini(x0 + 1, res - 1)
+	var z1 := mini(z0 + 1, res - 1)
+	var tx := fx - float(x0)
+	var tz := fz - float(z0)
+	var r0 := z0 * res
+	var r1 := z1 * res
+	var h00 := _baked_heights[r0 + x0]
+	var h10 := _baked_heights[r0 + x1]
+	var h01 := _baked_heights[r1 + x0]
+	var h11 := _baked_heights[r1 + x1]
+	return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), tz)
+
+
+func _raw_height_at(x: float, z: float) -> float:
 	var h := 0.0
 	for hill in _hills:
 		var d := Vector2(x, z).distance_to(hill["center"]) # float distance
@@ -250,6 +311,12 @@ static func _point_segment_dist(p: Vector2, a: Vector2, b: Vector2) -> float:
 	return (a + ab * t - p).length()
 
 func speed_mult_at(pos: Vector3) -> float:
+	if _baked_ready:
+		var res := BAKED_LUT_RES
+		var inv_span := float(res - 1) / maxf(map_half * 2.0, 1.0)
+		var ix := clampi(int(roundf((pos.x + map_half) * inv_span)), 0, res - 1)
+		var iz := clampi(int(roundf((pos.z + map_half) * inv_span)), 0, res - 1)
+		return _baked_speeds[iz * res + ix]
 	var t := cell_type_at(pos.x, pos.z)
 	if terrain_types.has(t):
 		return float(terrain_types[t]["speed_mult"])
