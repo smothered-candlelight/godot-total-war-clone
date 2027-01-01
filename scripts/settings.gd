@@ -30,15 +30,24 @@ static var DATA := {
 		"wheel_mode": "vertical", # "vertical" (up/down) or "dolly_zoom"
 		"wheel_step": 6.0, # metres per mouse-wheel notch
 		"wheel_smoothing": 12.0, # higher = snappier wheel response
+		"drag_smoothing": 12.0,
+		"rotate_enabled": true,
+		"rotate_button": "middle",
+		"drag_rotate_sensitivity": 0.2,
+		"pitch_min_deg": -85.0,
+		"pitch_max_deg": 25.0,
+		"orbit_lock_cursor": true, # MOUSE_MODE_CAPTURED while rotating
 		"pan_enabled": true,
-		"pan_button": "middle", # "middle" | "right"
+		"pan_button": "none", # "none" | "middle" | "right" | "shift+middle"
 		"pan_speed": 1.0, # screen-space pan multiplier
 		"min_height": 2.0,
 		"max_height": 120.0,
-		# Orbit warping: while a rotate-drag is held, the OS cursor is warped
-		# back to the screen centre so long orbits never run out of mouse travel.
-		"orbit_warp_enabled": true,
-		"orbit_recenter_px": 240.0, # re-warp once the cursor drifts this far
+	},
+	"markers": {
+		"enabled": true,
+		"arrow_scale": 1.0,
+		"show_range_rings": true,
+		"range_ring_alpha": 0.28,
 	},
 	"sim": {
 		"grid_rebuild_interval": 0.15,
@@ -71,13 +80,15 @@ static var DATA := {
 	"ui": {
 		"click_pick_radius_px": 48.0,
 		"drag_click_threshold_px": 8.0,
+		"line_drag_min_px": 48.0,
 		"pane_width": 236.0,
 		"pane_height": 620.0,
+		"pane_margin": 16.0,
 		"pane_row_font": 12,
 		"pane_refresh": 0.3,
 		"formation_spacing": 3.5,
 		"order_preview_clamp": 46.0,
-		"line_drag_min_px": 48.0,
+		"autoshot_enabled": false,
 		# Active UI language for data/strings.json (falls back to "en").
 		"language": "en",
 	},
@@ -85,7 +96,7 @@ static var DATA := {
 		"group_first_key": "1",
 		"group_count": 9,
 		"spawn_first_key": "1",
-		"spawn_count": 5,
+		"spawn_count": 7,
 		"group_assign_modifier": "ctrl",
 		"spawn_modifier": "shift",
 		"commands": {

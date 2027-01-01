@@ -11,6 +11,8 @@ extends Node
 # The menu scene writes here, then switches to main.tscn; BattleManager reads
 # these values during its _ready().
 
+const UnitData := preload("res://scripts/unit_data.gd")
+
 const DEFAULT_MAP := "res://data/terrain.json"
 
 var map_path := DEFAULT_MAP

@@ -8,6 +8,8 @@ extends Control
 # immediately so the existing test harness keeps working unchanged.
 
 const Loc := preload("res://scripts/loc.gd")
+const UnitData := preload("res://scripts/unit_data.gd")
+const Settings := preload("res://scripts/settings.gd")
 
 const TEAMS := [0, 1]
 const TEAM_LABEL_KEYS := ["menu_team_player", "menu_team_enemy"]
