@@ -55,11 +55,22 @@ func _build_ui() -> void:
 	root.add_theme_constant_override("separation", 10)
 	margin.add_child(root)
 
+	var top_bar := HBoxContainer.new()
+	top_bar.add_theme_constant_override("separation", 12)
+	root.add_child(top_bar)
+
+	var back_btn := Button.new()
+	back_btn.name = "BackToLauncherButton"
+	back_btn.text = Loc.t("menu_back_launcher")
+	back_btn.pressed.connect(func(): get_tree().change_scene_to_file("res://menu/launcher.tscn"))
+	top_bar.add_child(back_btn)
+
 	var title := Label.new()
 	title.text = Loc.t("menu_title")
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.add_theme_font_size_override("font_size", 30)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	root.add_child(title)
+	top_bar.add_child(title)
 
 	# --- battlefield selection ------------------------------------------------
 	var map_h := HBoxContainer.new()

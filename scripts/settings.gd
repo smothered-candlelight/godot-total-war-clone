@@ -20,6 +20,7 @@ extends RefCounted
 # ---------------------------------------------------------------------------
 
 static var _loaded := false
+static var _base_data_snapshot := {}
 
 # Built-in defaults (these are the Phase 6 values, kept as a safety net).
 static var DATA := {
@@ -138,6 +139,8 @@ static func _mod_loader():
 
 
 static func ensure_loaded() -> void:
+	if _base_data_snapshot.is_empty():
+		_base_data_snapshot = DATA.duplicate(true)
 	if _loaded:
 		return
 	_loaded = true
@@ -150,6 +153,17 @@ static func ensure_loaded() -> void:
 		if parsed.is_empty():
 			continue
 		_deep_merge(DATA, parsed)
+
+
+# Reset to built-in defaults and re-merge settings from the active mod order.
+# Note: named `reload_overlays` (not `reload`) so it never shadows `Script.reload()`.
+static func reload_overlays() -> void:
+	if _base_data_snapshot.is_empty():
+		_base_data_snapshot = DATA.duplicate(true)
+	DATA = _base_data_snapshot.duplicate(true)
+	_loaded = false
+	ensure_loaded()
+	apply_camera_bindings()
 
 
 static func section(name: String) -> Dictionary:

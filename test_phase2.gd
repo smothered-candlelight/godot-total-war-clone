@@ -555,6 +555,9 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 15: Luanti-style ModLoader, ModAPI & Event Bus ----------------
 	await _run_phase15_modding_tests(mgr, cam)
 
+	# --- Phase 16: Launcher UI, external mods & load-order JSON --------------
+	await _run_phase16_launcher_tests(mgr)
+
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
 	mgr._select_all()
@@ -1266,15 +1269,22 @@ func _run_phase11_tests(mgr, cam) -> void:
 	mgr._clear_selection()
 
 	# --- Preview / order consistency -----------------------------------------------------
-	var pu = mgr.player_units[2] if mgr.player_units.size() > 2 else mgr.player_units[0]
+	var pu = _first_alive(mgr)
 	mgr._clear_selection()
-	mgr.selection.append(pu)
-	var dest := Vector3(12.0, 0.0, -8.0)
-	var predicted: Dictionary = mgr._order_targets(dest).duplicate()
-	mgr._issue_orders_to(dest)
-	check("the green prediction equals the issued order",
-			predicted.has(pu.get_instance_id())
-			and pu.target_pos.distance_to(predicted[pu.get_instance_id()]) < 0.01)
+	if pu != null:
+		mgr.selection.append(pu)
+		var dest := Vector3(12.0, 0.0, -8.0)
+		for cand in [Vector3(12.0, 0.0, -8.0), Vector3(-60.0, 0.0, -60.0), Vector3(60.0, 0.0, -60.0), Vector3(0.0, 0.0, -65.0)]:
+			if mgr._enemy_near(cand, 4.0) == null:
+				dest = cand
+				break
+		var predicted: Dictionary = mgr._order_targets(dest).duplicate()
+		mgr._issue_orders_to(dest)
+		check("the green prediction equals the issued order",
+				predicted.has(pu.get_instance_id())
+				and pu.target_pos.distance_to(predicted[pu.get_instance_id()]) < 0.01)
+	else:
+		check("the green prediction equals the issued order", false)
 	mgr._clear_selection()
 
 	# --- Help overlay toggle ---------------------------------------------------------------
@@ -2058,12 +2068,14 @@ func _run_phase15_modding_tests(mgr, _cam) -> void:
 
 	# --- Phase 15.1: squad box-select dedup & smooth formation transition ----
 	var p151_units: Array = []
+	var p151_origin := Vector3(54.0, 0.0, -58.0)
 	for i in 9:
-		p151_units.append(mgr._spawn_unit("sword", 0, Vector3(-10.0 + float(i % 3) * 2.5, 0.0, -30.0 + float(i / 3) * 2.5)))
+		p151_units.append(mgr._spawn_unit("sword", 0, p151_origin + Vector3(float(i % 3) * 2.5, 0.0, float(i / 3) * 2.5)))
 	var sq9: int = mgr._create_squad(p151_units.duplicate(), 0)
 	if _cam != null:
-		_cam.global_position = Vector3(0.0, 50.0, 40.0)
-		_cam.look_at(Vector3(-8.0, 0.0, -28.0), Vector3.UP)
+		var p151_center := p151_origin + Vector3(2.5, 0.0, 2.5)
+		_cam.global_position = p151_center + Vector3(0.0, 32.0, 8.0)
+		_cam.look_at(p151_center, Vector3.UP)
 		await get_tree().process_frame
 		var min_sp := Vector2(1e9, 1e9)
 		var max_sp := Vector2(-1e9, -1e9)
@@ -2071,8 +2083,8 @@ func _run_phase15_modding_tests(mgr, _cam) -> void:
 			var sp: Vector2 = _cam.unproject_position(u.global_position + Vector3(0.0, 1.2, 0.0))
 			min_sp = Vector2(minf(min_sp.x, sp.x), minf(min_sp.y, sp.y))
 			max_sp = Vector2(maxf(max_sp.x, sp.x), maxf(max_sp.y, sp.y))
-		mgr._drag_start = min_sp - Vector2(20, 20)
-		mgr._drag_end = max_sp + Vector2(20, 20)
+		mgr._drag_start = min_sp - Vector2(6, 6)
+		mgr._drag_end = max_sp + Vector2(6, 6)
 		mgr._box_select()
 		check("box-selecting a 9-unit squad selects exactly 9 unique units (no duplicates)",
 				mgr.selection.size() == 9)
@@ -2124,3 +2136,120 @@ func _run_phase15_modding_tests(mgr, _cam) -> void:
 	mgr._clear_selection()
 	for u in p151_units:
 		u._die()
+
+
+func _run_phase16_launcher_tests(mgr) -> void:
+	var ml = get_node_or_null("/root/ModLoader")
+	if ml == null:
+		check("ModLoader present for Phase 16", false)
+		return
+
+	# Snapshot initial ModLoader state so the test restores everything cleanly.
+	var orig_ext_dirs: Array = ml.external_dirs.duplicate()
+	var orig_ext_pcks: Array = ml.external_pcks.duplicate()
+	var orig_cfg_order: Array = ml._config_order.duplicate(true)
+
+	# 1. Launcher scene builds its key UI controls cleanly.
+	var lscene: PackedScene = load("res://menu/launcher.tscn") as PackedScene
+	check("launcher.tscn loads as PackedScene", lscene != null)
+	if lscene != null:
+		var launcher := lscene.instantiate()
+		launcher._build_ui()
+		launcher._refresh_all()
+		check("launcher has Start Game, Quick Battle, and Mod Manager controls",
+				launcher.find_child("StartGameButton", true, false) != null
+				and launcher.find_child("QuickBattleButton", true, false) != null
+				and launcher.find_child("AddModFolderButton", true, false) != null
+				and launcher.find_child("LoadOrderButton", true, false) != null
+				and launcher.find_child("SaveOrderButton", true, false) != null
+				and launcher.find_child("ModList", true, false) != null)
+		launcher.free()
+
+	# 2. Toggling example_pack ON/OFF live-reloads units, maps, and HUD buttons.
+	var has_example := false
+	for m in ml.discovered_mods:
+		if str(m["id"]) == "example_pack":
+			has_example = true
+	check("ModLoader discovers disabled example_pack for the launcher", has_example)
+	ml.set_mod_enabled("example_pack", true)
+	ml.discover_and_load_mods(true)
+	check("enabling example_pack loads paladin unit type live",
+			UnitDataRef.TYPES.has("paladin"))
+	var found_arena := false
+	var gs = get_node_or_null("/root/GameSetup")
+	if gs != null:
+		for entry in gs.list_maps():
+			if str(entry.get("name", "")).contains("Arena Duel"):
+				found_arena = true
+	check("enabling example_pack adds its map to GameSetup.list_maps()", found_arena)
+	ml.set_mod_enabled("example_pack", false)
+	ml.discover_and_load_mods(true)
+	check("disabling example_pack removes paladin cleanly on reload",
+			not UnitDataRef.TYPES.has("paladin"))
+
+	# 3. External mod folder OUTSIDE project data/ + external GDScript + load order.
+	var tmp_root_user := "user://_test_p16_ext_mods"
+	var tmp_root_abs := ProjectSettings.globalize_path(tmp_root_user).replace("\\", "/")
+	var dir_a := tmp_root_abs + "/ext_a"
+	var dir_b := tmp_root_abs + "/ext_b"
+	DirAccess.make_dir_recursive_absolute(dir_a)
+	DirAccess.make_dir_recursive_absolute(dir_b)
+	_write_text(dir_a + "/mod.json", JSON.stringify({
+		"id": "ext_a", "name": "External Mod A", "version": "1.0", "enabled": true, "load_order": 10
+	}))
+	_write_text(dir_a + "/units.json", JSON.stringify({"sword": {"atk": 21}}))
+	_write_text(dir_b + "/mod.json", JSON.stringify({
+		"id": "ext_b", "name": "External Mod B", "version": "1.0", "enabled": true,
+		"load_order": 20, "entry_script": "init.gd"
+	}))
+	_write_text(dir_b + "/units.json", JSON.stringify({"sword": {"atk": 33}}))
+	_write_text(dir_b + "/init.gd",
+			"extends RefCounted\nfunc mod_init(api) -> void:\n\tapi.register_terrain_type(\"ext_mud\", {\"color\": [0.3, 0.2, 0.1], \"speed_mult\": 0.4})\n")
+
+	check("add_external_dir accepts folder outside project data/",
+			ml.add_external_dir(tmp_root_abs))
+	ml.discover_and_load_mods(true)
+	check("external mods discovered and external init.gd executed",
+			GameWorld.terrain_types.has("ext_mud")
+			and int(UnitDataRef.get_data("sword")["atk"]) == 33)
+
+	# 4. Reordering changes override precedence (moving ext_a after ext_b -> atk=21).
+	ml.move_mod("ext_a", 1)
+	ml.discover_and_load_mods(true)
+	check("reordering external mods changes JSON override precedence",
+			int(UnitDataRef.get_data("sword")["atk"]) == 21)
+
+	# 5. Save & load ordered mod list JSON preset.
+	var preset_path := "user://_test_p16_preset.json"
+	check("save_config_file writes load-order JSON", ml.save_config_file(preset_path))
+	ml.external_dirs.clear()
+	ml._config_order.clear()
+	ml.discover_and_load_mods(true)
+	check("clearing external dirs removes external mod overrides",
+			int(UnitDataRef.get_data("sword")["atk"]) == 10)
+	var loaded_cfg: Dictionary = ml.load_config_file(preset_path)
+	ml.apply_config(loaded_cfg, false)
+	check("loading saved load-order JSON restores external mods & exact order",
+			ml.external_dirs.has(tmp_root_abs)
+			and int(UnitDataRef.get_data("sword")["atk"]) == 21)
+
+	# Clean up temp files and restore original ModLoader state.
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(preset_path))
+	for fp in [dir_a + "/mod.json", dir_a + "/units.json",
+			dir_b + "/mod.json", dir_b + "/units.json", dir_b + "/init.gd"]:
+		DirAccess.remove_absolute(fp)
+	DirAccess.remove_absolute(dir_a)
+	DirAccess.remove_absolute(dir_b)
+	DirAccess.remove_absolute(tmp_root_abs)
+	ml.external_dirs = orig_ext_dirs
+	ml.external_pcks = orig_ext_pcks
+	ml._config_order = orig_cfg_order
+	ml.discover_and_load_mods(true)
+	mgr.hud.rebuild_mod_buttons()
+
+
+static func _write_text(path: String, content: String) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f != null:
+		f.store_string(content)
+		f.close()

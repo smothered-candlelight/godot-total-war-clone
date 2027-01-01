@@ -17,17 +17,56 @@ event hooks — without touching core engine scripts.
 | Change camera / speed / UI / keys / language | `data/settings.json` or `mods/<pack>/settings.json` |
 | Edit or translate UI strings | `data/strings.json` or `mods/<pack>/strings.json` |
 | Write a scripted mod pack (custom rules, AI, effects, hooks, HUD) | `mods/<pack>/mod.json` + `mods/<pack>/init.gd` (see `mods/example_pack/`) |
-| Drop in personal tweaks or `.pck` packs outside the repo | `user://mods/<pack>/`, `user://mods/*.pck`, or `mods/*.json` |
+| Drop in personal tweaks or `.pck` packs outside the repo | `user://mods/<pack>/`, `user://mods/*.pck`, external OS folders via Launcher, or `mods/*.json` |
+| Toggle mods, adjust load order, save/load JSON presets | Built-in **Game Launcher & Mod Manager** (`menu/launcher.tscn`) |
 
 ### Merge precedence (`ModLoader`)
 
 1. Built-in defaults
 2. `res://data/<file>.json`
-3. Enabled mod packs under `res://mods/<pack>/` and `user://mods/<pack>/` in
-   **topological dependency order** (`depends`, tie-broken by `load_order`, then `id`)
+3. Enabled mod packs under `res://mods/<pack>/`, `user://mods/<pack>/`, and any
+   **external mod folders** or `.pck`/`.zip` packs added in the Launcher, sorted
+   in **topological dependency order** (`depends`, tie-broken by the Launcher's
+   explicit user load order, then `load_order`, then `id`)
 4. Legacy flat overlays (`res://mods/<file>.json`, then `user://mods/<file>.json`)
 
 Later files win, and dictionaries merge key-by-key.
+
+## Game Launcher, External Mods & Load-Order JSON (Phase 16)
+
+Launching the project opens `menu/launcher.tscn`:
+
+- **Toggle & Reorder**: Check/uncheck any discovered mod pack and use `▲` / `▼`
+  to change override precedence. Dependencies are checked automatically and
+  missing/disabled dependencies are flagged with a warning badge.
+- **External Mods (outside `data/`)**:
+  - Click **+ Add Mod Folder…** to pick either a single mod folder containing
+    `mod.json` (plus optional JSON overlays, `maps/*.json`, and `init.gd`), or
+    a parent directory containing multiple mod subfolders anywhere on disk.
+  - Click **+ Add .pck / .zip…** to mount an external Godot resource pack.
+  - External GDScript entry scripts (`"entry_script": "init.gd"`) are compiled
+    and executed directly from the external folder.
+- **Save / Load Order JSON**:
+  - Changes auto-save to `user://mod_load_order.json`.
+  - Use **Save Order JSON…** / **Load Order JSON…** to export and switch between
+    named preset files anywhere on disk. Format:
+
+```json
+{
+  "version": 1,
+  "external_dirs": ["C:/MyMods/medieval_overhaul"],
+  "external_pcks": ["C:/MyMods/extra_maps.pck"],
+  "mods": [
+    { "id": "example_pack", "enabled": true },
+    { "id": "medieval_overhaul", "enabled": true }
+  ]
+}
+```
+
+- **Start Game / Quick Battle**: Applies the active mod load order live and
+  enters `START_SCENE_PATH` (`menu/main_menu.tscn`, easy single-constant swap
+  when a campaign/hub screen is added later) or jumps straight into `main.tscn`.
+  `menu/main_menu.tscn` includes a **← Launcher / Mods** button to return.
 
 ## Mod Packs & Scripted Modding API (Phase 15)
 
@@ -391,7 +430,7 @@ User-facing text lives in a swappable string database keyed by language code:
 From the project root (Windows):
 
 ```bat
-:: full headless self-test suite (265 checks on default map)
+:: full headless self-test suite (277 checks on default map)
 set TW_SELFTEST=1
 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
@@ -414,8 +453,9 @@ In-game, press **F12** to save a screenshot to
 
 | File | Role |
 | --- | --- |
+| `menu/launcher.gd` | Game Launcher & Mod Manager entry screen (toggles, load order, JSON presets, external mods) |
 | `menu/main_menu.gd` | Pre-battle setup UI (map & army composition picker) |
-| `scripts/mod_loader.gd` | `ModLoader` autoload: mod pack discovery, dependency sort, registries, event bus |
+| `scripts/mod_loader.gd` | `ModLoader` autoload: mod pack discovery, external folders/packs, JSON load order, live reload, event bus |
 | `scripts/mod_api.gd` | `ModAPI` facade passed to scripted mods' `mod_init(api)` |
 | `scripts/game_setup.gd` | `GameSetup` autoload: pre-battle choices & map discovery |
 | `scripts/game_world.gd` | `GameWorld` autoload: map JSON, heightfield, terrain mesh & decorations |

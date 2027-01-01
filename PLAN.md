@@ -505,10 +505,34 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   time) → dense single-layer line → sparse single-layer line`.
 - Self-test suite expanded to **265 checks** (263 on alternate maps).
 
+## Phase 16 (shipped): Game Launcher, Mod Manager & External Mod Sources
+
+- **Launcher entry screen (`menu/launcher.tscn`, `menu/launcher.gd`)**:
+  set as `project.godot`'s `run/main_scene` (bypassed automatically under
+  `TW_SELFTEST`, `TW_AUTOSTART`, and `TW_MENU_SHOT` so CI and dev hooks stay
+  unchanged). Includes **Start Game** (single-constant `START_SCENE_PATH`
+  currently pointing to `menu/main_menu.tscn`, ready to redirect to a future
+  campaign/hub scene) and **Quick Battle** (`main.tscn`), plus a
+  `← Launcher / Mods` back button in `menu/main_menu.gd`.
+- **Mod management & load-order JSON persistence (`scripts/mod_loader.gd`)**:
+  - Discovers enabled and disabled mod packs, annotates missing dependencies,
+    allows toggling mods ON/OFF and moving them up/down (`▲` / `▼`), and live-
+    reloads `Settings`, `Loc`, `UnitData`, mod `entry_script`s, and `GameWorld`
+    without restarting Godot (`reload_overlays()` methods added so they never
+    shadow `Script.reload()`).
+  - Auto-persists to `user://mod_load_order.json` (skipped during `TW_SELFTEST`
+    for deterministic CI) and supports exporting/importing named load-order
+    JSON presets anywhere on disk via `FileDialog`.
+- **External mod sources (outside `data/`)**:
+  - Supports adding external OS directories (either a single mod folder with
+    `mod.json` or a parent folder containing multiple mod subfolders) and
+    external `.pck`/`.zip` resource packs, plus compiling/running external
+    `entry_script` GDScript files directly from disk.
+- Self-test suite expanded to **277 checks** (275 on alternate maps).
+
 ## Longer-term roadmap
 
-1. **Modding UI & Sandboxing**: in-game Mod Manager screen (toggle/reorder mod
-   packs without editing `mod.json`), declarative mod-menu tabs, and optional
+1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional
    sandboxed scripting (Lua/WASM GDExtension) for untrusted community mods.
 2. **Army distinguishability**: separate team identity (tint/banner/border)
    from unit-type colour (`_team_tint()` currently only darkens team 1 by 35%).

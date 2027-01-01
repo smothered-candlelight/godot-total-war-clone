@@ -95,6 +95,7 @@ static var TYPES := {
 # ---------------------------------------------------------------------------
 
 static var _overlays_applied := false
+static var _base_types_snapshot := {}
 
 static func _mod_loader():
 	var ml := Engine.get_main_loop()
@@ -103,6 +104,8 @@ static func _mod_loader():
 	return null
 
 static func ensure_overlays() -> void:
+	if _base_types_snapshot.is_empty():
+		_base_types_snapshot = TYPES.duplicate(true)
 	if _overlays_applied:
 		return
 	_overlays_applied = true
@@ -122,6 +125,16 @@ static func ensure_overlays() -> void:
 			continue
 		for type_id in parsed:
 			_apply_overlay(str(type_id), parsed[type_id])
+
+# Reset to built-in defaults and re-merge all currently active mod overlays
+# (called by ModLoader when the player changes enabled mods or load order).
+# Note: named `reload_overlays` (not `reload`) so it never shadows `Script.reload()`.
+static func reload_overlays() -> void:
+	if _base_types_snapshot.is_empty():
+		_base_types_snapshot = TYPES.duplicate(true)
+	TYPES = _base_types_snapshot.duplicate(true)
+	_overlays_applied = false
+	ensure_overlays()
 
 # Programmatic registration / override for scripted mods (ModAPI.register_unit).
 static func register_type(type_id: String, definition: Dictionary) -> void:

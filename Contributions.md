@@ -152,3 +152,14 @@ Phase 14 bug fixes & cleanup, and CI setup:
     continuous transition (`compact blob → drawn-out blob → dense single line →
     sparse single line`). Expanded test suite to **265 checks** (263 on
     alternate maps).
+- **Phase 16 — Game Launcher, Mod Manager & External Mod Sources**:
+  - Built `menu/launcher.tscn` & `menu/launcher.gd` as the new entry scene with
+    mod enable/disable toggles, `▲` / `▼` load-order controls, mod details
+    inspector, external mod folder & `.pck`/`.zip` source picker, Save/Load
+    load-order JSON presets, `Quick Battle`, and `Start Game` (`START_SCENE_PATH`
+    → `menu/main_menu.tscn`, which gained a `← Launcher / Mods` back button).
+  - Upgraded `scripts/mod_loader.gd` with external directory/pack scanning,
+    external OS GDScript compilation, `user://mod_load_order.json` auto-save
+    and preset import/export, and live overlay reloading (`reload_overlays()` in
+    `unit_data.gd`, `settings.gd`, and `loc.gd`). Expanded test suite to
+    **277 checks** (275 on alternate maps).

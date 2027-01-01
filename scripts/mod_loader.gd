@@ -1,39 +1,51 @@
 extends Node
 
 # ---------------------------------------------------------------------------
-# ModLoader autoload (Phase 15) — Luanti-inspired mod pack loader, registry,
-# and lifecycle event bus.
+# ModLoader autoload (Phase 15, expanded Phase 16) — Luanti-inspired mod pack
+# discovery, load-order persistence, external mod folder/pack mounting,
+# runtime registration API, and lifecycle event bus.
 #
 # Registered FIRST in project.godot so mod packs are discovered, mounted, and
-# dependency-sorted before GameWorld, GameSetup, Settings, Loc, or UnitData
-# load their JSON data.
+# ordered before GameWorld, GameSetup, Settings, Loc, or UnitData load JSON.
 #
-# Discovery roots (in precedence order):
-#   1. `res://data/<file>`          — base game data
-#   2. `res://mods/<pack>/<file>`   — shipped/local mod packs (with mod.json)
-#   3. `user://mods/<pack>/<file>`  — user-installed mod packs & .pck archives
-#   4. `res://mods/<file>`          — legacy flat overlay (e.g. mods/units.json)
-#   5. `user://mods/<file>`         — user flat personal overlay
+# Discovery roots:
+#   1. `res://mods/<pack>/`         — shipped/project mod packs (with mod.json)
+#   2. `user://mods/<pack>/`        — user data folder mod packs & .pck/.zip
+#   3. User-added external folders  — anywhere on the filesystem (either a
+#                                     single mod folder with mod.json, or a
+#                                     parent folder containing mod subfolders)
+#   4. User-added external .pck/.zip packs mounted via load_resource_pack()
+#   5. Legacy flat overlays         — `res://mods/<file>`, `user://mods/<file>`
 #
-# Each mod pack folder may include a `mod.json` manifest:
-#   { "id", "name", "version", "enabled", "load_order", "depends", "entry_script" }
-# Enabled packs with an `entry_script` (e.g. `init.gd`) have `mod_init(api)`
-# invoked with a `ModAPI` instance.
+# Load order & enable/disable state persists to `user://mod_load_order.json`
+# and can also be exported/imported to arbitrary JSON preset files from the
+# Launcher UI (`menu/launcher.tscn`).
 # ---------------------------------------------------------------------------
 
 const ModAPI := preload("res://scripts/mod_api.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const Settings := preload("res://scripts/settings.gd")
+const Loc := preload("res://scripts/loc.gd")
 
 const MOD_ROOTS := ["res://mods", "user://mods"]
+const DEFAULT_CONFIG_PATH := "user://mod_load_order.json"
 
-# Static mirror of active instance so RefCounted classes (UnitData, Settings,
-# Loc) can query mod paths without requiring a SceneTree reference.
 static var instance = null
 
-var loaded_mods: Array = [] # ordered Array of manifest Dictionaries
+signal mods_reloaded
+
+# All discovered mod packs (enabled AND disabled) in current launcher order.
+var discovered_mods: Array = []
+# Active (enabled & dependency-satisfied) mod packs in final load order.
+var loaded_mods: Array = []
 var _mods_by_id := {} # mod_id -> manifest Dictionary
-var _script_instances: Array = [] # keep loaded mod script instances alive
+var _script_instances: Array = []
+
+# Persisted launcher configuration
+var external_dirs: Array = [] # Array[String] of absolute or res/user paths
+var external_pcks: Array = [] # Array[String] of external .pck/.zip paths
+var _mounted_pcks := {} # path -> true (avoid remounting the same pack)
+var _config_order: Array = [] # Array[{"id": String, "enabled": bool}]
 
 # Registries populated by scripted mods via ModAPI
 var _hooks := {} # event_name -> Array[{fn: Callable, priority: int, tag: String}]
@@ -43,8 +55,8 @@ var _victory_rules := {} # rule_id -> {fn: Callable, tag: String}
 var _hud_buttons: Array = [] # Array[{id, label, tooltip, callback, tag}]
 var _extra_maps: Array = [] # Array[{path, name, tag}]
 var _extra_terrain_types := {} # type_id -> {def: Dictionary, tag: String}
-var _diplomacy := {} # "a:b" -> bool (empty => fast default team_a != team_b)
-var active_victory_rule: String = "" # optional override for the active battle
+var _diplomacy := {} # "a:b" -> bool
+var active_victory_rule: String = ""
 
 var _initialized := false
 
@@ -61,63 +73,215 @@ func ensure_initialized() -> void:
 	if _initialized:
 		return
 	_initialized = true
-	_mount_user_pcks()
-	discover_and_load_mods()
+	# Load saved launcher config unless running headless self-tests (keeps CI
+	# and local TW_SELFTEST runs deterministic regardless of user mod toggles).
+	if OS.get_environment("TW_SELFTEST") == "" and FileAccess.file_exists(DEFAULT_CONFIG_PATH):
+		var cfg := load_config_file(DEFAULT_CONFIG_PATH)
+		if not cfg.is_empty():
+			_ingest_config(cfg)
+	_mount_all_pcks()
+	discover_and_load_mods(false)
 
 
-# Mount optional .pck/.zip mod packs placed in user://mods/ so players can drop
-# compiled Godot mod packs alongside their save data without rebuilding.
-func _mount_user_pcks() -> void:
+# ---------------------------------------------------------------------------
+# External resource packs & directories
+# ---------------------------------------------------------------------------
+
+func _mount_all_pcks() -> void:
 	var dir := DirAccess.open("user://mods")
-	if dir == null:
-		return
-	var files := Array(dir.get_files())
-	files.sort()
-	for f_raw in files:
-		var f := str(f_raw)
-		if f.ends_with(".pck") or f.ends_with(".zip"):
-			var full: String = "user://mods/" + f
-			var ok := ProjectSettings.load_resource_pack(full, false)
-			print("[ModLoader] resource pack %s -> %s" % [full, "loaded" if ok else "failed"])
+	if dir != null:
+		var files := Array(dir.get_files())
+		files.sort()
+		for f_raw in files:
+			var f := str(f_raw)
+			if f.ends_with(".pck") or f.ends_with(".zip"):
+				_mount_pck("user://mods/" + f)
+	for pck_raw in external_pcks:
+		_mount_pck(str(pck_raw))
 
 
-func discover_and_load_mods() -> void:
-	loaded_mods.clear()
-	_mods_by_id.clear()
+func _mount_pck(path: String) -> bool:
+	if path.is_empty() or _mounted_pcks.has(path):
+		return _mounted_pcks.has(path)
+	if not FileAccess.file_exists(path):
+		print("[ModLoader] WARNING: external pack not found: %s" % path)
+		return false
+	var ok := ProjectSettings.load_resource_pack(path, false)
+	if ok:
+		_mounted_pcks[path] = true
+	print("[ModLoader] resource pack %s -> %s" % [path, "loaded" if ok else "failed"])
+	return ok
+
+
+func add_external_dir(dir_path: String) -> bool:
+	var norm := _normalize_dir(dir_path)
+	if norm.is_empty() or not DirAccess.dir_exists_absolute(norm):
+		return false
+	if not external_dirs.has(norm):
+		external_dirs.append(norm)
+	return true
+
+
+func remove_external_dir(dir_path: String) -> void:
+	external_dirs.erase(_normalize_dir(dir_path))
+
+
+func add_external_pck(pck_path: String) -> bool:
+	var norm := pck_path.strip_edges().replace("\\", "/")
+	if norm.is_empty() or not FileAccess.file_exists(norm):
+		return false
+	if not external_pcks.has(norm):
+		external_pcks.append(norm)
+	return _mount_pck(norm)
+
+
+func remove_external_pck(pck_path: String) -> void:
+	external_pcks.erase(pck_path.strip_edges().replace("\\", "/"))
+
+
+static func _normalize_dir(p: String) -> String:
+	var s := p.strip_edges().replace("\\", "/")
+	while s.ends_with("/") and s.length() > 1 and not s.ends_with(":/"):
+		s = s.substr(0, s.length() - 1)
+	return s
+
+
+# ---------------------------------------------------------------------------
+# Discovery, ordering & live reloading
+# ---------------------------------------------------------------------------
+
+func _clear_mod_script_registrations() -> void:
 	_script_instances.clear()
+	_hooks.clear()
+	_ability_effects.clear()
+	_ai_handlers.clear()
+	_victory_rules.clear()
+	_hud_buttons.clear()
+	_extra_maps.clear()
+	_extra_terrain_types.clear()
+	_diplomacy.clear()
 
-	var raw_by_id := {}
-	for root in MOD_ROOTS:
-		var dir := DirAccess.open(root)
-		if dir == null:
-			continue
-		var subdirs := Array(dir.get_directories())
-		subdirs.sort()
-		for sub_raw in subdirs:
-			var sub := str(sub_raw)
-			var mod_dir := "%s/%s" % [root, sub]
-			var manifest_path := mod_dir + "/mod.json"
-			if not FileAccess.file_exists(manifest_path):
-				continue
-			var m := _read_manifest(manifest_path, sub, mod_dir)
-			if m.is_empty() or not bool(m.get("enabled", true)):
-				continue
-			# Later root (user://mods) overrides earlier root (res://mods) on same id.
-			raw_by_id[str(m["id"])] = m
 
-	var ordered := _resolve_load_order(raw_by_id)
+func discover_and_load_mods(reload_data_layers: bool = true) -> void:
+	_clear_mod_script_registrations()
+	loaded_mods.clear()
+	discovered_mods.clear()
+	_mods_by_id.clear()
+
+	# 1. Scan all roots (built-in res://mods, user://mods, and external folders).
+	var all_by_id := {}
+	_scan_mod_root(all_by_id, "res://mods", "built-in")
+	_scan_mod_root(all_by_id, "user://mods", "user")
+	for ext in external_dirs:
+		_scan_external_path(all_by_id, str(ext))
+
+	# 2. Apply saved enable flags and explicit user load-order positions.
+	var cfg_enabled := {}
+	var cfg_rank := {}
+	for i in _config_order.size():
+		var item = _config_order[i]
+		if item is Dictionary and item.has("id"):
+			var mid := str(item["id"])
+			cfg_rank[mid] = i
+			if item.has("enabled"):
+				cfg_enabled[mid] = bool(item["enabled"])
+
+	var all_list: Array = []
+	for id in all_by_id.keys():
+		var m: Dictionary = all_by_id[id]
+		if cfg_enabled.has(id):
+			m["enabled"] = bool(cfg_enabled[id])
+		if cfg_rank.has(id):
+			m["user_rank"] = int(cfg_rank[id])
+		else:
+			m["user_rank"] = 100000 + int(m.get("load_order", 100))
+		all_list.append(m)
+
+	all_list.sort_custom(func(a, b):
+		var ra := int(a.get("user_rank", 100000))
+		var rb := int(b.get("user_rank", 100000))
+		if ra != rb:
+			return ra < rb
+		return str(a["id"]) < str(b["id"]))
+
+	# 3. Annotate missing/disabled dependencies for the Launcher UI, and build
+	#    the enabled subset for topological load-order resolution.
+	var enabled_by_id := {}
+	for m in all_list:
+		if bool(m.get("enabled", true)):
+			enabled_by_id[str(m["id"])] = m
+
+	for m in all_list:
+		var missing: Array = []
+		for dep in m.get("depends", []):
+			var did := str(dep)
+			if not enabled_by_id.has(did):
+				missing.append(did)
+		m["missing_deps"] = missing
+		discovered_mods.append(m)
+		_mods_by_id[str(m["id"])] = m
+
+	var ordered := _resolve_load_order(enabled_by_id)
 	for m in ordered:
 		loaded_mods.append(m)
-		_mods_by_id[str(m["id"])] = m
+
+	# 4. Reload JSON data layers FIRST (in the new active mod order), THEN run
+	#    scripted mod entry points so programmatic registrations layer on top.
+	if reload_data_layers:
+		Settings.reload_overlays()
+		Loc.reload_overlays()
+		UnitData.reload_overlays()
+
+	for m in loaded_mods:
 		_run_mod_entry_script(m)
+
+	if reload_data_layers:
+		var gw := get_node_or_null("/root/GameWorld")
+		if gw != null and gw.has_method("reload_map"):
+			gw.reload_map(str(gw.map_path))
+
 	if not loaded_mods.is_empty():
 		var names: Array = []
 		for m in loaded_mods:
 			names.append("%s (%s)" % [str(m["id"]), str(m.get("version", "0.0.0"))])
 		print("[ModLoader] active mod packs: ", ", ".join(names))
+	mods_reloaded.emit()
 
 
-static func _read_manifest(path: String, fallback_id: String, mod_dir: String) -> Dictionary:
+func _scan_mod_root(all_by_id: Dictionary, root: String, source_label: String) -> void:
+	var dir := DirAccess.open(root)
+	if dir == null:
+		return
+	var subdirs := Array(dir.get_directories())
+	subdirs.sort()
+	for sub_raw in subdirs:
+		var sub := str(sub_raw)
+		var mod_dir := "%s/%s" % [root, sub]
+		var manifest_path := mod_dir + "/mod.json"
+		if not FileAccess.file_exists(manifest_path):
+			continue
+		var m := _read_manifest(manifest_path, sub, mod_dir, source_label)
+		if not m.is_empty():
+			all_by_id[str(m["id"])] = m
+
+
+# External folders may be EITHER a single mod pack directory containing
+# `mod.json`, OR a parent directory holding multiple mod pack subdirectories.
+func _scan_external_path(all_by_id: Dictionary, ext_dir: String) -> void:
+	var norm := _normalize_dir(ext_dir)
+	if norm.is_empty():
+		return
+	var direct_manifest := norm + "/mod.json"
+	if FileAccess.file_exists(direct_manifest):
+		var m := _read_manifest(direct_manifest, norm.get_file(), norm, "external")
+		if not m.is_empty():
+			all_by_id[str(m["id"])] = m
+		return
+	_scan_mod_root(all_by_id, norm, "external")
+
+
+static func _read_manifest(path: String, fallback_id: String, mod_dir: String,
+		source_label: String = "built-in") -> Dictionary:
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
 		return {}
@@ -130,7 +294,10 @@ static func _read_manifest(path: String, fallback_id: String, mod_dir: String) -
 	if not d.has("id") or str(d["id"]).strip_edges().is_empty():
 		d["id"] = fallback_id
 	d["id"] = str(d["id"]).strip_edges()
+	if not d.has("name") or str(d["name"]).strip_edges().is_empty():
+		d["name"] = d["id"].capitalize()
 	d["dir"] = mod_dir
+	d["source"] = source_label
 	if not d.has("enabled"):
 		d["enabled"] = true
 	if not d.has("load_order"):
@@ -140,8 +307,8 @@ static func _read_manifest(path: String, fallback_id: String, mod_dir: String) -
 	return d
 
 
-# Topological sort respecting `depends`, breaking ties by (`load_order`, `id`).
-# Mods with missing or cyclic dependencies warn and are skipped gracefully.
+# Topological sort respecting `depends`, breaking ties by user rank / load_order,
+# then `id`. Mods with missing or cyclic dependencies warn and are skipped.
 static func _resolve_load_order(raw_by_id: Dictionary) -> Array:
 	var remaining := raw_by_id.duplicate()
 	var resolved: Array = []
@@ -163,6 +330,10 @@ static func _resolve_load_order(raw_by_id: Dictionary) -> Array:
 					id, str(remaining[id]["depends"])])
 			break
 		ready.sort_custom(func(a, b):
+			var ra := int(a.get("user_rank", int(a.get("load_order", 100))))
+			var rb := int(b.get("user_rank", int(b.get("load_order", 100))))
+			if ra != rb:
+				return ra < rb
 			var oa := int(a.get("load_order", 100))
 			var ob := int(b.get("load_order", 100))
 			if oa != ob:
@@ -184,7 +355,7 @@ func _run_mod_entry_script(m: Dictionary) -> void:
 	if not FileAccess.file_exists(script_path):
 		print("[ModLoader] WARNING: mod '%s' entry_script not found: %s" % [m["id"], script_path])
 		return
-	var scr = load(script_path)
+	var scr = _load_mod_script(script_path)
 	if scr == null:
 		print("[ModLoader] WARNING: failed to load mod script %s" % script_path)
 		return
@@ -197,8 +368,132 @@ func _run_mod_entry_script(m: Dictionary) -> void:
 		inst.mod_init(api)
 
 
+# Loads GDScript from either `res://`/`user://` or an arbitrary external OS path.
+static func _load_mod_script(script_path: String):
+	if script_path.begins_with("res://") or script_path.begins_with("user://"):
+		return load(script_path)
+	var f := FileAccess.open(script_path, FileAccess.READ)
+	if f == null:
+		return null
+	var code := f.get_as_text()
+	f.close()
+	var scr := GDScript.new()
+	scr.source_code = code
+	var err := scr.reload()
+	if err != OK:
+		print("[ModLoader] WARNING: external script compile error (%d) in %s" % [err, script_path])
+		return null
+	return scr
+
+
 # ---------------------------------------------------------------------------
-# Layered JSON & Map discovery (static helpers safe even without autoload tree)
+# Save / Load Mod Load Order JSON
+# ---------------------------------------------------------------------------
+
+func export_config() -> Dictionary:
+	var mods_arr: Array = []
+	for m in discovered_mods:
+		mods_arr.append({
+			"id": str(m["id"]),
+			"enabled": bool(m.get("enabled", false)),
+		})
+	return {
+		"version": 1,
+		"external_dirs": external_dirs.duplicate(),
+		"external_pcks": external_pcks.duplicate(),
+		"mods": mods_arr,
+	}
+
+
+func save_config_file(path: String = DEFAULT_CONFIG_PATH) -> bool:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		print("[ModLoader] WARNING: failed to write mod config to %s" % path)
+		return false
+	f.store_string(JSON.stringify(export_config(), "  ") + "\n")
+	f.close()
+	return true
+
+
+static func load_config_file(path: String = DEFAULT_CONFIG_PATH) -> Dictionary:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {}
+	var parsed = JSON.parse_string(f.get_as_text())
+	f.close()
+	return parsed if parsed is Dictionary else {}
+
+
+func _ingest_config(cfg: Dictionary) -> void:
+	if cfg.has("external_dirs") and cfg["external_dirs"] is Array:
+		external_dirs.clear()
+		for d in cfg["external_dirs"]:
+			var norm := _normalize_dir(str(d))
+			if not norm.is_empty() and not external_dirs.has(norm):
+				external_dirs.append(norm)
+	if cfg.has("external_pcks") and cfg["external_pcks"] is Array:
+		external_pcks.clear()
+		for p in cfg["external_pcks"]:
+			var norm := str(p).strip_edges().replace("\\", "/")
+			if not norm.is_empty() and not external_pcks.has(norm):
+				external_pcks.append(norm)
+	if cfg.has("mods") and cfg["mods"] is Array:
+		_config_order.clear()
+		for item in cfg["mods"]:
+			if item is Dictionary and item.has("id"):
+				_config_order.append({
+					"id": str(item["id"]),
+					"enabled": bool(item.get("enabled", true)),
+				})
+
+
+# Apply a mod configuration dictionary (updating external dirs/pcks, order, and
+# enable flags), optionally persist to DEFAULT_CONFIG_PATH, and reload everything.
+func apply_config(cfg: Dictionary, persist: bool = true) -> void:
+	_ingest_config(cfg)
+	_mount_all_pcks()
+	discover_and_load_mods(true)
+	if persist:
+		save_config_file(DEFAULT_CONFIG_PATH)
+
+
+func set_mod_enabled(mod_id: String, enabled: bool) -> void:
+	for m in discovered_mods:
+		if str(m["id"]) == mod_id:
+			m["enabled"] = enabled
+			break
+	_sync_config_order_from_discovered()
+
+
+func move_mod(mod_id: String, delta: int) -> bool:
+	var idx := -1
+	for i in discovered_mods.size():
+		if str(discovered_mods[i]["id"]) == mod_id:
+			idx = i
+			break
+	if idx < 0:
+		return false
+	var target := clampi(idx + delta, 0, discovered_mods.size() - 1)
+	if target == idx:
+		return false
+	var item = discovered_mods[idx]
+	discovered_mods.remove_at(idx)
+	discovered_mods.insert(target, item)
+	_sync_config_order_from_discovered()
+	return true
+
+
+func _sync_config_order_from_discovered() -> void:
+	_config_order.clear()
+	for m in discovered_mods:
+		_config_order.append({
+			"id": str(m["id"]),
+			"enabled": bool(m.get("enabled", false)),
+		})
+
+
+# ---------------------------------------------------------------------------
+# Layered JSON & Map discovery
 # ---------------------------------------------------------------------------
 
 func json_paths(filename: String) -> Array:
@@ -217,7 +512,6 @@ static func static_json_paths(filename: String) -> Array:
 			var p := str(m["dir"]) + "/" + filename
 			if FileAccess.file_exists(p):
 				paths.append(p)
-	# Legacy flat overlays keep existing `mods/units.json` etc. working as-is.
 	for flat in ["res://mods/" + filename, "user://mods/" + filename]:
 		if FileAccess.file_exists(flat) and not paths.has(flat):
 			paths.append(flat)
@@ -268,7 +562,7 @@ static func _append_map_entry(out: Array, seen: Dictionary, path: String, explic
 
 
 # ---------------------------------------------------------------------------
-# Registration API (called by ModAPI or directly by tests/mods)
+# Registration API & Event Bus
 # ---------------------------------------------------------------------------
 
 func create_api(tag: String = "runtime", mod_dir: String = "") -> ModAPI:
@@ -326,9 +620,6 @@ func register_victory_rule(rule_id: String, handler: Callable, tag: String = "")
 	_victory_rules[rule_id] = {"fn": handler, "tag": tag}
 
 
-# Evaluates the active custom victory rule (priority: ModLoader.active_victory_rule
-# -> GameWorld.victory_rule -> settings `battle.victory_rule`). Returns null when
-# no custom rule is active so BattleManager runs the default elimination rule.
 func evaluate_victory_rule(mgr) -> Variant:
 	var rule_id := active_victory_rule
 	if rule_id.is_empty():
@@ -355,7 +646,6 @@ func get_hud_buttons() -> Array:
 	return _hud_buttons
 
 
-# Team hostility / diplomacy table. Empty table uses the fast default `a != b`.
 func set_hostile(team_a: int, team_b: int, hostile: bool) -> void:
 	_diplomacy["%d:%d" % [team_a, team_b]] = hostile
 	_diplomacy["%d:%d" % [team_b, team_a]] = hostile
@@ -382,10 +672,6 @@ static func static_are_hostile(team_a: int, team_b: int) -> bool:
 	return team_a != team_b
 
 
-# ---------------------------------------------------------------------------
-# Event Bus (hooks sorted by descending priority — higher priority runs first)
-# ---------------------------------------------------------------------------
-
 func register_hook(event_name: String, handler: Callable, priority: int = 0, tag: String = "") -> void:
 	if not _hooks.has(event_name):
 		_hooks[event_name] = []
@@ -404,7 +690,6 @@ func emit_hook(event_name: String, ctx: Dictionary) -> Dictionary:
 	return ctx
 
 
-# Removes every registration tagged with `tag` (useful for tests & hot-reload).
 func clear_tag(tag: String) -> void:
 	for ev in _hooks.keys():
 		_hooks[ev] = (_hooks[ev] as Array).filter(func(e): return str(e.get("tag", "")) != tag)

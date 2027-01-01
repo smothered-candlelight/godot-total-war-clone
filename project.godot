@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="Godot_Total_War_Clone"
-run/main_scene="res://menu/main_menu.tscn"
+run/main_scene="res://menu/launcher.tscn"
 config/features=PackedStringArray("4.8", "Mobile")
 config/icon="res://icon.svg"
 

@@ -15,11 +15,16 @@ Open the project in Godot 4.8 (or newer) and press **F5**, or run directly:
 Godot_v4.8-stable_mono_win64_console.exe --path .
 ```
 
-The scene entry point is `menu/main_menu.tscn`, where you choose the battlefield
-map and army compositions for both sides (`GameSetup` autoload) before launching
-into `main.tscn` (`GameWorld` autoload builds the 3D terrain mesh and
-decorations, and `BattleManager` runs the battle). Set `TW_AUTOSTART=1` to skip
-the setup menu with default armies, and optionally `TW_MAP=res://data/maps/<file>.json`
+The scene entry point is the **Game Launcher & Mod Manager** (`menu/launcher.tscn`),
+where you can toggle mods on/off, adjust mod load order (`▲` / `▼`), add external
+mod folders or `.pck`/`.zip` packs stored outside the project's `data/` folder,
+save/load ordered mod lists as JSON presets, and click **Start Game** to enter
+the pre-battle setup menu (`menu/main_menu.tscn` — or **Quick Battle** to jump
+straight into `main.tscn`). In `menu/main_menu.tscn` you choose the battlefield
+map and army compositions (`GameSetup` autoload) before launching into `main.tscn`
+(`GameWorld` autoload builds the 3D terrain mesh and decorations, and
+`BattleManager` runs the battle). Set `TW_AUTOSTART=1` to skip both the launcher
+and setup menu with default armies, and optionally `TW_MAP=res://data/maps/<file>.json`
 to jump directly into a specific map.
 
 ## Unit types & combat
@@ -124,7 +129,7 @@ All controls and camera bindings are configurable in `data/settings.json`
 
 | File | Contents |
 | --- | --- |
-| `PLAN.md` | Roadmap, phase history (Phases 1–15), and future work |
+| `PLAN.md` | Roadmap, phase history (Phases 1–16), and future work |
 | `MODDING.md` | Luanti-style mod packs, `ModAPI`, JSON data, maps, strings, and settings |
 | `PERFORMANCE.md` | Molecular-dynamics-inspired simulation optimisations and benchmarks |
 | `Contributions.md` | Attribution log of human and AI agent contributions |
@@ -135,14 +140,14 @@ Everything runs headless; no rendering is required for the self-test or
 simulation harnesses.
 
 ```
-# Full in-game self-test suite (Phases 2–15: terrain, mods, groups, pane,
+# Full in-game self-test suite (Phases 2–16: terrain, mods, groups, pane,
 # drag box, speed, pause, settings, input regressions, spatial grid, order
 # markers, ammo, ranged toggles, squads, snipe, halt, formations, localization,
 # heightfield, buildings, morale/abilities, map reload, footprints, DnD, battle
 # summary, cursor-lock orbit, squad creation, line preview/single-rank,
 # right-hand slip pathfinding, cross-army collisions, soft-goal & squad attack
-# orders, ModLoader/ModAPI scripted modding):
-# 265 checks on the default map (263 on alternate maps via TW_MAP=...).
+# orders, ModLoader/ModAPI scripted modding, Launcher & external mod presets):
+# 277 checks on the default map (275 on alternate maps via TW_MAP=...).
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Run the self-test suite against an alternate map:
@@ -159,6 +164,7 @@ TW_AUTOSTART=1 TW_DRAGTEST=1 Godot_console.exe --path . --rendering-driver openg
 TW_AUTOSTART=1 TW_MARKER_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
 TW_AUTOSTART=1 TW_END_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
 TW_MENU_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
+TW_LAUNCHER_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
 ```
 
 Test entry points:
@@ -169,13 +175,17 @@ Test entry points:
 
 ## Architecture (short version)
 
+- `menu/launcher.gd` / `menu/launcher.tscn` — Game Launcher & Mod Manager entry
+  screen (toggle/reorder mods, add external mod folders & `.pck`/`.zip` packs,
+  save/load JSON load-order presets, and launch the game).
 - `scripts/mod_loader.gd` (`ModLoader` autoload) & `scripts/mod_api.gd` —
-  Luanti-inspired mod pack discovery (`res://mods/`, `user://mods/`, `.pck`),
+  Luanti-inspired mod pack discovery (`res://mods/`, `user://mods/`, external OS
+  folders, `.pck`/`.zip`), load-order JSON persistence, live overlay reloading,
   dependency ordering, event bus, and registration API (`register_unit`,
   `register_ability_effect`, `register_ai`, `register_victory_rule`,
   `register_hud_button`, `register_map`, `register_terrain_type`, `set_hostile`).
 - `menu/main_menu.gd` / `menu/main_menu.tscn` — pre-battle setup screen (map
-  picker and per-team unit composition).
+  picker, per-team unit composition, and `← Launcher / Mods` back button).
 - `scripts/game_setup.gd` (`GameSetup` autoload) — stores pre-battle map and
   army composition choices and discovers base + mod maps.
 - `scripts/game_world.gd` (`GameWorld` autoload) — map JSON loader, 3D

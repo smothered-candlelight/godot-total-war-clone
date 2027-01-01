@@ -50,6 +50,13 @@ static func ensure_loaded() -> void:
 			_deep_merge(_tables[str(lang)], parsed[lang])
 
 
+# Named `reload_overlays` (not `reload`) so it never shadows `Script.reload()`.
+static func reload_overlays() -> void:
+	_tables.clear()
+	_loaded = false
+	ensure_loaded()
+
+
 # Active language from settings (ui.language, default "en").
 static func language() -> String:
 	return str(Settings.gets("ui.language", "en")).strip_edges().to_lower()
