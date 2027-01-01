@@ -1,0 +1,55 @@
+name: Headless Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Godot 4.8 headless self-tests
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: 4.8-stable
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Godot binary
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/godot
+          key: godot-${{ env.GODOT_VERSION }}-linux-x86_64
+
+      - name: Download Godot ${{ env.GODOT_VERSION }} (Linux headless)
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/godot
+          curl -fsSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d ~/.local/godot
+          chmod +x ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64
+          rm /tmp/godot.zip
+
+      - name: Run standalone combat smoke test
+        run: |
+          ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s test_combat.gd
+
+      - name: Run full self-test suite (default map)
+        run: |
+          TW_SELFTEST=1 ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path .
+
+      - name: Run self-test suite on alternate maps
+        run: |
+          for map in data/maps/highland_pass.json data/maps/river_valley.json data/maps/village_war.json; do
+            echo "=== Testing $map ==="
+            TW_SELFTEST=1 TW_MAP="res://$map" ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless --path . | tail -n 10
+          done
+
+      - name: Run simulation benchmark sanity check
+        run: |
+          ~/.local/godot/Godot_v${GODOT_VERSION}_linux.x86_64 --headless -s bench_sim.gd -- --bench-units=200
