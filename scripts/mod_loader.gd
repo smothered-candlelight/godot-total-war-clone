@@ -46,6 +46,9 @@ var external_dirs: Array = [] # Array[String] of absolute or res/user paths
 var external_pcks: Array = [] # Array[String] of external .pck/.zip paths
 var _mounted_pcks := {} # path -> true (avoid remounting the same pack)
 var _config_order: Array = [] # Array[{"id": String, "enabled": bool}]
+# Mod entries present in the loaded config JSON that are not installed locally
+# (tracked for status reporting; never blocks loading of installed mods).
+var missing_config_mods: Array = []
 
 # Registries populated by scripted mods via ModAPI
 var _hooks := {} # event_name -> Array[{fn: Callable, priority: int, tag: String}]
@@ -162,11 +165,14 @@ func _clear_mod_script_registrations() -> void:
 	_diplomacy.clear()
 
 
-func discover_and_load_mods(reload_data_layers: bool = true) -> void:
-	_clear_mod_script_registrations()
-	loaded_mods.clear()
+# Lightweight manifest-only scan used by the Launcher UI: refreshes
+# `discovered_mods`, `missing_deps`, and `missing_config_mods` WITHOUT
+# reloading Settings/Loc/UnitData/GameWorld or executing mod entry scripts.
+# The actual game reload runs once when the player clicks Start Game / Quick Battle.
+func refresh_discovery() -> Dictionary:
 	discovered_mods.clear()
 	_mods_by_id.clear()
+	missing_config_mods.clear()
 
 	# 1. Scan all roots (built-in res://mods, user://mods, and external folders).
 	var all_by_id := {}
@@ -176,15 +182,29 @@ func discover_and_load_mods(reload_data_layers: bool = true) -> void:
 		_scan_external_path(all_by_id, str(ext))
 
 	# 2. Apply saved enable flags and explicit user load-order positions.
+	#    Any mod IDs in `_config_order` not present on this machine are
+	#    recorded in `missing_config_mods` and skipped cleanly so all found
+	#    mods still load in their exact configured order and state.
 	var cfg_enabled := {}
 	var cfg_rank := {}
+	var missing_disabled: Array = []
+	var missing_enabled: Array = []
 	for i in _config_order.size():
 		var item = _config_order[i]
 		if item is Dictionary and item.has("id"):
-			var mid := str(item["id"])
+			var mid := str(item["id"]).strip_edges()
+			if mid.is_empty():
+				continue
 			cfg_rank[mid] = i
+			var en := bool(item.get("enabled", true))
 			if item.has("enabled"):
-				cfg_enabled[mid] = bool(item["enabled"])
+				cfg_enabled[mid] = en
+			if not all_by_id.has(mid):
+				missing_config_mods.append({"id": mid, "enabled": en})
+				if en:
+					missing_enabled.append(mid)
+				else:
+					missing_disabled.append(mid)
 
 	var all_list: Array = []
 	for id in all_by_id.keys():
@@ -204,29 +224,50 @@ func discover_and_load_mods(reload_data_layers: bool = true) -> void:
 			return ra < rb
 		return str(a["id"]) < str(b["id"]))
 
-	# 3. Annotate missing/disabled dependencies for the Launcher UI, and build
-	#    the enabled subset for topological load-order resolution.
-	var enabled_by_id := {}
 	for m in all_list:
+		discovered_mods.append(m)
+		_mods_by_id[str(m["id"])] = m
+
+	recompute_dependencies()
+	return {
+		"found": discovered_mods.size(),
+		"missing_disabled": missing_disabled,
+		"missing_enabled": missing_enabled,
+	}
+
+
+# Recomputes `missing_deps` badges across `discovered_mods` purely in memory
+# (no disk I/O and no game-layer reboot).
+func recompute_dependencies() -> void:
+	var enabled_by_id := {}
+	for m in discovered_mods:
 		if bool(m.get("enabled", true)):
 			enabled_by_id[str(m["id"])] = m
-
-	for m in all_list:
+	for m in discovered_mods:
 		var missing: Array = []
 		for dep in m.get("depends", []):
 			var did := str(dep)
 			if not enabled_by_id.has(did):
 				missing.append(did)
 		m["missing_deps"] = missing
-		discovered_mods.append(m)
-		_mods_by_id[str(m["id"])] = m
+
+
+func discover_and_load_mods(reload_data_layers: bool = true) -> void:
+	_clear_mod_script_registrations()
+	loaded_mods.clear()
+	refresh_discovery()
+
+	var enabled_by_id := {}
+	for m in discovered_mods:
+		if bool(m.get("enabled", true)):
+			enabled_by_id[str(m["id"])] = m
 
 	var ordered := _resolve_load_order(enabled_by_id)
 	for m in ordered:
 		loaded_mods.append(m)
 
-	# 4. Reload JSON data layers FIRST (in the new active mod order), THEN run
-	#    scripted mod entry points so programmatic registrations layer on top.
+	# Reload JSON data layers FIRST (in the new active mod order), THEN run
+	# scripted mod entry points so programmatic registrations layer on top.
 	if reload_data_layers:
 		Settings.reload_overlays()
 		Loc.reload_overlays()
@@ -269,7 +310,7 @@ func _scan_mod_root(all_by_id: Dictionary, root: String, source_label: String) -
 # `mod.json`, OR a parent directory holding multiple mod pack subdirectories.
 func _scan_external_path(all_by_id: Dictionary, ext_dir: String) -> void:
 	var norm := _normalize_dir(ext_dir)
-	if norm.is_empty():
+	if norm.is_empty() or not DirAccess.dir_exists_absolute(norm):
 		return
 	var direct_manifest := norm + "/mod.json"
 	if FileAccess.file_exists(direct_manifest):
@@ -406,6 +447,9 @@ func export_config() -> Dictionary:
 
 
 func save_config_file(path: String = DEFAULT_CONFIG_PATH) -> bool:
+	# Never clobber the player's saved user://mod_load_order.json during headless self-tests.
+	if path == DEFAULT_CONFIG_PATH and OS.get_environment("TW_SELFTEST") != "":
+		return true
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		print("[ModLoader] WARNING: failed to write mod config to %s" % path)
@@ -439,22 +483,48 @@ func _ingest_config(cfg: Dictionary) -> void:
 				external_pcks.append(norm)
 	if cfg.has("mods") and cfg["mods"] is Array:
 		_config_order.clear()
+		var seen_ids := {}
 		for item in cfg["mods"]:
+			var mid := ""
+			var en := true
 			if item is Dictionary and item.has("id"):
-				_config_order.append({
-					"id": str(item["id"]),
-					"enabled": bool(item.get("enabled", true)),
-				})
+				mid = str(item["id"]).strip_edges()
+				en = bool(item.get("enabled", true))
+			elif item is String:
+				mid = (item as String).strip_edges()
+				en = true
+			if not mid.is_empty() and not seen_ids.has(mid):
+				seen_ids[mid] = true
+				_config_order.append({"id": mid, "enabled": en})
 
 
 # Apply a mod configuration dictionary (updating external dirs/pcks, order, and
-# enable flags), optionally persist to DEFAULT_CONFIG_PATH, and reload everything.
-func apply_config(cfg: Dictionary, persist: bool = true) -> void:
+# enable flags), optionally persist to DEFAULT_CONFIG_PATH, and either reload
+# data/scripts immediately (`reload_now = true`) or only refresh launcher
+# discovery (`reload_now = false`, deferred until entering the game).
+func apply_config(cfg: Dictionary, persist: bool = true, reload_now: bool = true) -> Dictionary:
 	_ingest_config(cfg)
 	_mount_all_pcks()
-	discover_and_load_mods(true)
+	var report: Dictionary = {}
+	if reload_now:
+		discover_and_load_mods(true)
+		var miss_dis: Array = []
+		var miss_en: Array = []
+		for mc in missing_config_mods:
+			if bool(mc.get("enabled", false)):
+				miss_en.append(str(mc["id"]))
+			else:
+				miss_dis.append(str(mc["id"]))
+		report = {
+			"found": discovered_mods.size(),
+			"missing_disabled": miss_dis,
+			"missing_enabled": miss_en,
+		}
+	else:
+		report = refresh_discovery()
 	if persist:
 		save_config_file(DEFAULT_CONFIG_PATH)
+	return report
 
 
 func set_mod_enabled(mod_id: String, enabled: bool) -> void:
@@ -462,6 +532,7 @@ func set_mod_enabled(mod_id: String, enabled: bool) -> void:
 		if str(m["id"]) == mod_id:
 			m["enabled"] = enabled
 			break
+	recompute_dependencies()
 	_sync_config_order_from_discovered()
 
 
@@ -479,6 +550,7 @@ func move_mod(mod_id: String, delta: int) -> bool:
 	var item = discovered_mods[idx]
 	discovered_mods.remove_at(idx)
 	discovered_mods.insert(target, item)
+	recompute_dependencies()
 	_sync_config_order_from_discovered()
 	return true
 

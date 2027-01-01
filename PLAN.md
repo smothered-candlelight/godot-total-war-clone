@@ -549,6 +549,24 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
     lateral courtesy yield for bumped idle units.
 - Self-test suite expanded to **282 checks** (280 on alternate maps).
 
+## Phase 16.2 (shipped): launcher deferred reload, resilient JSON presets, toggleable kill tracker
+
+- **Deferred reload in Launcher** (`menu/launcher.gd`, `scripts/mod_loader.gd`):
+  toggling mods, reordering, adding/removing external sources, and loading JSON
+  presets now update manifests & dependencies in memory (`refresh_discovery()` /
+  `recompute_dependencies()`) and show a `"changes apply on Start Game"` badge,
+  executing the full data/script/`GameWorld` reload once when clicking
+  **Start Game** or **Quick Battle**.
+- **Resilient mod-list JSON loading** (`scripts/mod_loader.gd`): presets
+  containing missing disabled/enabled mod IDs or nonexistent external folders
+  skip missing entries cleanly, load all found local mods in their configured
+  order and enabled state, and report the skipped count in the launcher status
+  bar. `TW_SELFTEST` never overwrites `user://mod_load_order.json`.
+- **Toggleable kill tracker** (`mods/example_pack/init.gd`): clicking the
+  **Kills** HUD button now toggles a live `ExampleKillTracker` overlay panel on
+  and off (auto-updating on `unit_killed`).
+- Self-test suite expanded to **287 checks** (285 on alternate maps).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

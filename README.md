@@ -147,7 +147,7 @@ simulation harnesses.
 # summary, cursor-lock orbit, squad creation, line preview/single-rank,
 # right-hand slip pathfinding, cross-army collisions, soft-goal & squad attack
 # orders, ModLoader/ModAPI scripted modding, Launcher & external mod presets):
-# 282 checks on the default map (280 on alternate maps via TW_MAP=...).
+# 287 checks on the default map (285 on alternate maps via TW_MAP=...).
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Run the self-test suite against an alternate map:

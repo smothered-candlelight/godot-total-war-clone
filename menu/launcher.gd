@@ -31,6 +31,7 @@ var _status_lbl: Label
 var _selected_mod_id: String = ""
 var _file_dialog: FileDialog
 var _dialog_action: String = ""
+var _pending_reload := false
 
 
 func _ready() -> void:
@@ -294,7 +295,9 @@ func _refresh_all() -> void:
 		if bool(m.get("enabled", false)):
 			enabled_count += 1
 	if _summary_lbl != null:
-		_summary_lbl.text = Loc.t("launcher_summary_fmt", [enabled_count, mods.size()])
+		var base_txt := Loc.t("launcher_summary_fmt", [enabled_count, mods.size()])
+		_summary_lbl.text = (base_txt + "  •  " + Loc.t("launcher_pending_changes")) \
+				if _pending_reload else base_txt
 	_rebuild_mod_list(mods)
 	_rebuild_sources(ml)
 	_refresh_details(mods)
@@ -484,7 +487,7 @@ func _on_mod_toggled(pressed: bool, mod_id: String) -> void:
 		return
 	ml.set_mod_enabled(mod_id, pressed)
 	ml.save_config_file()
-	ml.discover_and_load_mods(true)
+	_pending_reload = true
 	_selected_mod_id = mod_id
 	_refresh_all()
 	_set_status(Loc.t("launcher_status_toggled", [mod_id, "ON" if pressed else "OFF"]))
@@ -496,7 +499,7 @@ func _on_move_mod(mod_id: String, delta: int) -> void:
 		return
 	if ml.move_mod(mod_id, delta):
 		ml.save_config_file()
-		ml.discover_and_load_mods(true)
+		_pending_reload = true
 		_selected_mod_id = mod_id
 		_refresh_all()
 		_set_status(Loc.t("launcher_status_reordered", [mod_id]))
@@ -506,7 +509,8 @@ func _on_rescan() -> void:
 	var ml := _mod_loader()
 	if ml == null:
 		return
-	ml.discover_and_load_mods(true)
+	ml.refresh_discovery()
+	_pending_reload = true
 	_refresh_all()
 	_set_status(Loc.t("launcher_status_rescanned", [ml.discovered_mods.size()]))
 
@@ -517,7 +521,8 @@ func _on_remove_external_dir(dir_path: String) -> void:
 		return
 	ml.remove_external_dir(dir_path)
 	ml.save_config_file()
-	ml.discover_and_load_mods(true)
+	ml.refresh_discovery()
+	_pending_reload = true
 	_refresh_all()
 	_set_status(Loc.t("launcher_status_removed_source", [dir_path]))
 
@@ -528,7 +533,8 @@ func _on_remove_external_pck(pck_path: String) -> void:
 		return
 	ml.remove_external_pck(pck_path)
 	ml.save_config_file()
-	ml.discover_and_load_mods(true)
+	ml.refresh_discovery()
+	_pending_reload = true
 	_refresh_all()
 	_set_status(Loc.t("launcher_status_removed_source", [pck_path]))
 
@@ -574,7 +580,8 @@ func _on_dialog_dir_selected(dir_path: String) -> void:
 		return
 	if ml.add_external_dir(dir_path):
 		ml.save_config_file()
-		ml.discover_and_load_mods(true)
+		ml.refresh_discovery()
+		_pending_reload = true
 		_refresh_all()
 		_set_status(Loc.t("launcher_status_added_source", [dir_path]))
 
@@ -587,7 +594,8 @@ func _on_dialog_file_selected(file_path: String) -> void:
 		"add_pck":
 			if ml.add_external_pck(file_path):
 				ml.save_config_file()
-				ml.discover_and_load_mods(true)
+				ml.refresh_discovery()
+				_pending_reload = true
 				_refresh_all()
 				_set_status(Loc.t("launcher_status_added_source", [file_path]))
 		"save_json":
@@ -596,16 +604,24 @@ func _on_dialog_file_selected(file_path: String) -> void:
 		"load_json":
 			var cfg: Dictionary = ml.load_config_file(file_path)
 			if not cfg.is_empty():
-				ml.apply_config(cfg, true)
+				var report: Dictionary = ml.apply_config(cfg, true, false)
+				_pending_reload = true
 				_refresh_all()
-				_set_status(Loc.t("launcher_status_loaded_json", [file_path]))
+				var miss_n: int = (report.get("missing_disabled", []) as Array).size() \
+						+ (report.get("missing_enabled", []) as Array).size()
+				if miss_n > 0:
+					_set_status(Loc.t("launcher_status_loaded_json_missing", [file_path, miss_n]))
+				else:
+					_set_status(Loc.t("launcher_status_loaded_json", [file_path]))
 
 
 func _apply_and_launch(scene_path: String) -> void:
 	var ml := _mod_loader()
 	if ml != null:
 		ml.save_config_file()
-		ml.discover_and_load_mods(true)
+		if _pending_reload:
+			ml.discover_and_load_mods(true)
+			_pending_reload = false
 	get_tree().change_scene_to_file(scene_path)
 
 

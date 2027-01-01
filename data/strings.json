@@ -93,6 +93,8 @@
         "launcher_status_added_source": "Added external mod source: %s",
         "launcher_status_removed_source": "Removed external mod source: %s",
         "launcher_status_saved_json": "Saved mod load order to %s",
-        "launcher_status_loaded_json": "Loaded mod load order from %s"
+        "launcher_status_loaded_json": "Loaded mod load order from %s (applies on Start Game)",
+        "launcher_status_loaded_json_missing": "Loaded %s (%d unlisted mod(s) not installed locally; found mods applied)",
+        "launcher_pending_changes": "changes apply on Start Game"
     }
 }

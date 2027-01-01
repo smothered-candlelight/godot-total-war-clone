@@ -173,3 +173,14 @@ Phase 14 bug fixes & cleanup, and CI setup:
     separation-push deadzone, and cleared `has_move_order` on horizontal (XZ)
     arrival (including hills). Expanded test suite to **282 checks** (280 on
     alternate maps).
+- **Phase 16.2 — Launcher UX Polish & Toggleable Kill Tracker**:
+  - Deferred full mod/data/`GameWorld` reloads in `menu/launcher.gd` until
+    entering **Start Game** / **Quick Battle** (adding lightweight
+    `refresh_discovery()` and `recompute_dependencies()` to `ModLoader`).
+  - Hardened JSON load-order loading so presets containing missing/disabled
+    mods or absent external paths still load all installed mods cleanly and
+    report missing entries; prevented `TW_SELFTEST` from overwriting
+    `user://mod_load_order.json`.
+  - Upgraded `mods/example_pack/init.gd` so clicking **Kills** toggles a live
+    kill-tracker HUD panel on and off. Expanded test suite to **287 checks**
+    (285 on alternate maps).

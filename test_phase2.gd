@@ -2247,6 +2247,64 @@ func _run_phase16_launcher_tests(mgr) -> void:
 	ml.discover_and_load_mods(true)
 	mgr.hud.rebuild_mod_buttons()
 
+	# --- Phase 16.2: Launcher deferred reload, missing-mod JSON, kill tracker toggle ---
+	# 1. Toggling mods in the Launcher does NOT reboot/reload immediately; it
+	#    batches changes until entering the game.
+	if lscene != null:
+		var reload_hits := [0]
+		var on_rel := func(): reload_hits[0] += 1
+		ml.mods_reloaded.connect(on_rel)
+		var l2 := lscene.instantiate()
+		l2._build_ui()
+		l2._refresh_all()
+		l2._on_mod_toggled(true, "example_pack")
+		check("launcher mod toggle defers game reload (no immediate reboot)",
+				reload_hits[0] == 0 and bool(l2._pending_reload)
+				and not UnitDataRef.TYPES.has("paladin"))
+		l2._on_mod_toggled(false, "example_pack")
+		l2.free()
+		ml.mods_reloaded.disconnect(on_rel)
+
+	# 2. Loading a JSON preset containing missing disabled (and missing enabled)
+	#    mods plus a nonexistent external dir still loads all found mods cleanly.
+	var mix_cfg := {
+		"version": 1,
+		"external_dirs": ["C:/_definitely_missing_mod_dir_xyz"],
+		"external_pcks": [],
+		"mods": [
+			{"id": "nonexistent_disabled_mod", "enabled": false},
+			{"id": "example_pack", "enabled": true},
+			{"id": "nonexistent_enabled_mod", "enabled": true},
+		],
+	}
+	var mix_report: Dictionary = ml.apply_config(mix_cfg, false, true)
+	check("JSON with missing disabled/enabled mods still loads all found mods",
+			UnitDataRef.TYPES.has("paladin")
+			and (mix_report.get("missing_disabled", []) as Array).has("nonexistent_disabled_mod")
+			and (mix_report.get("missing_enabled", []) as Array).has("nonexistent_enabled_mod"))
+
+	# 3. example_pack's Kills button toggles the live kill tracker ON and OFF.
+	mgr.hud.rebuild_mod_buttons()
+	var kbtn = mgr.hud.mod_bar.find_child("ModBtn_example_kills", true, false)
+	check("example_pack Kills button present when enabled", kbtn != null)
+	if kbtn != null:
+		kbtn.pressed.emit()
+		var kpanel = mgr.hud.ui_layer.find_child("ExampleKillTracker", true, false)
+		check("clicking Kills button shows the kill tracker",
+				kpanel != null and (kpanel as Control).visible)
+		kbtn.pressed.emit()
+		check("clicking Kills button again hides the kill tracker",
+				kpanel != null and not (kpanel as Control).visible)
+		if kpanel != null:
+			kpanel.queue_free()
+
+	# Restore clean ModLoader state after Phase 16.2 checks.
+	ml.external_dirs = orig_ext_dirs
+	ml.external_pcks = orig_ext_pcks
+	ml._config_order = orig_cfg_order
+	ml.discover_and_load_mods(true)
+	mgr.hud.rebuild_mod_buttons()
+
 	# --- Phase 16.1: stationary-unit de-collision & proactive avoidance ------
 	# 1. Moving unit curves cleanly around a stationary unit directly ahead.
 	var p16_mover = mgr._spawn_unit("sword", 0, Vector3(-56.0, 0.0, -56.0))

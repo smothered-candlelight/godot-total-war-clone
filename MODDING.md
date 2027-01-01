@@ -430,7 +430,7 @@ User-facing text lives in a swappable string database keyed by language code:
 From the project root (Windows):
 
 ```bat
-:: full headless self-test suite (282 checks on default map)
+:: full headless self-test suite (287 checks on default map)
 set TW_SELFTEST=1
 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
