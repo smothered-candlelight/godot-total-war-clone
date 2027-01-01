@@ -46,15 +46,15 @@ func _ready() -> void:
 	_arrow_mesh = _build_arrow_mesh()
 	_mat_move = _unshaded(ARROW_COLOR_MOVE)
 	_mat_attack = _unshaded(ARROW_COLOR_ATTACK)
-	_mat_ring = _unshaded(RING_COLOR, true)
+	_mat_ring = _unshaded(Color(RING_COLOR.r, RING_COLOR.g, RING_COLOR.b, ring_alpha), true)
 	_mat_outline = _unshaded(OUTLINE_COLOR)
 
 
 func _load_settings() -> void:
 	Settings.ensure_loaded()
-	enabled = bool(Settings.getf("markers.enabled", 1.0) != 0.0)
+	enabled = Settings.getb("markers.enabled", true)
 	arrow_scale = maxf(Settings.getf("markers.arrow_scale", 1.0), 0.1)
-	show_range_rings = bool(Settings.getf("markers.show_range_rings", 1.0) != 0.0)
+	show_range_rings = Settings.getb("markers.show_range_rings", true)
 	ring_alpha = clampf(Settings.getf("markers.range_ring_alpha", 0.28), 0.0, 1.0)
 
 

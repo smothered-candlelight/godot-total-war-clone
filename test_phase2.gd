@@ -70,6 +70,12 @@ func _ready() -> void:
 	check("army scaled to %d types (%d)" % [army_types, expected_army],
 			mgr.player_units.size() == expected_army
 			and mgr.enemy_units.size() == expected_army + expected_buildings)
+	var enemy_sq_at_spawn := false
+	for sid in mgr.squads.keys():
+		if mgr.squad_team(int(sid)) == 1 and mgr._squad_alive(int(sid)).size() > 0:
+			enemy_sq_at_spawn = true
+			break
+	check("enemy army spawns with squads", enemy_sq_at_spawn)
 
 	# --- groups ----------------------------------------------------------
 	mgr._select_all()
@@ -267,7 +273,7 @@ func _ready() -> void:
 		print("ALL TESTS PASSED")
 	else:
 		print("FAILURES: ", fails)
-	get_tree().quit()
+	get_tree().quit(0 if fails == 0 else 1)
 
 
 func check(label: String, ok: bool) -> void:
@@ -542,6 +548,9 @@ func _run_phase7_input_tests() -> void:
 
 	# --- Phase 13: footprints, line stretch/wrap, squad DnD, end screen ------
 	await _run_phase13_tests(mgr, cam)
+
+	# --- Phase 14: review & user-reported issue regression tests -------------
+	await _run_phase14_tests(mgr, cam)
 
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
@@ -1585,7 +1594,7 @@ func _run_phase13_tests(mgr, cam) -> void:
 			mgr.selection.append(u)
 		var out13a: Array = []
 		mgr._line_place_entries(Vector3(-60.0, 0.0, 40.0), Vector3(60.0, 0.0, 40.0),
-				false, out13a)
+				true, out13a)
 		var sh13: Dictionary = mgr.squad_shapes.get(sid13, {})
 		check("stretched line order remembers the squad shape", sh13.size() == 3)
 		if sh13.size() == 3:
@@ -1677,3 +1686,230 @@ func _run_phase13_tests(mgr, cam) -> void:
 	mgr._end_panel = null
 	mgr.battle_over = false
 	mgr._status_label.text = ""
+
+
+func _run_phase14_tests(mgr, cam) -> void:
+	var ud = load("res://scripts/settings.gd")
+
+	# --- Boolean settings respected via Settings.getb() ----------------------
+	if cam != null:
+		var old_rot = ud.DATA["camera"].get("rotate_enabled", true)
+		ud.DATA["camera"]["rotate_enabled"] = false
+		cam._apply_settings()
+		check("boolean setting camera.rotate_enabled=false is respected",
+				not cam._rotate_enabled)
+		ud.DATA["camera"]["rotate_enabled"] = old_rot
+		cam._apply_settings()
+	if mgr._markers != null:
+		var old_me = ud.DATA["markers"].get("enabled", true)
+		ud.DATA["markers"]["enabled"] = false
+		mgr._markers._load_settings()
+		check("boolean setting markers.enabled=false is respected",
+				not mgr._markers.enabled)
+		ud.DATA["markers"]["enabled"] = old_me
+		mgr._markers._load_settings()
+
+	# --- Camera orbit accumulates cleanly without warp-back reversal ---------
+	if cam != null:
+		cam.global_position = Vector3(0.0, 50.0, 60.0)
+		cam.look_at(Vector3.ZERO, Vector3.UP)
+		var yaw0: Vector3 = (-cam.global_basis.z).normalized()
+		cam._begin_drag("rotate")
+		for i in 5:
+			cam._feed_drag_motion(_motion_delta(Vector2(180, 0)))
+		for i in 12:
+			cam._process(0.05)
+		var yaw1: Vector3 = (-cam.global_basis.z).normalized()
+		check("long orbit drag rotates cleanly without resetting",
+				yaw0.angle_to(yaw1) > 0.35)
+		cam._end_drag()
+		check("orbit drag release cleans up cursor lock state",
+				not cam._drag_active and not cam._cursor_locked)
+
+	# --- Squad manager: + New squad button & Unassigned add filter -----------
+	mgr._open_squad_manager()
+	await get_tree().process_frame
+	var sm14 = mgr._squad_manager
+	check("squad manager opens for Phase 14 checks", sm14 != null)
+	if sm14 != null:
+		var new_btn = sm14.find_child("NewSquadButton", true, false)
+		check("squad manager has a + New squad button", new_btn != null)
+		var rows_before: int = sm14._row_rows.size()
+		var created_sid: int = sm14._on_new_squad()
+		check("+ New squad creates a new empty player squad row",
+				created_sid > 0 and mgr.squads.has(created_sid)
+				and sm14._row_rows.size() == rows_before + 1)
+		# Empty draft squad stays alive while SquadManager is open.
+		mgr._prune_squads()
+		check("empty draft squad persists while squad manager is open",
+				mgr.squads.has(created_sid))
+		# Unassigned "+ Add unit" must NOT list already-unassigned units.
+		sm14._on_add_unit(-1)
+		var ulist = sm14._add_popup.find_child("UnitList", true, false) if sm14._add_popup != null else null
+		var assigned_count := 0
+		for u in mgr.player_units:
+			if is_instance_valid(u) and not u.dead and int(u.squad_id) >= 0:
+				assigned_count += 1
+		check("unassigned add popup excludes already-unassigned units",
+				ulist != null and ulist.get_child_count() == assigned_count)
+		sm14.close_self()
+		await get_tree().process_frame
+		check("empty draft squad is pruned when squad manager closes",
+				not mgr.squads.has(created_sid))
+
+	# --- 3+ unit squad forms ONE single line on a long drag ------------------
+	var pool14: Array = []
+	for u in mgr.player_units:
+		if is_instance_valid(u) and not u.dead and not u.is_building \
+				and int(u.squad_id) < 0:
+			pool14.append(u)
+	if pool14.size() >= 8:
+		var sq4: Array = pool14.slice(0, 4)
+		var sid_a: int = mgr._create_squad(sq4.duplicate(), 0)
+		mgr._clear_selection()
+		for u in sq4:
+			mgr.selection.append(u)
+		# Preview must NOT mutate squad_shapes.
+		var prev_out: Array = []
+		mgr._line_place_entries(Vector3(-35.0, 0.0, 20.0), Vector3(35.0, 0.0, 20.0),
+				false, prev_out)
+		check("line preview does not mutate squad_shapes",
+				not mgr.squad_shapes.has(sid_a))
+		check("4-unit squad on long line stays in ONE single rank",
+				prev_out.size() == 4
+				and absf((prev_out[0] as Vector3).z - (prev_out[1] as Vector3).z) < 0.1
+				and absf((prev_out[0] as Vector3).z - (prev_out[2] as Vector3).z) < 0.1
+				and absf((prev_out[0] as Vector3).z - (prev_out[3] as Vector3).z) < 0.1)
+
+		# --- Overlapping squads preview count & distinctness -----------------
+		var sq4b: Array = pool14.slice(4, 8)
+		var sid_b: int = mgr._create_squad(sq4b.duplicate(), 0)
+		mgr._clear_selection()
+		# Deliberately INTERLEAVE both squads in selection to test _order_entries.
+		for i in 4:
+			mgr.selection.append(sq4[i])
+			mgr.selection.append(sq4b[i])
+		var entries14: Array = mgr._order_entries()
+		check("interleaved squad members stay grouped into 2 entries",
+				entries14.size() == 2)
+		# Cramped line drag that wraps both squads: all 8 preview slots must be
+		# distinct (never stacked on top of each other).
+		var cramped_out: Array = []
+		mgr._line_place_entries(Vector3(-4.0, 0.0, -25.0), Vector3(4.0, 0.0, -25.0),
+				false, cramped_out)
+		var min_pair_d := 999.0
+		for i in cramped_out.size():
+			for j in range(i + 1, cramped_out.size()):
+				min_pair_d = minf(min_pair_d,
+						(cramped_out[i] as Vector3).distance_to(cramped_out[j] as Vector3))
+		check("cramped two-squad line preview has all 8 distinct slots",
+				cramped_out.size() == 8 and min_pair_d > 1.5)
+		# Issue line order to remember shapes on both squads, then plain-move
+		# preview must STILL keep all 8 positions distinct (no stacking on point).
+		mgr._issue_line_order(Vector3(-30.0, 0.0, -25.0), Vector3(30.0, 0.0, -25.0))
+		var plain_targets: Array = mgr._order_targets(Vector3(0.0, 0.0, 10.0)).values()
+		var min_plain_d := 999.0
+		for i in plain_targets.size():
+			for j in range(i + 1, plain_targets.size()):
+				min_plain_d = minf(min_plain_d,
+						(plain_targets[i] as Vector3).distance_to(plain_targets[j] as Vector3))
+		check("plain move preview with 2 shape-remembering squads has 8 distinct slots",
+				plain_targets.size() == 8 and min_plain_d > 1.5)
+		mgr._disband_squad(sid_a)
+		mgr._disband_squad(sid_b)
+		mgr._clear_selection()
+
+	# --- Column formation does not collapse rows onto columns ----------------
+	if pool14.size() >= 6:
+		mgr._clear_selection()
+		for i in 6:
+			mgr.selection.append(pool14[i])
+		mgr._apply_formation("column")
+		var uniq_col := {}
+		for u in mgr.selection:
+			uniq_col[Vector2(snappedf(u.target_pos.x, 0.1), snappedf(u.target_pos.z, 0.1))] = true
+		check("column formation assigns distinct targets", uniq_col.size() == 6)
+		mgr._clear_selection()
+
+	# --- Head-on pathfinding slip heuristic (right-hand rule) ----------------
+	var u_left = mgr._spawn_unit("sword", 0, Vector3(-3.0, 0.0, 55.0))
+	var u_right = mgr._spawn_unit("sword", 0, Vector3(3.0, 0.0, 55.0))
+	u_left.command_move(Vector3(6.0, 0.0, 55.0), Vector3.ZERO)
+	u_right.command_move(Vector3(-6.0, 0.0, 55.0), Vector3.ZERO)
+	mgr._rebuild_grid()
+	var max_z_sep := 0.0
+	for step in 50:
+		if step % 3 == 0:
+			mgr._rebuild_grid()
+		u_left._process(0.1)
+		u_right._process(0.1)
+		max_z_sep = maxf(max_z_sep, absf(u_left.global_position.z - u_right.global_position.z))
+	check("head-on units sidestep laterally to slip past each other",
+			max_z_sep > 0.4 and u_left.global_position.x > u_right.global_position.x)
+	u_left._die()
+	u_right._die()
+
+	# --- Cross-army collision & sim_index stability after deaths -------------
+	var temp_die = mgr._spawn_unit("sword", 0, Vector3(60.0, 0.0, 60.0))
+	temp_die.free() # immediately free so _all_units shrinks and indices shift
+	mgr._all_units = mgr._all_units.filter(func(u): return is_instance_valid(u))
+	var p_col = mgr._spawn_unit("sword", 0, Vector3(0.0, 0.0, -55.0))
+	var e_col = mgr._spawn_unit("sword", 1, Vector3(0.8, 0.0, -55.0))
+	mgr._rebuild_grid()
+	check("unit_by_sim_index resolves high sim_index after _all_units shrinks",
+			mgr.unit_by_sim_index(e_col.sim_index) == e_col)
+	var cross_imp: Vector3 = mgr.grid_separation_impulse(p_col)
+	check("unit collisions apply across opposing armies",
+			cross_imp.length() > 0.5)
+	p_col._die()
+	e_col._die()
+
+	# --- Enemy squads, squad-level attack targeting & soft-goal defense ------
+	var attacker = mgr._spawn_unit("sword", 0, Vector3(-20.0, 0.0, -60.0))
+	var esq_1 = mgr._spawn_unit("sword", 1, Vector3(25.0, 0.0, -60.0))
+	var esq_2 = mgr._spawn_unit("sword", 1, Vector3(28.0, 0.0, -60.0))
+	var esq_id: int = mgr._create_squad([esq_1, esq_2], 1)
+	# Ensure enemy squads are NOT displayed in the player's unit panel.
+	mgr._refresh_pane()
+	check("enemy squads do not appear in the player unit panel",
+			_find_squad_row(mgr, esq_id) == null)
+	var interceptor = mgr._spawn_unit("sword", 1, Vector3(-17.8, 0.0, -60.0))
+	mgr._rebuild_grid()
+	attacker.command_attack(esq_1, false)
+	check("attacking an enemy squad member records attack_target_squad",
+			attacker.attack_target == esq_1 and attacker.attack_target_squad == esq_id)
+	var resolved = attacker._resolve_enemy(attacker.chase_range())
+	check("soft-goal attack order defends against immediate threat first",
+			resolved == interceptor and attacker.attack_target == esq_1
+			and attacker.attack_target_squad == esq_id)
+	# Remove the interceptor and kill esq_1 -> should auto-switch to esq_2!
+	interceptor._die()
+	esq_1._die()
+	var switched = attacker._refresh_attack_target()
+	check("designated squad target auto-switches to another squad member on death",
+			switched == esq_2 and attacker.attack_target == esq_2
+			and attacker.attack_target_squad == esq_id)
+	esq_2._die()
+	var after_wipe = attacker._refresh_attack_target()
+	check("designated squad target clears once entire squad is destroyed",
+			after_wipe == null and attacker.attack_target == null
+			and attacker.attack_target_squad == -1)
+	attacker._die()
+
+	# --- Toast status label survives _physics_process ------------------------
+	mgr._show_status("Test status message")
+	mgr._physics_process(0.016)
+	check("transient status message survives _physics_process",
+			mgr._toast_label != null and mgr._toast_label.text == "Test status message")
+
+	# --- Parallel scan excludes buildings ------------------------------------
+	mgr.dispatch_parallel_scan()
+	var par_has_building := false
+	for u in mgr._par_src:
+		if u != null and is_instance_valid(u) and u.is_building:
+			par_has_building = true
+	check("parallel target scan excludes buildings", not par_has_building)
+	# Wait for parallel scan to finish cleanly before test ends.
+	for i in 10:
+		mgr._maintain_sim(0.05)
+		await get_tree().process_frame

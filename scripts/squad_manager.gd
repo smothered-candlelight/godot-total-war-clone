@@ -2,20 +2,23 @@ class_name SquadManager
 extends Control
 
 # ---------------------------------------------------------------------------
-# Full-screen squad manager (Phase 11).
+# Full-screen squad manager (Phase 11, expanded Phase 14).
 #
-# Right-clicking a squad row used to open a PopupMenu listing EVERY unit in the
-# army — unusable once armies grew into the hundreds. This overlay replaces it:
-#   * one row per squad, each with its own "✖ Disband" and "+ Add unit" button;
-#   * every ungrouped / grouped unit appears as a draggable chip somewhere in
-#     the list — drag chips between rows (or out of a row) to reorganise squads;
-#   * "+ Add unit" opens a small searchable popup (type a few letters to filter
-#     hundreds of units) and clicking an entry moves that unit into the row;
+# Right-clicking a squad row opens this overlay:
+#   * "+ New squad" creates a new squad directly inside the manager (draft
+#     empty squads stay visible while the manager is open so units can be
+#     dragged in or added via "+ Add unit", and still-empty squads are pruned
+#     when the overlay closes);
+#   * one row per player squad, each with "✖ Disband" and "+ Add unit";
+#   * every unit appears as a draggable chip — drag chips between rows (or into
+#     Unassigned) to reorganise squads;
+#   * "+ Add unit" opens a searchable popup (filters hundreds of units cleanly);
 #   * the right-hand unit pane stays visible — the overlay is inset by its
 #     width so it never covers it.
 #
 # The manager talks back to BattleManager through `mgr` (duck-typed):
-# _squad_assign, _disband_squad, squad_shapes, refresh helpers.
+# _squad_assign, _squad_unassign, _create_empty_squad, _disband_squad,
+# squad_team, squads, refresh helpers.
 # ---------------------------------------------------------------------------
 
 const Loc := preload("res://scripts/loc.gd")
@@ -28,7 +31,7 @@ signal opened
 signal closed
 
 var _rows_vbox: VBoxContainer
-var _row_rows: Array = [] # [{ "panel": PanelContainer, "sid": int }]
+var _row_rows: Array = [] # PanelContainer rows, each carrying meta "sid"
 var _dragging = null # Unit currently being dragged (or null)
 var _hover_row = null # squad row highlighted as the current drop target
 var _ghost: Label # floating label following the cursor during a drag
@@ -50,6 +53,7 @@ func _ready() -> void:
 	rebuild()
 	opened.emit()
 
+
 func _apply_full_rect() -> void:
 	var vp := get_viewport()
 	if vp == null:
@@ -57,8 +61,8 @@ func _apply_full_rect() -> void:
 	var r: Rect2 = vp.get_visible_rect()
 	anchor_left = 0.0
 	anchor_top = 0.0
-	anchor_right = 1.0
-	anchor_bottom = 1.0
+	anchor_right = 0.0
+	anchor_bottom = 0.0
 	position = Vector2.ZERO
 	size = r.size
 
@@ -75,6 +79,9 @@ func _build() -> void:
 	# Reserve the right-hand unit pane so it stays visible (Phase 11 design).
 	var margin := MarginContainer.new()
 	margin.add_theme_constant_override("margin_right", _pane_reserve())
+	margin.add_theme_constant_override("margin_left", 16)
+	margin.add_theme_constant_override("margin_top", 12)
+	margin.add_theme_constant_override("margin_bottom", 12)
 	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(margin)
 
@@ -82,26 +89,41 @@ func _build() -> void:
 	col.add_theme_constant_override("separation", 6)
 	margin.add_child(col)
 
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 10)
+	col.add_child(header)
+
 	var title := Label.new()
 	title.name = "Title"
 	title.text = Loc.t("squad_manager_title")
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.add_theme_font_size_override("font_size", 18)
 	title.add_theme_color_override("font_color", Color(0.75, 0.85, 1.0))
-	col.add_child(title)
+	header.add_child(title)
+
+	var new_btn := Button.new()
+	new_btn.name = "NewSquadButton"
+	new_btn.text = Loc.t("squad_manager_new")
+	new_btn.focus_mode = Control.FOCUS_NONE
+	new_btn.pressed.connect(_on_new_squad)
+	header.add_child(new_btn)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	col.add_child(scroll)
 	_rows_vbox = VBoxContainer.new()
+	_rows_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rows_vbox.add_theme_constant_override("separation", 8)
 	scroll.add_child(_rows_vbox)
 
 	var footer := HBoxContainer.new()
 	footer.alignment = BoxContainer.ALIGNMENT_END
+	footer.add_theme_constant_override("separation", 8)
 	col.add_child(footer)
 	var close := Button.new()
 	close.name = "CloseButton"
 	close.text = Loc.t("squad_manager_close")
+	close.focus_mode = Control.FOCUS_NONE
 	close.pressed.connect(close_self)
 	footer.add_child(close)
 
@@ -121,7 +143,7 @@ func _pane_reserve() -> int:
 
 # ---------------------------------------------------------------------------
 # Row rebuilding — the manager reflects whatever membership the data holds, so
-# it stays correct after any drag-drop, add or disband.
+# it stays correct after any drag-drop, add, create or disband.
 # ---------------------------------------------------------------------------
 
 func rebuild() -> void:
@@ -135,17 +157,18 @@ func rebuild() -> void:
 	if mgr == null or not is_instance_valid(mgr):
 		return
 
-	# One row per existing squad (sorted), then one "Ungrouped" row.
+	# One row per existing player squad (sorted), including newly created empty
+	# draft squads so the user can drag chips or "+ Add unit" into them.
 	var sids: Array = mgr.squads.keys()
 	sids.sort()
 	for sid in sids:
+		if mgr.has_method("squad_team") and int(mgr.squad_team(int(sid))) != 0:
+			continue # never expose enemy squads in the player's squad manager
 		var members: Array = []
 		for u in mgr.squads[sid]:
 			if u != null and is_instance_valid(u) and not u.dead:
 				members.append(u)
 		mgr.squads[int(sid)] = members
-		if members.is_empty():
-			continue
 		var row := _make_row(int(sid), members)
 		row.set_meta("sid", int(sid))
 		_row_rows.append(row)
@@ -175,7 +198,7 @@ func _make_row(sid: int, members: Array) -> PanelContainer:
 
 	var lbl := Label.new()
 	lbl.name = "SquadLabel"
-	lbl.text = "Squad %d  (%d)" % [sid, members.size()] + _group_tag(members)
+	lbl.text = Loc.t("squad_manager_row_fmt", [sid, members.size()]) + _group_tag(members)
 	lbl.add_theme_font_size_override("font_size", 14)
 	lbl.add_theme_color_override("font_color", Color(0.85, 0.9, 1.0))
 	h.add_child(lbl)
@@ -183,22 +206,34 @@ func _make_row(sid: int, members: Array) -> PanelContainer:
 	var disband := Button.new()
 	disband.name = "DisbandButton"
 	disband.text = Loc.t("squad_manager_disband")
+	disband.focus_mode = Control.FOCUS_NONE
 	disband.pressed.connect(_on_disband.bind(sid))
 	h.add_child(disband)
 
 	var add := Button.new()
 	add.name = "AddButton"
 	add.text = Loc.t("squad_manager_add")
+	add.focus_mode = Control.FOCUS_NONE
 	add.pressed.connect(_on_add_unit.bind(sid))
 	h.add_child(add)
 
-	_add_chips_wrapped(v, members)
+	if members.is_empty():
+		var hint := Label.new()
+		hint.name = "EmptyHint"
+		hint.text = Loc.t("squad_manager_empty_hint")
+		hint.add_theme_font_size_override("font_size", 12)
+		hint.add_theme_color_override("font_color", Color(0.55, 0.62, 0.72))
+		v.add_child(hint)
+	else:
+		_add_chips_wrapped(v, members)
 	return panel
+
 
 # Chips wrap into rows of `SM_CHIPS_PER_ROW` so a squad with many members stays
 # fully visible inside the pane-width-limited overlay (a single HBox would run
 # off the right edge and clip most chips).
 const SM_CHIPS_PER_ROW := 7
+
 
 func _add_chips_wrapped(parent: Node, units: Array) -> void:
 	var line: HBoxContainer = null
@@ -236,6 +271,7 @@ func _make_ungrouped_row() -> PanelContainer:
 	var add := Button.new()
 	add.name = "AddButton"
 	add.text = Loc.t("squad_manager_add")
+	add.focus_mode = Control.FOCUS_NONE
 	add.pressed.connect(_on_add_unit.bind(-1))
 	h.add_child(add)
 
@@ -265,6 +301,7 @@ func _group_tag(members: Array) -> String:
 func _make_chip(u) -> Button:
 	var chip := Button.new()
 	chip.name = "Chip_%d" % u.get_instance_id()
+	chip.focus_mode = Control.FOCUS_NONE
 	var d: Dictionary = UnitData.get_data(u.type_id)
 	chip.text = "%s (%d%%)" % [str(d["display"]), int(round(100.0 * u.hp / u.max_hp))]
 	chip.add_theme_font_size_override("font_size", 12)
@@ -394,6 +431,7 @@ func _drop_unit(u, sid: int) -> void:
 		else:
 			u.squad_id = sid
 			mgr.squads[sid] = [u]
+			mgr.squad_teams[sid] = 0
 	else:
 		if int(u.squad_id) >= 0:
 			mgr._squad_unassign(u) # drop it out into the ungrouped section
@@ -402,8 +440,17 @@ func _drop_unit(u, sid: int) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Row buttons
+# Row & toolbar buttons
 # ---------------------------------------------------------------------------
+
+func _on_new_squad() -> int:
+	if mgr == null or not is_instance_valid(mgr):
+		return -1
+	var sid: int = mgr._create_empty_squad(0)
+	rebuild()
+	mgr._refresh_pane()
+	return sid
+
 
 func _on_disband(sid: int) -> void:
 	mgr._disband_squad(sid)
@@ -432,14 +479,14 @@ func _on_add_unit(sid: int) -> void:
 
 	var title := Label.new()
 	title.text = Loc.t("squad_manager_add_title",
-			["Ungrouped" if sid < 0 else "Squad %d" % sid])
+			[Loc.t("squad_manager_unassigned") if sid < 0 else "Squad %d" % sid])
 	title.add_theme_font_size_override("font_size", 14)
 	col.add_child(title)
 
 	var search := LineEdit.new()
 	search.name = "SearchBox"
-	search.placeholder_text = "search units…"
-	search.text_changed.connect(func(t: String): _filter_add_list())
+	search.placeholder_text = Loc.t("squad_manager_search_placeholder")
+	search.text_changed.connect(func(_t: String): _filter_add_list())
 	col.add_child(search)
 
 	var scroll := ScrollContainer.new()
@@ -451,6 +498,7 @@ func _on_add_unit(sid: int) -> void:
 
 	var close := Button.new()
 	close.text = Loc.t("squad_manager_close")
+	close.focus_mode = Control.FOCUS_NONE
 	close.pressed.connect(func(): popup.queue_free(); _add_popup = null)
 	col.add_child(close)
 
@@ -479,8 +527,10 @@ func _filter_add_list() -> void:
 	for u in mgr.player_units:
 		if u == null or not is_instance_valid(u) or u.dead:
 			continue
-		if _add_target >= 0 and (int(u.squad_id) == _add_target):
+		if _add_target >= 0 and int(u.squad_id) == _add_target:
 			continue # already in that squad
+		if _add_target < 0 and int(u.squad_id) < 0:
+			continue # already unassigned
 		var d: Dictionary = unit_data.get_data(u.type_id)
 		var name_s := str(d["display"])
 		if not q.is_empty() and not name_s.to_lower().contains(q):
@@ -488,6 +538,7 @@ func _filter_add_list() -> void:
 		var b := Button.new()
 		b.text = "%s  (%d%%)" % [name_s, int(round(100.0 * u.hp / u.max_hp))]
 		b.add_theme_font_size_override("font_size", 12)
+		b.focus_mode = Control.FOCUS_NONE
 		var uu = u
 		b.pressed.connect(func():
 				_on_add_pick(uu)
@@ -505,6 +556,7 @@ func _on_add_pick(u) -> void:
 	elif _add_target >= 0:
 		u.squad_id = _add_target
 		mgr.squads[_add_target] = [u]
+		mgr.squad_teams[_add_target] = 0
 	else:
 		mgr._squad_unassign(u)
 	rebuild()

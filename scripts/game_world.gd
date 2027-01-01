@@ -142,7 +142,7 @@ func _generate_patches(cfg: Dictionary, seed_val: int) -> void:
 		for i in count:
 			var cx := rng.randf_range(-map_half + 4.0, map_half - 4.0)
 			var cz := rng.randf_range(-map_half + 4.0, map_half - 4.0)
-			if absf(cx) < spawn_x - 8.0:
+			if absf(absf(cx) - spawn_x) < 8.0:
 				continue # keep the spawn columns clean
 			_patches.append({"center": Vector2(cx, cz), "radius": rng.randf_range(rmin, rmax), "type": ptype})
 

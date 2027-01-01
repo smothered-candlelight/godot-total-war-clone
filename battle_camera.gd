@@ -12,7 +12,10 @@ extends Camera3D
 #   Mouse wheel     scroll the camera UP / DOWN ("wheel_mode": "vertical"), or
 #                   dolly along the view direction ("dolly_zoom")
 #   Middle-drag     ORBIT: spin the view around world-up (yaw) and pitch
-#                   ("rotate_button", default "middle")
+#                   ("rotate_button", default "middle"). Locks the mouse cursor
+#                   via MOUSE_MODE_CAPTURED while held so orbit angles are
+#                   never limited by the screen edge, and restores the cursor
+#                   position on release or focus loss.
 #   Pan button drag translate the camera in screen space ("pan_button",
 #                   default "none"; e.g. set it to "right" or "shift+middle")
 #
@@ -48,14 +51,13 @@ var _pan_mod: int = 0
 var _pan_enabled := true
 var _rotate_sens := 0.2 # degrees of view rotation per pixel of drag
 
-# Orbit cursor-lock (Phase 11): while a rotate-drag is held, the OS cursor is
-# warped back to the screen centre whenever it drifts past `_orbit_recenter_px`
-# from the centre. Long orbits then never run out of mouse travel — the cursor
-# is temporarily "locked" to the middle and keeps orbiting infinitely.
-var _orbit_warp := true
-var _orbit_recenter_px := 240.0
-var _warp_echo := false # swallow the synthetic motion our own warp generates
-var _warp_echo_rel := Vector2.ZERO
+# Orbit cursor lock: while a rotate-drag is held, lock the cursor with
+# Input.MOUSE_MODE_CAPTURED so relative motion is unbounded and never hits the
+# screen edge or generates a synthetic warp-back jump. Restores the cursor and
+# its saved viewport position on release or focus loss.
+var _orbit_lock_cursor := true
+var _cursor_locked := false
+var _saved_mouse_pos := Vector2.ZERO
 var _pitch_min_deg := -85.0
 var _pitch_max_deg := 25.0
 
@@ -69,6 +71,16 @@ func _ready() -> void:
 	_apply_settings()
 
 
+func _exit_tree() -> void:
+	_unlock_cursor()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		if _drag_active:
+			_end_drag()
+
+
 func _apply_settings() -> void:
 	move_speed = Settings.getf("camera.move_speed", move_speed)
 	rotation_speed = Settings.getf("camera.rotation_speed", rotation_speed)
@@ -78,26 +90,51 @@ func _apply_settings() -> void:
 	_wheel_mode_vertical = str(Settings.gets("camera.wheel_mode", "vertical")) != "dolly_zoom"
 	_wheel_step = maxf(absf(Settings.getf("camera.wheel_step", 6.0)), 0.1)
 	_drag_smoothing = maxf(Settings.getf("camera.drag_smoothing", 12.0), 1.0)
-	_rotate_enabled = bool(Settings.getf("camera.rotate_enabled", 1.0) != 0.0)
-	_pan_enabled = bool(Settings.getf("camera.pan_enabled", 1.0) != 0.0)
+	_rotate_enabled = Settings.getb("camera.rotate_enabled", true)
+	_pan_enabled = Settings.getb("camera.pan_enabled", true)
 	_rotate_sens = absf(Settings.getf("camera.drag_rotate_sensitivity", 0.2))
 	_pitch_min_deg = Settings.getf("camera.pitch_min_deg", -85.0)
 	_pitch_max_deg = Settings.getf("camera.pitch_max_deg", 25.0)
-	var rb: Dictionary = Settings.parse_button(
-			str(Settings.gets("camera.rotate_button", "middle")))
-	_rotate_button_index = int(rb.get("button", MOUSE_BUTTON_MIDDLE))
-	_rotate_mod = int(rb.get("mask", 0))
-	var pb: Dictionary = Settings.parse_button(
-			str(Settings.gets("camera.pan_button", "none")))
-	_pan_button_index = int(pb.get("button", MOUSE_BUTTON_NONE))
-	_pan_mod = int(pb.get("mask", 0))
-	_orbit_warp = bool(Settings.getf("camera.orbit_warp_enabled", true))
-	_orbit_recenter_px = maxf(Settings.getf("camera.orbit_recenter_px", 240.0), 32.0)
+	var rb = Settings.parse_button(str(Settings.gets("camera.rotate_button", "middle")))
+	if rb is Dictionary:
+		_rotate_button_index = int(rb.get("button", MOUSE_BUTTON_MIDDLE))
+		_rotate_mod = int(rb.get("mask", 0))
+	else:
+		_rotate_button_index = MOUSE_BUTTON_MIDDLE
+		_rotate_mod = 0
+	var pb = Settings.parse_button(str(Settings.gets("camera.pan_button", "none")))
+	if pb is Dictionary:
+		_pan_button_index = int(pb.get("button", MOUSE_BUTTON_NONE))
+		_pan_mod = int(pb.get("mask", 0))
+	else:
+		_pan_button_index = MOUSE_BUTTON_NONE
+		_pan_mod = 0
+	# Accept both the legacy key `orbit_warp_enabled` and `orbit_lock_cursor`.
+	if Settings.has_key("camera.orbit_lock_cursor"):
+		_orbit_lock_cursor = Settings.getb("camera.orbit_lock_cursor", true)
+	else:
+		_orbit_lock_cursor = Settings.getb("camera.orbit_warp_enabled", true)
 
 
 # ---------------------------------------------------------------------------
 # Input
 # ---------------------------------------------------------------------------
+
+# Handle active drag release & motion in _input() so releasing the button over
+# a UI Control still ends the drag and unlocks the cursor cleanly.
+func _input(event: InputEvent) -> void:
+	if not _drag_active:
+		return
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if not mb.pressed:
+			if mb.button_index == _rotate_button_index and _drag_mode == "rotate":
+				_end_drag()
+			elif mb.button_index == _pan_button_index and _drag_mode == "pan":
+				_end_drag()
+	elif event is InputEventMouseMotion:
+		_feed_drag_motion(event as InputEventMouseMotion)
+
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
@@ -114,38 +151,51 @@ func _unhandled_input(event: InputEvent) -> void:
 					_begin_drag("rotate")
 				elif _pan_enabled and _button_matches(mb, _pan_button_index, _pan_mod):
 					_begin_drag("pan")
-		else:
-			if mb.button_index == _rotate_button_index \
-					and _drag_active and _drag_mode == "rotate":
-				_end_drag()
-			elif mb.button_index == _pan_button_index \
-					and _drag_active and _drag_mode == "pan":
-				_end_drag()
-	elif event is InputEventMouseMotion and _drag_active:
-		_feed_drag_motion(event)
 
 
-# Feed one motion's relative travel into the drag accumulator, ignoring the
-# single synthetic echo produced when we warp the cursor back to centre.
 func _feed_drag_motion(event: InputEventMouseMotion) -> void:
-	if _warp_echo and event.relative.length_squared() > 0.0 \
-			and (event.relative - _warp_echo_rel).length() < 8.0:
-		_warp_echo = false # our own warp's jump, not player motion
-		return
 	# Accumulate screen-space travel; applied smoothly in _process().
 	_drag_target += event.relative
+
+
+func _is_headless() -> bool:
+	var dn := DisplayServer.get_name().to_lower()
+	return dn.contains("headless") or dn == ""
 
 
 func _begin_drag(mode: String) -> void:
 	_drag_active = true
 	_drag_mode = mode
 	_drag_target = Vector2.ZERO
+	if mode == "rotate" and _orbit_lock_cursor and not _is_headless():
+		var vp := get_viewport()
+		if vp != null:
+			_saved_mouse_pos = vp.get_mouse_position()
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		_cursor_locked = true
 
 
 func _end_drag() -> void:
 	_drag_active = false
 	_drag_mode = ""
 	_drag_target = Vector2.ZERO
+	_unlock_cursor()
+
+
+func _unlock_cursor() -> void:
+	if not _cursor_locked:
+		return
+	_cursor_locked = false
+	if not _is_headless():
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		var vp := get_viewport()
+		if vp != null:
+			var sz := vp.get_visible_rect().size
+			if sz.x > 0.0 and sz.y > 0.0:
+				var clamped := Vector2(
+						clampf(_saved_mouse_pos.x, 0.0, sz.x - 1.0),
+						clampf(_saved_mouse_pos.y, 0.0, sz.y - 1.0))
+				Input.warp_mouse(clamped)
 
 
 static func _button_matches(mb: InputEventMouseButton, button_index: int, mod_mask: int) -> bool:
@@ -201,7 +251,6 @@ func _process(delta: float) -> void:
 	if direction.y != 0.0:
 		global_position.y += direction.y * move_speed * delta
 
-	_apply_orbit_warp()
 	_apply_drag(delta)
 	_apply_wheel(delta)
 
@@ -223,26 +272,6 @@ func _process(delta: float) -> void:
 
 	var rotation_step := deg_to_rad(rotation_speed) * delta
 	_rotate_by(rotation_amounts.x * rotation_step, rotation_amounts.y * rotation_step)
-
-
-# Temporarily lock the cursor to screen centre during a rotate-drag: whenever
-# it drifts past the recenter radius, warp it straight back so the orbit keeps
-# accumulating motion no matter how far the user sweeps.
-func _apply_orbit_warp() -> void:
-	if not _drag_active or _drag_mode != "rotate" or not _orbit_warp:
-		return
-	var vp := get_viewport()
-	if vp == null:
-		return
-	var size := vp.get_visible_rect().size
-	if size.x < 32.0 or size.y < 32.0:
-		return # headless / tiny viewports: nothing to warp
-	var center := size * 0.5
-	var cursor := DisplayServer.mouse_get_position()
-	if Vector2(cursor).distance_to(center) > _orbit_recenter_px:
-		_warp_echo = true
-		_warp_echo_rel = center - Vector2(cursor)
-		DisplayServer.warp_mouse(Vector2i(roundi(center.x), roundi(center.y)))
 
 
 func _apply_drag(delta: float) -> void:
@@ -281,10 +310,9 @@ func _apply_wheel(delta: float) -> void:
 	if _wheel_mode_vertical:
 		global_position.y += move
 	else:
-		# Dolly along the view direction (the old zoom behaviour), scaled by the
-		# camera's own zoom speed so both modes feel comparable.
-		global_position += (-global_basis.z) * move * clampf(
-				zoom_speed / maxf(zoom_speed, 0.1), 0.25, 4.0)
+		# Dolly along the view direction (the old zoom behaviour), scaled by
+		# camera.zoom_speed relative to the 30 m/s baseline.
+		global_position += (-global_basis.z) * move * clampf(zoom_speed / 30.0, 0.25, 4.0)
 
 
 # Drag-pan: convert accumulated screen pixels into ground-plane travel.

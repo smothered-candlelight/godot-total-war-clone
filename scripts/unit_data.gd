@@ -136,7 +136,7 @@ static func _apply_overlay(type_id: String, overlay) -> void:
 
 # Multiplier applied when `attacker_type` attacks `defender_type`.
 static func damage_multiplier(attacker_type: String, defender_type: String) -> float:
-	var data: Dictionary = TYPES[attacker_type]
+	var data: Dictionary = get_data(attacker_type)
 	var bonus: Dictionary = data.get("bonus", {})
 	return float(bonus.get(defender_type, 1.0))
 

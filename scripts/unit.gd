@@ -22,6 +22,9 @@ const MORALE_ROUT := 25.0 # below this the unit routes (flees)
 const MORALE_RESUME := 55.0 # a routed unit must recover to this to rally
 const LABEL_UPDATE_INTERVAL := 0.25
 const CHASE_RANGE_FACTOR := 1.5 # ranged units chase up to this x range
+# Immediate self-defense threat radius while advancing toward a soft-goal
+# designated attack target (Phase 14).
+const IMMEDIATE_THREAT_MIN := 4.5
 
 # --- MD-style neighbor-list reuse -----------------------------------------
 # Instead of re-scanning the whole battlefield every frame (O(n^2) per tick),
@@ -38,7 +41,7 @@ const TARGET_STAGGER := 0.35
 const TARGET_KEEP_MARGIN := 1.5
 
 var type_id: String = "sword"
-var team: int = 0 # 0 = player (blue-ish), 1 = enemy (red-ish)
+var team: int = 0 # 0 = player (blue-ish), 1 = enemy (red-ish), 2 = building
 var hp: float = 100.0
 var max_hp: float = 100.0
 var dead: bool = false
@@ -48,7 +51,21 @@ var sim_index: int = -1
 
 var target_pos: Vector3 = Vector3.ZERO
 var has_move_order: bool = false
-var attack_target = null # Unit; focused-fire order from the player
+var _attack_target = null # backing field for `attack_target`
+# Designated target squad (Phase 14): when attacking a unit that belongs to a
+# squad, automatically switch `attack_target` to another living member of the
+# same squad upon its death, clearing only when the entire squad is destroyed.
+var attack_target_squad: int = -1
+# Setting `attack_target = null` externally cancels the squad target too, while
+# internal death detection in `_refresh_attack_target()` reads `_attack_target`
+# directly so it can auto-switch to the next surviving squad member.
+var attack_target:
+	get:
+		return _attack_target
+	set(v):
+		_attack_target = v
+		if v == null:
+			attack_target_squad = -1
 var selected: bool = false
 
 # Ammunition for ranged types: -1 means unlimited. Out of arrows the unit holds
@@ -235,11 +252,16 @@ func command_move(p_target: Vector3, p_offset: Vector3) -> void:
 	target_pos = p_target + p_offset
 	has_move_order = true
 	attack_target = null
+	attack_target_squad = -1
 	order_ranged = false
 
 
 func command_attack(target, p_ranged: bool = false) -> void:
 	attack_target = target
+	attack_target_squad = -1
+	if target != null and is_instance_valid(target) and not target.dead \
+			and int(target.squad_id) >= 0:
+		attack_target_squad = int(target.squad_id)
 	has_move_order = false
 	# Only ranged types can hold a fire-at-range order; melee units always charge.
 	order_ranged = p_ranged and bool(UnitData.get_data(type_id)["ranged"])
@@ -251,6 +273,7 @@ func command_halt() -> void:
 	has_move_order = false
 	target_pos = global_position
 	attack_target = null
+	attack_target_squad = -1
 	order_ranged = false
 
 
@@ -282,23 +305,86 @@ func chase_range() -> float:
 	return atk_range * CHASE_RANGE_FACTOR if bool(data["ranged"]) else atk_range + 2.0
 
 
+# Distance within which an intervening enemy counts as an immediate threat
+# that should be engaged before continuing toward a distant designated target.
+func immediate_threat_range() -> float:
+	var data: Dictionary = UnitData.get_data(type_id)
+	if bool(data["ranged"]):
+		return IMMEDIATE_THREAT_MIN
+	return maxf(float(data["atk_range"]) + 1.5, IMMEDIATE_THREAT_MIN)
+
+
+# Maintain the designated attack target: if the target died and belonged to a
+# squad (`attack_target_squad >= 0`), automatically retarget to the nearest
+# living member of that squad so the order persists until the squad is wiped.
+func _refresh_attack_target():
+	if _attack_target != null:
+		if is_instance_valid(_attack_target) and not _attack_target.dead:
+			return _attack_target
+		_attack_target = null
+	if attack_target_squad >= 0:
+		var next_t = _find_squad_target(attack_target_squad)
+		if next_t != null:
+			_attack_target = next_t
+			return _attack_target
+		attack_target_squad = -1
+	return null
+
+
+func _find_squad_target(sid: int):
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("nearest_squad_member"):
+		return _mgr.nearest_squad_member(sid, global_position, team)
+	# Standalone fallback (no manager).
+	var best = null
+	var best_d := INF
+	for u in get_tree().get_nodes_in_group("units"):
+		var other := u as Unit
+		if other == null or not is_instance_valid(other) or other.dead \
+				or other.team == team or other.is_building:
+			continue
+		if int(other.squad_id) != sid:
+			continue
+		var d := global_position.distance_to(other.global_position)
+		if d < best_d:
+			best_d = d
+			best = other
+	return best
+
+
+func _nearest_immediate_threat(max_range: float):
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("scan_nearest_for"):
+		return _mgr.scan_nearest_for(self, max_range)
+	return _nearest_enemy(max_range)
+
+
 func _resolve_enemy(chase_range: float):
+	var designated = _refresh_attack_target()
+
 	# Snipe mode (Phase 9): without an explicit attack order the unit ignores
 	# everything — it holds its fire even with enemies inside weapon range and
 	# does not chase. The order itself still works via attack_target below.
-	if snipe_mode and attack_target == null:
+	if snipe_mode and designated == null:
 		return null
 
-	# A focused attack order overrides nearest-enemy targeting and lets the
-	# unit pursue its target anywhere on the field.
-	if attack_target != null:
-		if is_instance_valid(attack_target) and not attack_target.dead:
-			return attack_target
-		attack_target = null
+	# Soft-goal attack order (Phase 14): if the designated target is already in
+	# weapon range, fight it directly. While still moving toward a distant
+	# designated target, defend against any immediate threat blocking the way
+	# first without discarding `attack_target` / `attack_target_squad`.
+	if designated != null:
+		var data: Dictionary = UnitData.get_data(type_id)
+		var atk_range := float(data["atk_range"])
+		if global_position.distance_to(designated.global_position) <= atk_range + 0.5:
+			return designated
+		if not (snipe_mode and bool(data["ranged"])):
+			var threat = _nearest_immediate_threat(immediate_threat_range())
+			if threat != null and threat != designated:
+				return threat
+		return designated
 
 	# Fast path: cached enemy still close enough to be worth keeping.
 	if cached_enemy != null and is_instance_valid(cached_enemy) \
 			and not cached_enemy.dead and cached_enemy.team != team \
+			and not cached_enemy.is_building \
 			and _tgt_timer > 0.0 \
 			and global_position.distance_to(cached_enemy.global_position) <= chase_range + TARGET_KEEP_MARGIN:
 		return cached_enemy
@@ -349,6 +435,7 @@ func _process(delta: float) -> void:
 
 	var data: Dictionary = UnitData.get_data(type_id)
 	var atk_range := float(data["atk_range"])
+	var is_ranged := bool(data["ranged"])
 	var chase := chase_range()
 
 	_clock += sim_delta
@@ -379,8 +466,8 @@ func _process(delta: float) -> void:
 		if enemy.is_building:
 			mult *= maxf(float(data.get("building_damage", 1.0)), 0.0)
 		# Charge bonus: a melee blow lands harder when the unit was still on the
-		# move moments before contact ( cavalry raid, pursuit, downhill run).
-		if not bool(data["ranged"]) and _clock - _last_move_at <= CHARGE_WINDOW:
+		# move moments before contact (cavalry raid, pursuit, downhill run).
+		if not is_ranged and _clock - _last_move_at <= CHARGE_WINDOW:
 			mult *= maxf(float(data.get("charge_bonus", 1.0)), 1.0)
 		# Morale scales how hard the unit actually hits: broken units flail at
 		# ~half strength, fresh elites swing at full strength.
@@ -388,25 +475,26 @@ func _process(delta: float) -> void:
 			mult *= float(buffs["atk_mult"].get("mult", 1.0))
 		var morale_factor := 0.55 + 0.45 * clampf(morale, 0.0, 100.0) / 100.0
 		var raw := float(data["atk"]) * mult * variance * morale_factor
-		if bool(data["ranged"]) or enemy.is_building:
-			enemy.take_damage(raw)
-		else:
-			enemy.resolve_hit(raw, type_id, true)
+		# Both melee and ranged hits go through resolve_hit() so armor,
+		# armor_piercing (e.g. Javelins), and dodge work uniformly; melee-only
+		# parry/block are gated by the `melee` flag inside resolve_hit().
+		enemy.resolve_hit(raw, type_id, not is_ranged)
 	if enemy != null and in_weapon_range and not has_move_order and not routed:
 		_face_towards(enemy.global_position)
 
-	# --- Anti-stacking (Phase 11) ----------------------------------------
-	# Separation normally steers MOVING units around each other, but stationary
-	# blobs (fighting at a chokepoint, parked after an order) could pile into the
-	# exact same spot. Idle units therefore also get a direct positional push so
-	# they can never overlap.
-	# Always on (Phase 13): units fighting a target or holding an order still
-	# get pushed apart, so blobs never overlap even while engaged.
+	# --- Anti-stacking & cross-army separation --------------------------
+	# Query the spatial grid ONCE per frame and reuse the impulse for both
+	# positional de-overlapping and movement steering (halves grid lookups).
+	var sep_imp := Vector3.ZERO
 	if not is_building:
-		var push := _separation_impulse() * separation_push_speed() * sim_delta
+		sep_imp = _separation_impulse()
+		var push := sep_imp * separation_push_speed() * sim_delta
 		if push.length_squared() > 0.0001:
 			global_position.x = clampf(global_position.x + push.x, -_bound(), _bound())
 			global_position.z = clampf(global_position.z + push.z, -_bound(), _bound())
+			var gw := get_node_or_null("/root/GameWorld")
+			if gw != null and gw.has_method("height_at"):
+				global_position.y = float(gw.height_at(global_position.x, global_position.z))
 
 	# --- Movement -------------------------------------------------------
 	if is_building:
@@ -418,25 +506,32 @@ func _process(delta: float) -> void:
 		away.y = 0.0
 		if away.length_squared() > 0.01:
 			_move_towards(global_position + away.normalized() * 24.0,
-					move_speed * 1.1, sim_delta)
+					move_speed * 1.1, sim_delta, sep_imp)
 	elif has_move_order and global_position.distance_to(target_pos) > 0.4:
-		_move_towards(target_pos, move_speed, sim_delta)
+		_move_towards(target_pos, move_speed, sim_delta, sep_imp)
+	elif enemy != null and attack_target != null and enemy != attack_target and not routed:
+		# Defending against an immediate threat en route to our soft-goal
+		# designated target: melee units engage the threat until it's dealt
+		# with (then resume marching toward `attack_target`); ranged units hold
+		# and shoot the immediate threat in self-defense.
+		if not is_ranged and not in_weapon_range:
+			_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
-		# Pursue a focused attack order. A fire-at-range order halts the unit once
-		# it is inside its own weapon range, so archers volley instead of charging.
-		var stand_off := atk_range * 0.95 if order_ranged else 0.0
-		if not order_ranged \
-				or global_position.distance_to(attack_target.global_position) > stand_off:
-			_move_towards(attack_target.global_position, move_speed, sim_delta)
-	elif enemy != null and not in_weapon_range and not bool(data["ranged"]) \
-			and not routed:
+		# Pursue a designated attack target. A fire-at-range order halts once
+		# inside weapon range; melee/charge halts at physical contact distance
+		# so opposing armies collide cleanly instead of tunneling through.
+		var stand_off := atk_range * 0.95 if order_ranged \
+				else (sep_radius + float(attack_target.sep_radius) - 0.25)
+		if global_position.distance_to(attack_target.global_position) > stand_off:
+			_move_towards(attack_target.global_position, move_speed, sim_delta, sep_imp)
+	elif enemy != null and not in_weapon_range and not is_ranged and not routed:
 		# Chase a melee-band enemy that is out of weapon range.
-		_move_towards(enemy.global_position, move_speed, sim_delta)
+		_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp)
 	elif team == 1 and not has_move_order and not routed:
 		# Simple enemy AI: advance toward the nearest player unit.
 		var prey = _resolve_enemy(200.0)
 		if prey:
-			_move_towards(prey.global_position, move_speed * 0.6, sim_delta)
+			_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:
@@ -448,10 +543,7 @@ func _face_towards(p: Vector3) -> void:
 	var dir := p - global_position
 	dir.y = 0.0
 	if dir.length_squared() > 0.01:
-		var target := global_position + dir
-		if target.is_zero_approx():
-			target = global_position + dir.normalized()
-		global_basis = global_basis.looking_at(target, Vector3.UP)
+		global_basis = Basis.looking_at(dir.normalized(), Vector3.UP)
 
 
 func _bound() -> float:
@@ -460,10 +552,12 @@ func _bound() -> float:
 		return float(gw.map_half) - 4.0
 	return 76.0
 
+
 func separation_push_speed() -> float:
 	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("get_separation_push"):
 		return float(_mgr.get_separation_push())
 	return 2.5
+
 
 func move_speed_now() -> float:
 	var data: Dictionary = UnitData.get_data(type_id)
@@ -472,18 +566,34 @@ func move_speed_now() -> float:
 		s *= float(buffs["speed_mult"].get("mult", 1.0))
 	return maxf(s, 0.1)
 
-func _move_towards(p: Vector3, speed: float, delta: float) -> void:
-	var dir := p - global_position
-	dir.y = 0.0
-	dir = dir.normalized()
+
+func _move_towards(p: Vector3, speed: float, delta: float,
+		cached_sep: Variant = null) -> void:
+	var desired := p - global_position
+	desired.y = 0.0
+	if desired.length_squared() < 0.0001:
+		return
+	desired = desired.normalized()
 	_last_move_at = _clock
 
-	# Separation: push away from other units crowding this one. With the
-	# manager's linked-cell grid this is a local O(k) query instead of an
-	# O(n) scan over every unit on the field (MD cutoff-radius logic).
-	dir += _separation_impulse()
+	# Separation: push away from other units (all armies + buildings) crowding
+	# this one. Uses the per-frame cached impulse when provided by _process().
+	var sep: Vector3 = cached_sep if cached_sep is Vector3 else _separation_impulse()
+	var steer := desired + sep
 
-	dir = dir.normalized()
+	# Right-hand slip heuristic (Phase 14): when a collision push opposes our
+	# desired heading (e.g. two units moving head-on in opposite directions, or
+	# walking straight into a building), nudge each unit to its own RIGHT
+	# (`desired.cross(UP) == Vector3(-desired.z, 0, desired.x)`) so they slip
+	# past each other cleanly instead of deadlocking nose-to-nose.
+	var opp := -sep.dot(desired)
+	if opp > 0.05:
+		var right := Vector3(-desired.z, 0.0, desired.x)
+		steer += right * maxf(opp * 1.4, 0.85)
+	if steer.length_squared() < 0.0001:
+		steer = Vector3(-desired.z, 0.0, desired.x)
+	var dir := steer.normalized()
+
 	# Terrain matters: roads speed units up, forests/rivers slow them down.
 	# Node lookup (not the autoload identifier) so headless -s test runs work too.
 	var gw := get_node_or_null("/root/GameWorld")
@@ -502,7 +612,7 @@ func _move_towards(p: Vector3, speed: float, delta: float) -> void:
 func _separation_impulse() -> Vector3:
 	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("grid_separation_impulse"):
 		return _mgr.grid_separation_impulse(self)
-	# Standalone fallback: brute-force over the "units" group.
+	# Standalone fallback: brute-force over the "units" group (all armies).
 	var imp := Vector3.ZERO
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
@@ -511,16 +621,19 @@ func _separation_impulse() -> Vector3:
 		imp += separation_push_from(other)
 	return imp
 
+
 # Query radius for spatial-grid neighbours: big footprints (cavalry, buildings)
 # need a wider search than the legacy fixed constant.
 func sep_query_radius() -> float:
 	return maxf(SEPARATION_RADIUS, sep_radius) * 2.0 + 1.0
 
+
 # Box-overlap separation between two units using their per-type footprints
 # (Phase 13). Each unit contributes an axis-aligned rectangle of half-width
 # sep_ext.x and half-depth sep_ext.y; when the rectangles overlap the pair is
-# pushed apart along whichever axis penetrates least. Rotation is ignored —
-# footprints stay world-aligned, which keeps the maths cheap and stable.
+# pushed apart along whichever axis penetrates least. Applies across ALL armies
+# and buildings. Rotation is ignored — footprints stay world-aligned, which
+# keeps the maths cheap and stable.
 func separation_push_from(other) -> Vector3:
 	var off: Vector3 = global_position - other.global_position
 	off.y = 0.0
@@ -534,46 +647,47 @@ func separation_push_from(other) -> Vector3:
 	if ox <= oz:
 		var sx := signf(off.x)
 		if absf(off.x) < 0.001:
-			sx = 1.0 # perfectly stacked on this axis: pick a side deterministically
+			sx = 1.0 if get_instance_id() > other.get_instance_id() else -1.0
 		return Vector3(sx, 0.0, 0.0) * ox
 	var sz := signf(off.z)
 	if absf(off.z) < 0.001:
-		sz = 1.0
+		sz = 1.0 if get_instance_id() > other.get_instance_id() else -1.0
 	return Vector3(0.0, 0.0, sz) * oz
 
 
 # --- Defensive attributes (Phase 12) -------------------------------------
-# resolve_hit applies the full defender-side pipeline that a plain
-# take_damage() call cannot: dodge (avoid entirely), parry/block (melee only,
-# chance to halve or soften the blow), armor (flat damage reduction, reduced
-# by the attacker's armor_piercing) and morale erosion from the wounds taken.
-# `attacker_type` names the struck-from type so its armor_piercing is read;
-# it may be "" (building shots, tests) which pierces nothing.
+# resolve_hit applies the full defender-side pipeline: dodge (avoid entirely),
+# parry/block (melee only, independent roll from dodge), armor (flat damage
+# reduction, reduced by the attacker's armor_piercing) and morale erosion from
+# the wounds taken. `attacker_type` names the struck-from type so its
+# armor_piercing is read; "" pierces nothing.
 func resolve_hit(raw: float, attacker_type: String, melee: bool) -> void:
 	if dead:
 		return
 	var d: Dictionary = UnitData.get_data(type_id)
-	var roll := randf()
-	if not is_building and roll < clampf(float(d.get("dodge", 0.0)), 0.0, 0.9):
+	if not is_building and randf() < clampf(float(d.get("dodge", 0.0)), 0.0, 0.9):
 		return # dodged: no damage, no morale loss
 	if melee and not is_building:
 		var parry := clampf(float(d.get("parry", 0.0)), 0.0, 0.9)
 		var block := clampf(float(d.get("block", 0.0)), 0.0, 0.9)
-		if roll < parry:
+		var def_roll := randf()
+		if def_roll < parry:
 			raw *= 0.5 # a good parry turns the blow aside
-		elif roll < parry + block:
+		elif def_roll < parry + block:
 			raw *= 1.0 - clampf(float(d.get("block_reduction", 0.4)), 0.0, 1.0)
 	var pierce := clampf(
-			float(UnitData.get_data(attacker_type if attacker_type != "" else type_id)
-					.get("armor_piercing", 0.0)) if attacker_type != "" else 0.0, 0.0, 1.0)
+			float(UnitData.get_data(attacker_type).get("armor_piercing", 0.0))
+			if attacker_type != "" else 0.0, 0.0, 1.0)
 	var armor := effective_armor() * (1.0 - pierce)
 	take_damage(raw * (1.0 - clampf(armor, 0.0, 0.9)))
+
 
 func effective_armor() -> float:
 	var a := float(UnitData.get_data(type_id).get("armor", 0.0))
 	if buffs.has("armor_add"):
 		a += float(buffs["armor_add"].get("add", 0.0))
 	return clampf(a, 0.0, 0.9)
+
 
 func _update_routed(enemy, sim_delta: float) -> void:
 	if is_building:
@@ -587,6 +701,7 @@ func _update_routed(enemy, sim_delta: float) -> void:
 		if routed and morale >= MORALE_RESUME:
 			routed = false
 
+
 func take_damage(amount: float) -> void:
 	if dead:
 		return
@@ -599,20 +714,24 @@ func take_damage(amount: float) -> void:
 	if hp <= 0.0:
 		_die()
 
+
 # --- Abilities (Phase 12) ---------------------------------------------------
 func abilities() -> Array:
 	var data: Dictionary = UnitData.get_data(type_id)
 	var ab = data.get("abilities", [])
 	return ab if ab is Array else []
 
+
 func can_use_ability(ab: Dictionary) -> bool:
 	if dead or routed:
 		return false
 	return _clock >= float(ability_cd.get(str(ab.get("id", "")), 0.0))
 
+
 func ability_cooldown_left(ab: Dictionary) -> float:
 	var t := float(ability_cd.get(str(ab.get("id", "")), 0.0))
 	return maxf(t - _clock, 0.0)
+
 
 func use_ability(ab: Dictionary) -> bool:
 	if not can_use_ability(ab):
@@ -636,6 +755,7 @@ func use_ability(ab: Dictionary) -> bool:
 			buffs["armor_add"] = {"add": float(eff["armor_add"]), "until": _clock + dur}
 	return true
 
+
 func _buff_clock_reset() -> void:
 	for k in buffs.keys():
 		if float(buffs[k].get("until", 0.0)) <= _clock:
@@ -646,6 +766,11 @@ func _die() -> void:
 	dead = true
 	set_selected(false)
 	has_move_order = false
+	attack_target = null
+	attack_target_squad = -1
+	order_ranged = false
+	if _label != null:
+		_label.visible = false
 	var tween := create_tween()
 	tween.tween_property(_blob, "scale", Vector3(0.1, 0.1, 0.1), 0.4)
 	tween.tween_callback(queue_free)

@@ -7,13 +7,16 @@ extends Control
 # Headless self-tests set TW_SELFTEST=1; the menu then auto-starts the battle
 # immediately so the existing test harness keeps working unchanged.
 
+const Loc := preload("res://scripts/loc.gd")
+
 const TEAMS := [0, 1]
-const TEAM_LABELS := ["Player army (blue)", "Enemy army (red)"]
+const TEAM_LABEL_KEYS := ["menu_team_player", "menu_team_enemy"]
 
 var _map_option: OptionButton
 var _comp_boxes := {} # team -> {type_id -> CheckBox}
 var _comp_counts := {} # team -> {type_id -> SpinBox}
 var _all_types := []
+
 
 func _ready() -> void:
 	_build_ui()
@@ -27,10 +30,12 @@ func _ready() -> void:
 		# battle immediately with default compositions (or TW_MAP terrain).
 		call_deferred("_start_battle")
 
+
 func _build_ui() -> void:
 	# Load the unit database overlays FIRST so the composition list matches
 	# what the battle will actually spawn (data/units.json + mods/units.json).
 	UnitData.ensure_overlays()
+	Settings.ensure_loaded()
 	var bg := ColorRect.new()
 	bg.color = Color(0.05, 0.07, 0.11)
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -49,7 +54,7 @@ func _build_ui() -> void:
 	margin.add_child(root)
 
 	var title := Label.new()
-	title.text = "TOTAL WAR — BATTLE SETUP"
+	title.text = Loc.t("menu_title")
 	title.add_theme_font_size_override("font_size", 30)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	root.add_child(title)
@@ -59,7 +64,7 @@ func _build_ui() -> void:
 	map_h.add_theme_constant_override("separation", 8)
 	root.add_child(map_h)
 	var map_lbl := Label.new()
-	map_lbl.text = "Battlefield:"
+	map_lbl.text = Loc.t("menu_battlefield")
 	map_lbl.add_theme_font_size_override("font_size", 15)
 	map_h.add_child(map_lbl)
 	_map_option = OptionButton.new()
@@ -76,12 +81,11 @@ func _build_ui() -> void:
 	for type_id in UnitData.TYPES.keys():
 		if type_id != "building":
 			_all_types.append(str(type_id))
-	Settings.ensure_loaded()
 	var default_count := maxi(int(Settings.geti("battle.units_per_column", 3)), 1)
 
 	for team in TEAMS:
 		var header := Label.new()
-		header.text = TEAM_LABELS[team]
+		header.text = Loc.t(TEAM_LABEL_KEYS[team])
 		header.add_theme_font_size_override("font_size", 17)
 		root.add_child(header)
 		var grid := GridContainer.new()
@@ -114,7 +118,7 @@ func _build_ui() -> void:
 
 	var start_btn := Button.new()
 	start_btn.name = "StartButton"
-	start_btn.text = "⚔  START BATTLE"
+	start_btn.text = Loc.t("menu_start_battle")
 	start_btn.add_theme_font_size_override("font_size", 20)
 	start_btn.custom_minimum_size = Vector2(260, 48)
 	start_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -123,6 +127,7 @@ func _build_ui() -> void:
 
 	_on_map_selected(0)
 
+
 func _on_map_selected(_idx: int) -> void:
 	if _map_option == null or _map_option.item_count == 0:
 		return
@@ -130,6 +135,7 @@ func _on_map_selected(_idx: int) -> void:
 	if OS.get_environment("TW_MAP") != "":
 		return
 	GameSetup.map_path = str(_map_option.get_item_metadata(_map_option.selected))
+
 
 func _save_menu_shot() -> void:
 	for i in 10:
@@ -144,6 +150,7 @@ func _save_menu_shot() -> void:
 		var path := dir + "/menu.png"
 		img.save_png(path)
 		print("[MainMenu] screenshot saved: ", path)
+
 
 func _start_battle() -> void:
 	for team in TEAMS:

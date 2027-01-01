@@ -98,12 +98,13 @@ func _process(_delta: float) -> bool:
 				results["parallel_wait_frames"] = wait_frames
 				var diffs := 0
 				for u in units:
-					var got: int = mgr._par_out[u.sim_index] if u.sim_index < mgr._par_out.size() else -255
+					var slot: int = mgr._par_slot_of.get(u.sim_index, -1)
+					var got: int = mgr._par_out[slot] if (slot >= 0 and slot < mgr._par_out.size()) else -255
 					var exp: int = results["expected"][u.sim_index]
 					if got != exp:
 						diffs += 1
 						if diffs <= 8:
-							var eg = mgr._all_units[exp] if (exp >= 0 and exp < mgr._all_units.size()) else null
+							var eg = mgr.unit_by_sim_index(exp)
 							var dist := -1.0
 							if eg != null and not eg.dead:
 								dist = u.global_position.distance_to(eg.global_position)

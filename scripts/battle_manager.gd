@@ -29,11 +29,14 @@ var spawn_types: Array = ["archer", "sword", "spear", "pike", "cavalry"]
 # 1-9 recalls a group, Ctrl+1-9 assigns/ungroups the current selection.
 var unit_groups := {}
 
-# Squads (Phase 9): squad number -> Array of Unit. Unlike groups, a unit
-# belongs to AT MOST ONE squad, and a squad is commanded as a single unit on
-# the map (clicking any member selects all members) and shown as one summary
-# row in the pane. Membership is managed from popup menus (right-click a row).
+# Squads (Phase 9, expanded Phase 14): squad number -> Array of Unit. Unlike
+# groups, a unit belongs to AT MOST ONE squad; squads are commanded as a single
+# unit on the map (clicking any member selects all members) and shown as one
+# summary row in the player's pane. `squad_teams` records which team (0 = player,
+# 1 = enemy) owns each squad so enemy armies can use squads for persistent
+# squad-level attack targeting without leaking into the player HUD.
 var squads := {}
+var squad_teams := {} # sid -> int team
 var _squad_counter := 0
 
 # --- Simulation performance (MD-inspired) ---------------------------------
@@ -43,7 +46,9 @@ var _squad_counter := 0
 # between rebuilds, so cached queries stay valid in between.
 var grid_rebuild_interval := 0.15 # seconds of real time
 var sim_grid = null # SimGrid instance
-var _all_units: Array = [] # spawn-ordered; sim_index is a stable id into it
+var _all_units: Array = [] # living/dying units; compacted as units free
+var _units_by_id := {} # stable sim_index -> Unit (immune to _all_units compaction)
+var _next_sim_index := 0
 var _grid_timer := 0.0
 
 # Parallel enemy-target scans on WorkerThreadPool for large battles.
@@ -75,6 +80,9 @@ var _drag_end := Vector2.ZERO
 var _drag_fill: Polygon2D
 var _drag_border: Line2D
 var _status_label: Label
+var _toast_label: Label # transient feedback (halt, squads, abilities)
+var _toast_timer := 0.0
+const TOAST_DURATION := 3.5
 var _help_panel: PanelContainer # control explanation overlay (F8 toggles it)
 var _help_btn: Button # persistent visible fallback for the F8 toggle
 
@@ -104,9 +112,11 @@ var _right_is_pan_button := false
 # click-vs-ctrl+click selection semantics.
 var _ctrl_held_at_press := false
 
-# Screenshot support: F12 captures manually; autoshots help remote testing.
+# Screenshot support: F12 captures manually; autoshots are opt-in via
+# TW_AUTOSHOT=1 or ui.autoshot_enabled so normal play avoids GPU readback stalls.
 const AUTOSHOT_INTERVAL := 5.0
 const MAX_AUTOSHOOTS := 12
+var _autoshot_enabled := false
 var _shot_dir := ""
 var _shot_timer := 0.0
 var _shot_count := 0
@@ -121,9 +131,8 @@ var _ability_bar: VBoxContainer # special-ability buttons for the selection
 var ranged_order_mode := "range" # battle-wide default order mode for new units
 var default_snipe := false # battle-wide default snipe mode for new units
 var _ui_layer: CanvasLayer # popup menus live here (screen-space coordinates)
-var _popup_menu = null # currently open membership popup (or null)
+var _popup_menu = null # currently open membership/formation popup (or null)
 var _popup_units: Array = [] # unit/squad-id entries backing the open popup
-var _popup_mode := "" # "" = membership popup; "formation" = formation menu
 var _popup_reposition := Rect2i() # where to (re-)open the membership popup
 # Full-screen squad manager (drag & drop rows, Phase 11). Opened by right-click
 # on a squad row; closed with Esc or its Close button.
@@ -134,6 +143,7 @@ var _squad_manager = null # SquadManager Control (or null)
 # shape on later plain move orders; an attack order makes it forget (so its
 # units can reposition freely to fight).
 var squad_shapes := {}
+var _pane_refresh_interval := 0.3
 var _pane_refresh := 0.3
 var click_pick_radius_px := 48.0
 var drag_click_threshold_px := 8.0
@@ -149,7 +159,6 @@ const PANE_TOGGLE_NAME := "RangedOrderToggle"
 const PANE_SNIPE_TOGGLE_NAME := "SnipeToggle"
 const PANE_ABILITY_NAME := "AbilityBar"
 # Popup-menu item ids that are not row indices.
-const SQUAD_MENU_DISBAND_ID := 900001
 const UNIT_MENU_NEW_SQUAD_ID := 900101
 const POPUP_CLOSE_ID := 900201
 
@@ -190,9 +199,6 @@ func _ready() -> void:
 		call_deferred("_run_dragtest")
 	if OS.get_environment("TW_MARKER_SHOT") != "":
 		call_deferred("_run_marker_shot")
-	if OS.get_environment("TW_SQDIAG") != "":
-		var d = load("res://tw_smdiag.gd").new()
-		add_child(d)
 	if OS.get_environment("TW_END_SHOT") != "":
 		# Dev hook: end the battle shortly after start so the summary overlay can
 		# be screenshotted without playing a whole battle first.
@@ -221,7 +227,10 @@ func _load_settings() -> void:
 	var rom := str(Settings.gets("battle.ranged_order_mode", "range")).to_lower()
 	ranged_order_mode = "melee" if rom == "melee" else "range"
 	default_snipe = Settings.getb("battle.default_snipe", default_snipe)
-	_pane_refresh = maxf(Settings.getf("ui.pane_refresh", _pane_refresh), 0.05)
+	_pane_refresh_interval = maxf(Settings.getf("ui.pane_refresh", _pane_refresh_interval), 0.05)
+	_pane_refresh = _pane_refresh_interval
+	_autoshot_enabled = Settings.getb("ui.autoshot_enabled", false) \
+			or OS.get_environment("TW_AUTOSHOT") != ""
 	battle_speed = clampf(battle_speed, speed_min, speed_max)
 	# If the configured pan gesture uses the right button, a right-drag pans
 	# instead of issuing an order (handled in _unhandled_input).
@@ -357,6 +366,16 @@ func _build_ui() -> void:
 	_status_label.text = ""
 	layer.add_child(_status_label)
 
+	# Transient status notifications (halt, squad changes, abilities, formations)
+	# live on their own label so _physics_process's army counter never wipes them.
+	_toast_label = Label.new()
+	_toast_label.name = "ToastLabel"
+	_toast_label.position = Vector2(16, 36)
+	_toast_label.add_theme_font_size_override("font_size", 14)
+	_toast_label.add_theme_color_override("font_color", Color(0.95, 0.9, 0.55))
+	_toast_label.text = ""
+	layer.add_child(_toast_label)
+
 	# Control explanation overlay (Phase 11): a dark background panel so the
 	# text stays readable over bright terrain, toggled with the F8 command.
 	# The text itself lives in data/strings.json and can be translated.
@@ -378,12 +397,12 @@ func _build_ui() -> void:
 	help.modulate = Color(1, 1, 1, 0.9)
 	help.text = Loc.t("help_text")
 	help_panel.add_child(help)
-	_help_panel.position = Vector2(16, 40)
+	_help_panel.position = Vector2(16, 60)
 	# Persistent toggle button: F8 is keyboard-only, so players on laptops or
 	# with no function-key row need an always-visible control for the same job.
 	var help_btn := Button.new()
 	help_btn.name = "HelpToggleButton"
-	help_btn.text = "\u2753 Controls (F8)"
+	help_btn.text = Loc.t("help_button_label")
 	help_btn.add_theme_font_size_override("font_size", 13)
 	help_btn.tooltip_text = Loc.t("help_button_tooltip")
 	help_btn.pressed.connect(_toggle_help)
@@ -447,11 +466,6 @@ func _build_ui() -> void:
 	_pane_panel.clip_contents = true
 	var pane_title := Label.new()
 	pane_title.name = PANE_TITLE_NAME
-	pane_title.text = "Units / Squads\nrow: click = only this unit\n" \
-			+ "Ctrl+click = add to selection\n" \
-			+ "Squad row: whole squad; RMB = manage\n" \
-			+ "Groups: 1-9 recall, Ctrl+1-9 assign\n" \
-			+ "Toggles below act on the selection"
 	pane_title.text = Loc.t("pane_title")
 	pane_title.add_theme_font_size_override("font_size", 11)
 	pane_title.add_theme_color_override("font_color", Color(0.7, 0.78, 0.9))
@@ -543,9 +557,9 @@ func _build_speed_bar(layer: CanvasLayer) -> void:
 	layer.add_child(_speed_bar)
 
 	_pause_btn = Button.new()
-	_pause_btn.text = "\u23f8 Pause"
+	_pause_btn.text = Loc.t("speed_pause")
 	_pause_btn.add_theme_font_size_override("font_size", 13)
-	_pause_btn.tooltip_text = "Pause/resume the battle simulation (Space)"
+	_pause_btn.tooltip_text = Loc.t("speed_pause_tooltip")
 	_pause_btn.pressed.connect(_toggle_pause)
 	_speed_bar.add_child(_pause_btn)
 
@@ -562,7 +576,7 @@ func _build_speed_bar(layer: CanvasLayer) -> void:
 	_speed_slider.step = 0.25
 	_speed_slider.value = battle_speed
 	_speed_slider.custom_minimum_size = Vector2(140, 0)
-	_speed_slider.tooltip_text = "Battle speed (fine control)"
+	_speed_slider.tooltip_text = Loc.t("speed_slider_tooltip")
 	_speed_slider.value_changed.connect(_on_speed_slider)
 	_speed_bar.add_child(_speed_slider)
 
@@ -610,13 +624,19 @@ func _toggle_help() -> void:
 		_help_panel.visible = not _help_panel.visible
 
 
+func _show_status(msg: String) -> void:
+	if _toast_label != null:
+		_toast_label.text = msg
+		_toast_timer = TOAST_DURATION
+
+
 func _refresh_speed_ui() -> void:
 	if _speed_slider != null:
 		_speed_slider.value = battle_speed
 	if _speed_lbl != null:
-		_speed_lbl.text = "\u23f8 PAUSED" if battle_paused else _fmt_speed(battle_speed)
+		_speed_lbl.text = Loc.t("speed_paused_lbl") if battle_paused else _fmt_speed(battle_speed)
 	if _pause_btn != null:
-		_pause_btn.text = "\u25b6 Play" if battle_paused else "\u23f8 Pause"
+		_pause_btn.text = Loc.t("speed_play") if battle_paused else Loc.t("speed_pause")
 	if _speed_bar != null:
 		var sz: Vector2 = get_viewport().get_visible_rect().size
 		_speed_bar.position = Vector2(16, maxf(sz.y - 52.0, 8.0))
@@ -654,23 +674,32 @@ func _spawn_armies() -> void:
 				if entry is Dictionary:
 					menu_comps[team].append(entry)
 	if menu_comps[0].is_empty() and menu_comps[1].is_empty():
-		# Legacy path: identical to the pre-Phase-12 spawn loop.
+		# Legacy path: identical to the pre-Phase-12 spawn loop, with enemy
+		# columns grouped into enemy squads (Phase 14) so squad-level attack
+		# targeting persists until the whole enemy squad is destroyed.
 		for type_id in layout:
+			var enemy_col: Array = []
 			for i in units_per_column:
 				var z := float(layout[type_id]) + (i - 1) * column_gap
 				_spawn_unit(type_id, 0, Vector3(player_x, 0, z))
-				_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z))
+				enemy_col.append(_spawn_unit(type_id, 1, Vector3(enemy_x, 0, z)))
+			if not enemy_col.is_empty():
+				_create_squad(enemy_col, 1)
 	else:
 		# Menu path: spawn each requested type as its own column. Type order
-		# follows ARMY_LAYOUT first (then any extra types), so the layout is
-		# deterministic and both armies stay mirrored when compositions match.
+		# follows ARMY_LAYOUT first (then any extra types from EITHER team), so
+		# the layout is deterministic and both armies stay mirrored when comps match.
 		var ordered: Array = []
 		for type_id in layout:
 			ordered.append(str(type_id))
-		for entry in menu_comps[0]:
-			var tid := str(entry.get("type", ""))
-			if tid != "" and not ordered.has(tid):
-				ordered.append(tid)
+		for team in [0, 1]:
+			for entry in menu_comps[team]:
+				var tid := str(entry.get("type", ""))
+				if tid != "" and not ordered.has(tid):
+					ordered.append(tid)
+					if not layout.has(tid):
+						layout[tid] = extra_z
+						extra_z += column_gap
 		for type_id in ordered:
 			for team in [0, 1]:
 				var cnt := 0
@@ -678,9 +707,12 @@ func _spawn_armies() -> void:
 					if str(entry.get("type", "")) == type_id:
 						cnt = maxi(int(entry.get("count", 0)), 0)
 				var spawn_x := player_x if team == 0 else enemy_x
+				var spawned_col: Array = []
 				for i in cnt:
 					var z := float(layout[type_id]) + (i - 1) * column_gap
-					_spawn_unit(type_id, team, Vector3(spawn_x, 0.0, z))
+					spawned_col.append(_spawn_unit(type_id, team, Vector3(spawn_x, 0.0, z)))
+				if team == 1 and not spawned_col.is_empty():
+					_create_squad(spawned_col, 1)
 	_spawn_buildings()
 	# Guarantee the starting scenario has no overlapping units even with exotic
 	# mod layouts: iteratively push anything closer than MIN_START_SPACING apart.
@@ -755,10 +787,12 @@ func _spawn_buildings() -> void:
 	for spec in GameWorld.buildings:
 		var p: Vector3 = spec["pos"]
 		var b = BuildingScript.new()
-		b.name = "building_%d" % (_all_units.size())
+		b.name = "building_%d" % _next_sim_index
 		add_child(b)
-		b.sim_index = _all_units.size()
+		b.sim_index = _next_sim_index
+		_next_sim_index += 1
 		_all_units.append(b)
+		_units_by_id[b.sim_index] = b
 		b.setup("building", 2)
 		var hp := float(spec.get("hp", b.max_hp))
 		b.max_hp = hp
@@ -774,12 +808,14 @@ func _spawn_buildings() -> void:
 
 func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	var u := UnitScript.new()
-	u.name = "%s_%d" % [type_id, get_tree().get_node_count() ]
+	u.name = "%s_%d" % [type_id, get_tree().get_node_count()]
 	add_child(u)
 	# Stable simulation index (never reused) for the spatial grid and the
-	# parallel target scans.
-	u.sim_index = _all_units.size()
+	# parallel target scans. Resolved via `_units_by_id`, never `_all_units[id]`.
+	u.sim_index = _next_sim_index
+	_next_sim_index += 1
 	_all_units.append(u)
+	_units_by_id[u.sim_index] = u
 	u.setup(type_id, team)
 	u.global_position = pos
 	u.add_to_group("units")
@@ -789,6 +825,13 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	else:
 		enemy_units.append(u)
 	return u
+
+
+func unit_by_sim_index(id: int):
+	var u = _units_by_id.get(id, null)
+	if u != null and is_instance_valid(u):
+		return u
+	return null
 
 
 # ---------------------------------------------------------------------------
@@ -1056,7 +1099,7 @@ func _select_all() -> void:
 
 func _assign_group(n: int) -> void:
 	if selection.is_empty():
-		_status_label.text = "Nothing selected — select units first (LMB)"
+		_show_status(Loc.t("status_nothing_selected"))
 		return
 	if not unit_groups.has(n):
 		unit_groups[n] = []
@@ -1072,12 +1115,12 @@ func _assign_group(n: int) -> void:
 			g.erase(u)
 		if g.is_empty():
 			unit_groups.erase(n)
-		_status_label.text = "Ungrouped selection from group %d" % n
+		_show_status(Loc.t("status_ungrouped", [n]))
 	else:
 		for u in selection:
 			if _alive(u) and not g.has(u):
 				g.append(u)
-		_status_label.text = "Grouped %d units into group %d" % [g.size(), n]
+		_show_status(Loc.t("status_grouped", [g.size(), n]))
 
 
 func _select_group(n: int) -> void:
@@ -1101,10 +1144,31 @@ func _squad_alive(sid: int) -> Array:
 				out.append(u)
 	return out
 
-func _create_squad(members: Array) -> int:
+func squad_team(sid: int) -> int:
+	if squad_teams.has(sid):
+		return int(squad_teams[sid])
+	if squads.has(sid):
+		for u in squads[sid]:
+			if _alive(u):
+				return int(u.team)
+	return 0
+
+func _create_empty_squad(p_team: int = 0) -> int:
 	_squad_counter += 1
 	var sid := _squad_counter
 	squads[sid] = []
+	squad_teams[sid] = p_team
+	return sid
+
+func _create_squad(members: Array, p_team: int = -1) -> int:
+	var resolved_team := p_team
+	if resolved_team < 0:
+		resolved_team = 0
+		for m in members:
+			if _alive(m):
+				resolved_team = int(m.team)
+				break
+	var sid := _create_empty_squad(resolved_team)
 	for m in members:
 		if _alive(m):
 			_squad_assign(sid, m)
@@ -1118,6 +1182,7 @@ func _squad_assign(sid: int, u) -> void:
 	_squad_unassign(u)
 	if not squads.has(sid):
 		squads[sid] = []
+		squad_teams[sid] = int(u.team)
 	var g: Array = squads[sid]
 	if not g.has(u):
 		g.append(u)
@@ -1127,8 +1192,12 @@ func _squad_unassign(u) -> void:
 	var old := int(u.squad_id)
 	if old >= 0 and squads.has(old):
 		squads[old].erase(u)
-		if (squads[old] as Array).is_empty():
+		var keep_empty := squad_team(old) == 0 \
+				and _squad_manager != null and is_instance_valid(_squad_manager)
+		if (squads[old] as Array).is_empty() and not keep_empty:
 			squads.erase(old)
+			squad_teams.erase(old)
+			squad_shapes.erase(old)
 	u.squad_id = -1
 
 func _disband_squad(sid: int) -> void:
@@ -1138,9 +1207,26 @@ func _disband_squad(sid: int) -> void:
 		if is_instance_valid(u):
 			u.squad_id = -1
 	squads.erase(sid)
+	squad_teams.erase(sid)
 	squad_shapes.erase(sid)
 
+# Returns the closest living non-building member of squad `sid` (optionally
+# excluding `exclude_team`). Used by Unit._refresh_attack_target() so a
+# squad-level attack order persists until the entire designated squad dies.
+func nearest_squad_member(sid: int, from: Vector3, exclude_team: int = -1):
+	var best = null
+	var best_d := INF
+	for u in _squad_alive(sid):
+		if u.is_building or (exclude_team >= 0 and int(u.team) == exclude_team):
+			continue
+		var d: float = from.distance_to(u.global_position)
+		if d < best_d:
+			best_d = d
+			best = u
+	return best
+
 func _prune_squads() -> void:
+	var sm_open := _squad_manager != null and is_instance_valid(_squad_manager)
 	for sid in squads.keys():
 		var g: Array = squads[sid]
 		var keep: Array = []
@@ -1148,7 +1234,14 @@ func _prune_squads() -> void:
 			if is_instance_valid(u) and not u.dead:
 				keep.append(u)
 		if keep.is_empty():
+			# Keep newly created empty player draft squads alive while the
+			# Squad Manager overlay is open so the player can drop units in.
+			if sm_open and squad_team(int(sid)) == 0:
+				squads[sid] = keep
+				squad_shapes.erase(sid)
+				continue
 			squads.erase(sid)
+			squad_teams.erase(sid)
 			squad_shapes.erase(sid)
 		elif keep.size() != g.size():
 			squads[sid] = keep
@@ -1212,6 +1305,8 @@ func _pane_sections() -> Array:
 	var sids: Array = squads.keys()
 	sids.sort()
 	for sid in sids:
+		if squad_team(int(sid)) != 0:
+			continue # only player squads belong in the player's unit panel
 		var smembers: Array = _squad_alive(int(sid))
 		if smembers.is_empty():
 			continue
@@ -1522,7 +1617,7 @@ func _on_ability_pressed(aid: String) -> void:
 					and u.use_ability(ab):
 				fired += 1
 				break
-	_status_label.text = Loc.t("status_ability_used", [aid, fired])
+	_show_status(Loc.t("status_ability_used", [aid, fired]))
 
 # ---------------------------------------------------------------------------
 # Squad membership popups (right-click a pane row)
@@ -1536,7 +1631,6 @@ func _close_popup() -> void:
 		_popup_menu.queue_free()
 	_popup_menu = null
 	_popup_units.clear()
-	_popup_mode = ""
 
 # Right-click on ANY unit row opens the membership menu for it; right-click on
 # a squad row opens the full-screen squad manager (drag & drop rows).
@@ -1558,25 +1652,24 @@ func _new_popup(menu_name: String) -> PopupMenu:
 	_close_popup()
 	var menu := PopupMenu.new()
 	menu.name = menu_name
-	# NOTE: Godot 4.x PopupMenus auto-hide when an item is selected (no
-	# hide_on_select property); the membership handler re-pops the menu to
-	# allow editing several members before dismissing it.
 	_ui_layer.add_child(menu)
 	_popup_menu = menu
 	return menu
 
 func _open_unit_squad_menu(u, pos: Vector2) -> void:
 	var menu := _new_popup("UnitMenu")
-	for sid in squads.keys():
-		if int(sid) == int(u.squad_id):
-			continue # already a member of this one
+	var sids: Array = squads.keys()
+	sids.sort()
+	for sid in sids:
+		if squad_team(int(sid)) != 0 or int(sid) == int(u.squad_id):
+			continue # skip enemy squads and the squad this unit is already in
 		var idx := menu.item_count
 		_popup_units.append(int(sid))
-		menu.add_item("Join Squad %d" % int(sid), idx)
+		menu.add_item(Loc.t("unit_menu_join", [int(sid)]), idx)
 	if int(u.squad_id) >= 0:
 		var idx := menu.item_count
 		_popup_units.append(-1) # -1 marker: leave the current squad
-		menu.add_item("Leave Squad %d" % int(u.squad_id), idx)
+		menu.add_item(Loc.t("unit_menu_leave", [int(u.squad_id)]), idx)
 	menu.add_separator()
 	# Creating from the whole selection is the common flow (select units, then
 	# right-click any of them); falls back to just this unit.
@@ -1584,9 +1677,10 @@ func _open_unit_squad_menu(u, pos: Vector2) -> void:
 	for su in selection:
 		if _alive(su):
 			live_sel.append(su)
-	menu.add_item("New squad from %s" % ("selection (%d)" % live_sel.size()
-			if not live_sel.is_empty() else "this unit"), UNIT_MENU_NEW_SQUAD_ID)
-	menu.add_item("Close", POPUP_CLOSE_ID)
+	var new_lbl := Loc.t("unit_menu_new_selection", [live_sel.size()]) \
+			if not live_sel.is_empty() else Loc.t("unit_menu_new_single")
+	menu.add_item(new_lbl, UNIT_MENU_NEW_SQUAD_ID)
+	menu.add_item(Loc.t("unit_menu_close"), POPUP_CLOSE_ID)
 	menu.id_pressed.connect(func(idx): _on_unit_menu_item(u, idx))
 	_popup_reposition = Rect2i(Vector2i(pos), Vector2i(280, 360))
 	menu.popup(_popup_reposition)
@@ -1602,8 +1696,8 @@ func _on_unit_menu_item(u, idx: int) -> void:
 				members.append(su)
 		if members.is_empty() or not members.has(u):
 			members.append(u)
-		var sid := _create_squad(members)
-		_status_label.text = Loc.t("status_created_squad", [sid, members.size()])
+		var sid := _create_squad(members, 0)
+		_show_status(Loc.t("status_created_squad", [sid, members.size()]))
 		_close_popup()
 		_refresh_pane()
 		return
@@ -1612,19 +1706,17 @@ func _on_unit_menu_item(u, idx: int) -> void:
 	var entry := int(_popup_units[idx])
 	if entry == -1:
 		_squad_unassign(u)
-		_status_label.text = "Removed from squad"
+		_show_status(Loc.t("status_removed_generic"))
 	else:
 		_squad_assign(entry, u)
-		_status_label.text = Loc.t("status_joined", [entry])
+		_show_status(Loc.t("status_joined", [entry]))
 	_close_popup()
 	_refresh_pane()
 
 # ---------------------------------------------------------------------------
-# Squad manager (Phase 11): right-clicking a squad row used to pop a menu with
-# EVERY unit in the army — unusable once armies grew. It now opens a full-screen
-# overlay (scripts/squad_manager.gd): one row per squad, drag & drop units
-# between rows or into/out of the ungrouped section, and a searchable add-unit
-# popup per row. The right-hand unit pane stays visible beside it.
+# Squad manager (Phase 11, expanded Phase 14): full-screen overlay
+# (scripts/squad_manager.gd) with "+ New squad", drag & drop between rows, and
+# a searchable add-unit popup per row. The right-hand unit pane stays visible.
 # ---------------------------------------------------------------------------
 
 func _open_squad_manager() -> void:
@@ -1635,45 +1727,16 @@ func _open_squad_manager() -> void:
 	_ui_layer.add_child(sm)
 	_squad_manager = sm
 	sm.opened.connect(func(): _refresh_pane())
-	sm.closed.connect(func(): _squad_manager = null; _refresh_pane())
+	sm.closed.connect(func():
+			_squad_manager = null
+			_prune_squads()
+			_refresh_pane())
 
 func _close_squad_manager() -> void:
 	if _squad_manager != null and is_instance_valid(_squad_manager):
 		_squad_manager.queue_free()
 	_squad_manager = null
-
-func _on_squad_menu_item(sid: int, idx: int) -> void:
-	if idx == POPUP_CLOSE_ID:
-		_close_popup()
-		return
-	if idx == SQUAD_MENU_DISBAND_ID:
-		_disband_squad(sid)
-		_status_label.text = Loc.t("status_disbanded", [sid])
-		_close_popup()
-		_refresh_pane()
-		return
-	if idx < 0 or idx >= _popup_units.size():
-		return
-	var u = _popup_units[idx]
-	if not _alive(u):
-		return
-	if int(u.squad_id) == sid:
-		_squad_unassign(u)
-		_status_label.text = Loc.t("status_removed", [sid])
-	else:
-		_squad_assign(sid, u) # single-squad rule: leaves its old squad
-		_status_label.text = Loc.t("status_membership", [sid])
-	# Keep the menu open for multi-editing; refresh its checkmarks in place
-	# and re-show it (4.x menus auto-hide after an item selection).
-	var menu = _popup_menu
-	if menu != null and is_instance_valid(menu):
-		for i in range(menu.item_count):
-			if i < _popup_units.size():
-				var uu = _popup_units[i]
-				if uu != null and is_instance_valid(uu):
-					menu.set_item_checked(i, int(uu.squad_id) == sid)
-		menu.popup(_popup_reposition)
-	_refresh_pane()
+	_prune_squads()
 
 
 func _group_box_style() -> StyleBoxFlat:
@@ -1772,6 +1835,9 @@ func _on_squad_row(sid: int) -> void:
 		if not selection.has(m):
 			m.set_selected(true)
 			selection.append(m)
+	_update_ranged_toggle()
+	_update_snipe_toggle()
+	_refresh_abilities()
 
 
 static func font_color_for(selected: bool) -> Color:
@@ -1887,25 +1953,116 @@ func _issue_orders_to(point: Vector3) -> void:
 
 # Per-unit move targets for a plain move order to `point` (unit instance id ->
 # world target). Squads that remember a formation shape place their members at
-# the saved offsets from the destination. THIS is the single source of truth:
-# _issue_orders_to issues these targets and _update_order_preview draws them,
-# so the green prediction can never drift away from the actual order again.
+# their saved offsets around their own entry anchor — so selecting multiple
+# shape-remembering squads arranges them side-by-side instead of stacking every
+# squad on top of the exact same `point` (Phase 14 fix).
 func _order_targets(point: Vector3) -> Dictionary:
 	var out := {}
-	var slots := _formation_slots(point)
-	var idx := 0
-	for u in selection:
-		if not _alive(u):
-			continue
-		var off: Vector3 = slots[idx] - point
-		if int(u.squad_id) >= 0 and squad_shapes.has(int(u.squad_id)):
-			var saved: Dictionary = squad_shapes[int(u.squad_id)]
-			if saved.has(u):
-				off = saved[u]
+	var entries := _order_entries()
+	if entries.is_empty():
+		return out
+	# Single squad with a complete saved shape: place directly around `point`.
+	if entries.size() == 1:
+		var e0: Dictionary = entries[0]
+		var sid0 := int(e0["squad"])
+		var units0: Array = e0["units"]
+		if sid0 >= 0 and squad_shapes.has(sid0):
+			var saved0: Dictionary = squad_shapes[sid0]
+			var complete0 := saved0.size() == units0.size()
+			for u in units0:
+				if complete0 and not saved0.has(u):
+					complete0 = false
+			if complete0:
+				for u in units0:
+					out[u.get_instance_id()] = point + (saved0[u] as Vector3)
+				return out
+			squad_shapes.erase(sid0)
+		var slots0 := _formation_slots(point)
+		var i0 := 0
+		for u in units0:
+			if i0 < slots0.size():
+				out[u.get_instance_id()] = slots0[i0]
+			i0 += 1
+		return out
+
+	# Multiple entries: check if any squad has a remembered shape. If none do,
+	# preserve the compact default grid across the whole selection.
+	var any_saved := false
+	for e in entries:
+		var sid := int(e["squad"])
+		if sid >= 0 and squad_shapes.has(sid):
+			any_saved = true
+			break
+	if not any_saved:
+		var slots := _formation_slots(point)
+		var idx := 0
+		for u in selection:
+			if not _alive(u):
+				continue
+			if idx < slots.size():
+				out[u.get_instance_id()] = slots[idx]
+			idx += 1
+		return out
+
+	# At least one squad has a remembered shape: compute each entry's local
+	# offsets and footprint extents, then lay out entry anchors on a non-
+	# overlapping grid around `point`.
+	var entry_offs: Array = []
+	var max_w := formation_spacing
+	var max_d := formation_spacing
+	for e in entries:
+		var sid := int(e["squad"])
+		var units: Array = e["units"]
+		var offs_map := {}
+		var used_saved := false
+		if sid >= 0 and squad_shapes.has(sid):
+			var saved: Dictionary = squad_shapes[sid]
+			var complete := saved.size() == units.size()
+			for u in units:
+				if complete and not saved.has(u):
+					complete = false
+			if complete:
+				for u in units:
+					offs_map[u] = saved[u]
+				used_saved = true
 			else:
-				squad_shapes.erase(int(u.squad_id)) # shape lost members: forget it
-		out[u.get_instance_id()] = point + off
-		idx += 1
+				squad_shapes.erase(sid)
+		if not used_saved:
+			var boffs := _block_offsets(units.size(), formation_spacing)
+			for i in units.size():
+				offs_map[units[i]] = boffs[i]
+		var min_x := 0.0
+		var max_x := 0.0
+		var min_z := 0.0
+		var max_z := 0.0
+		for v in offs_map.values():
+			var vv: Vector3 = v
+			min_x = minf(min_x, vv.x)
+			max_x = maxf(max_x, vv.x)
+			min_z = minf(min_z, vv.z)
+			max_z = maxf(max_z, vv.z)
+		max_w = maxf(max_w, (max_x - min_x) + formation_spacing)
+		max_d = maxf(max_d, (max_z - min_z) + formation_spacing)
+		entry_offs.append({"units": units, "offs": offs_map})
+
+	var n_ent := entry_offs.size()
+	var cols := int(ceil(sqrt(float(n_ent))))
+	var rows := int(ceil(float(n_ent) / float(cols)))
+	var bound := GameWorld.map_half - 4.0
+	for i in n_ent:
+		var col := i % cols
+		var row := i / cols
+		var anchor := point + Vector3(
+			(col - (cols - 1) * 0.5) * max_w,
+			0.0,
+			(row - (rows - 1) * 0.5) * max_d)
+		var item: Dictionary = entry_offs[i]
+		var offs_map: Dictionary = item["offs"]
+		for u in item["units"]:
+			var t: Vector3 = anchor + (offs_map[u] as Vector3)
+			t.x = clampf(t.x, -bound, bound)
+			t.z = clampf(t.z, -bound, bound)
+			out[u.get_instance_id()] = t
 	return out
 
 
@@ -1945,50 +2102,56 @@ func _halt_selected() -> void:
 		if _alive(u):
 			u.command_halt()
 			n += 1
-	_status_label.text = Loc.t("status_halted", [n]) \
-			if n > 0 else Loc.t("status_halt_none")
+	_show_status(Loc.t("status_halted", [n]) \
+			if n > 0 else Loc.t("status_halt_none"))
 
 
-# Split the current selection into movable entries, in selection order:
-# consecutive members of the same squad form one rigid entry; lone units
-# (squad_id < 0) are single-unit entries.
+# Split the current selection into movable entries, preserving first-seen order.
+# ALL selected members of the same squad are grouped into ONE rigid entry even
+# if they are not contiguous in `selection` (Phase 14 fix: previously non-
+# adjacent squad members split into fragments and corrupted `squad_shapes`).
 func _order_entries() -> Array:
 	var entries: Array = []
+	var by_squad := {} # sid -> Dictionary entry
 	for u in selection:
 		if not _alive(u):
 			continue
 		var sid := int(u.squad_id)
-		if sid >= 0 and not entries.is_empty():
-			var last: Dictionary = entries[entries.size() - 1]
-			if int(last["squad"]) == sid:
-				(last["units"] as Array).append(u)
-				continue
-		entries.append({"squad": sid, "units": [u]})
+		if sid >= 0:
+			if by_squad.has(sid):
+				(by_squad[sid]["units"] as Array).append(u)
+			else:
+				var ent := {"squad": sid, "units": [u]}
+				by_squad[sid] = ent
+				entries.append(ent)
+		else:
+			entries.append({"squad": -1, "units": [u]})
 	return entries
 
 
-# Squad block stretched to fill `span_along` metres along `dir` (Phase 13):
-# columns spread across the allocated span (never tighter than a formation
-# spacing step scaled down only when physically necessary), rows stay at the
-# normal cross-line spacing so the squad reads as one clustered formation that
-# covers its share of the line.
+# Squad block stretched to fill `span_along` metres along `dir` (Phase 13/14):
+# computes how many units fit in a SINGLE rank along `span_along` at
+# `formation_spacing` so a squad of 3+ units forms ONE clean line whenever
+# dragged wide enough, and only wraps into 2+ ranks when the span is cramped.
 func _stretched_block_offsets(k: int, span_along: float, dir: Vector3,
 		side: Vector3) -> Array:
-	var cols := maxi(1, int(ceil(sqrt(float(k)))))
-	var rows := int(ceil(float(k) / float(cols)))
-	# Reserve one slot of breathing room so adjacent squads never touch.
+	if k <= 0:
+		return []
+	# Reserve breathing room so adjacent squads never touch.
 	var target := span_along - minf(formation_spacing, span_along * 0.25)
 	if target <= 0.0:
 		return []
-	var col_sp := target / float(cols)
+	var max_cols := maxi(1, int(floor(target / maxf(formation_spacing, 0.5))) + 1)
+	var cols := mini(k, max_cols)
+	var rows := int(ceil(float(k) / float(cols)))
+	var col_sp := target / float(cols) if cols > 1 else 0.0
 	var row_sp := formation_spacing
 	var offs: Array = []
 	var idx := 0
 	for r in rows:
-		for c in cols:
-			if idx >= k:
-				break
-			offs.append(dir * ((float(c) - float(cols - 1) * 0.5) * col_sp)
+		var row_count := mini(cols, k - idx)
+		for c in row_count:
+			offs.append(dir * ((float(c) - float(row_count - 1) * 0.5) * col_sp)
 					+ side * ((float(r) - float(rows - 1) * 0.5) * row_sp))
 			idx += 1
 	return offs
@@ -2011,57 +2174,77 @@ func _block_offsets(k: int, s: float) -> Array:
 	return offs
 
 
-# How many line slots an entry occupies.
-func _entry_slot_count(e: Dictionary) -> int:
+# Block of k offsets aligned to `dir` (columns) and `side` (rows) with an
+# explicit column count `cols` and spacing `s`. Used for cramped wrapped rows
+# so squads align cleanly with the dragged line and never overlap adjacent rows.
+func _block_offsets_aligned(k: int, cols: int, s: float,
+		dir: Vector3, side: Vector3) -> Array:
+	cols = clampi(cols, 1, maxi(k, 1))
+	var rows := int(ceil(float(k) / float(cols)))
+	var offs: Array = []
+	var idx := 0
+	for r in rows:
+		var row_count := mini(cols, k - idx)
+		for c in row_count:
+			offs.append(dir * ((float(c) - float(row_count - 1) * 0.5) * s)
+					+ side * ((float(r) - float(rows - 1) * 0.5) * s))
+			idx += 1
+	return offs
+
+
+# How many line slots an entry occupies in single-rank (un-cramped) mode.
+func _entry_single_rank_slots(e: Dictionary) -> int:
 	var k := (e["units"] as Array).size()
 	if int(e["squad"]) < 0:
 		return 1
-	# A squad block is about ceil(sqrt(k)) units wide; +1 keeps a gap to the
-	# next entry on the line.
-	return maxi(2, int(ceil(sqrt(float(k)))) + 1)
+	# Reserve k slots for all members in one rank + 1 slot gap between squads.
+	return k + 1
+
+
+# Compact block width (columns) and depth (rows) when cramped to `max_cols`.
+func _entry_cramped_dims(e: Dictionary, max_cols: int) -> Vector2i:
+	var k := (e["units"] as Array).size()
+	if int(e["squad"]) < 0 or k <= 1:
+		return Vector2i(1, 1)
+	var cols := mini(k, maxi(1, mini(max_cols, int(ceil(sqrt(float(k)))))))
+	var rows := int(ceil(float(k) / float(cols)))
+	return Vector2i(cols, rows)
 
 
 # Place one entry at its line anchor. issue=false collects the per-unit target
-# positions into `out` instead of issuing orders (the drag preview uses this so
-# it always matches what the release would actually order).
+# positions into `out` WITHOUT mutating `squad_shapes` (Phase 14 fix: preview
+# drags must never overwrite remembered squad shapes).
 func _place_line_entry(e: Dictionary, anchor: Vector3, issue: bool,
 		out: Array, dir: Vector3 = Vector3.ZERO, side: Vector3 = Vector3.ZERO,
-		span_along: float = 0.0) -> void:
+		span_along: float = 0.0, cramped_cols: int = 0) -> void:
 	var units: Array = e["units"]
 	var sid := int(e["squad"])
+	var bound := GameWorld.map_half - 4.0
 	if sid < 0 or units.size() == 1:
 		for u in units:
-			out.append(anchor)
+			var p := _clamp_map_point(anchor)
+			out.append(p)
 			if issue:
-				u.command_move(anchor, Vector3.ZERO)
+				u.command_move(p, Vector3.ZERO)
 		return
-	# Squad entry (Phase 13): when the line is long enough to stretch, the block
-	# scales along the drag direction so it evenly fills its allocated span —
-	# squads spread out to cover the whole front instead of clumping. Otherwise
-	# reuse a remembered shape when every member still has one; fall back to the
-	# default block and remember THAT as the squad's new shape.
 	var offs: Array = []
-	if span_along > 0.0 and not dir.is_zero_approx() and units.size() >= 2:
+	if span_along > 0.0 and not dir.is_zero_approx():
 		offs = _stretched_block_offsets(units.size(), span_along, dir, side)
-	if offs.is_empty() and squad_shapes.has(sid):
-		var saved: Dictionary = squad_shapes[sid]
-		var complete := saved.size() == units.size()
-		for u in units:
-			if complete and not saved.has(u):
-				complete = false
-		if complete:
-			for u in units:
-				offs.append(saved[u])
+	elif cramped_cols > 0 and not dir.is_zero_approx():
+		offs = _block_offsets_aligned(units.size(), cramped_cols,
+				formation_spacing, dir, side)
 	if offs.is_empty():
 		offs = _block_offsets(units.size(), formation_spacing)
 	var new_shape := {}
 	for i in units.size():
-		var off: Vector3 = offs[i]
-		new_shape[units[i]] = off
-		out.append(anchor + off)
+		var target_p := _clamp_map_point(anchor + (offs[i] as Vector3))
+		new_shape[units[i]] = target_p - anchor
+		out.append(target_p)
 		if issue:
-			units[i].command_move(anchor + off, Vector3.ZERO)
-	squad_shapes[sid] = new_shape
+			units[i].command_move(target_p, Vector3.ZERO)
+	# Only persist the new shape when the order is actually ISSUED, never on preview.
+	if issue:
+		squad_shapes[sid] = new_shape
 
 
 # Shared layout: place every selected entry along the a->b line, wrapping to a
@@ -2144,67 +2327,92 @@ func _line_place_entries(a: Vector3, b: Vector3, issue: bool, out: Array) -> voi
 	var s := formation_spacing
 
 	# Sort entries by projection on the drawn line so the line fills from the
-	# drag start; merge split members of the same squad back together.
+	# drag start (entries are already grouped by squad in _order_entries).
 	var scored: Array = []
 	for e in entries:
 		scored.append({"e": e, "p": _entry_center(e).dot(dir)})
 	scored.sort_custom(func(x, y): return float(x["p"]) < float(y["p"]))
 	entries.clear()
 	for item in scored:
-		var e: Dictionary = item["e"]
-		if int(e["squad"]) >= 0 and not entries.is_empty():
-			var last: Dictionary = entries[entries.size() - 1]
-			if int(last["squad"]) == int(e["squad"]):
-				for u in e["units"]:
-					(last["units"] as Array).append(u)
-				continue
-		entries.append(e)
+		entries.append(item["e"])
 
-	var total_need := 0.0
+	# Single-rank stretched placement (Phase 14): when the dragged line is long
+	# enough to fit all entries side-by-side in a single rank (including squads
+	# of 3+ units!), allocate each entry its proportional share of `seg.length()`
+	# and stretch each squad across its share as ONE clean rank.
+	var single_rank_need := 0.0
 	for e in entries:
-		total_need += float(_entry_slot_count(e))
+		single_rank_need += float(_entry_single_rank_slots(e))
+	# Subtract trailing gap after the last squad so a single squad of k units
+	# needs only k * s to form a single line.
+	if entries.size() >= 1 and int(entries[entries.size() - 1]["squad"]) >= 0:
+		single_rank_need = maxf(single_rank_need - 1.0, 1.0)
 
-	# The formed line respects the length of the dragged line (Phase 13): when
-	# the segment is long enough to hold every entry at minimum spacing, slots
-	# are stretched evenly so the formation spans exactly from a to b — and each
-	# squad's block scales to fill its allocated sub-segment, so squads never
-	# clump at one end of a long line. When the segment is too short (units x
-	# minimum spacing exceeds the drag line length), entries keep natural
-	# spacing and wrap onto parallel rows — sized by the DRAG LINE itself, not
-	# only by the map edge, so cramped orders visibly stack into multiple lines.
-	if total_need * s <= seg.length():
-		var slot_len := seg.length() / maxf(total_need, 1.0)
+	if single_rank_need * s <= seg.length():
+		var slot_len := seg.length() / maxf(single_rank_need, 1.0)
 		var col := 0.0
-		for e in entries:
-			var need := float(_entry_slot_count(e))
+		for i in entries.size():
+			var e: Dictionary = entries[i]
+			var need := float(_entry_single_rank_slots(e))
+			if i == entries.size() - 1 and int(e["squad"]) >= 0:
+				need = maxf(need - 1.0, 1.0)
 			var center_slots := col + need * 0.5
 			col += need
-			var anchor := a + dir * (center_slots * slot_len)
-			anchor.x = clampf(anchor.x, -bound, bound)
-			anchor.z = clampf(anchor.z, -bound, bound)
+			var anchor := _clamp_map_point(a + dir * (center_slots * slot_len))
 			_place_line_entry(e, anchor, issue, out, dir, side, need * slot_len)
 		return
 
-	# Cramped: fixed minimum spacing along the line; wrap into parallel rows as
-	# soon as the dragged segment runs out of room. The chord acts only as a
-	# safety cap so wrapped rows always stay inside the map.
+	# Cramped: wrap entries into parallel rows sized from the dragged segment
+	# length (capped by the map chord). Track each row's maximum block depth so
+	# wrapped rows NEVER overlap each other even when placing multi-row squads.
 	var cap := maxi(2, int(floor(seg.length() / maxf(s, 0.5))) + 1)
 	cap = mini(cap, maxi(int(floor(_chord_length(a, dir, bound) / maxf(s, 0.5))) + 1, 2))
 	var row_offs := _lateral_offsets(a, side, bound, s)
 
-	var line_i := 0
-	var col := 0.0
+	# Bucket entries into rows first so we know each row's exact depth.
+	var rows_plan: Array = [] # Array of Array[{"e", "dims", "width"}]
+	var cur_row: Array = []
+	var col := 0
 	for e in entries:
-		var need := _entry_slot_count(e)
-		if col + float(need) > float(cap):
-			line_i = mini(line_i + 1, row_offs.size() - 1)
-			col = 0.0
-		var anchor := a + side * (float(row_offs[line_i]) * s) \
-				+ dir * ((col + float(need) * 0.5) * s)
-		anchor.x = clampf(anchor.x, -bound, bound)
-		anchor.z = clampf(anchor.z, -bound, bound)
-		col += float(need)
-		_place_line_entry(e, anchor, issue, out)
+		var dims := _entry_cramped_dims(e, cap)
+		var need := dims.x + (1 if int(e["squad"]) >= 0 else 0)
+		if not cur_row.is_empty() and col + dims.x > cap:
+			rows_plan.append(cur_row)
+			cur_row = []
+			col = 0
+		cur_row.append({"e": e, "dims": dims, "col_start": col, "need": need})
+		col += need
+	if not cur_row.is_empty():
+		rows_plan.append(cur_row)
+
+	# Choose a consistent lateral direction with enough room so rows stack
+	# monotonically behind the dragged line without jumping over earlier rows.
+	var a_lat := a.dot(side)
+	var pos_room := int(floor((bound - a_lat) / maxf(s, 0.5)))
+	var neg_room := int(floor((bound + a_lat) / maxf(s, 0.5)))
+	var lat_sign := 1.0 if pos_room >= neg_room else -1.0
+	var max_lat_steps := maxi(pos_room, neg_room)
+
+	var lat_cursor := 0.0
+	for r_idx in rows_plan.size():
+		var row_items: Array = rows_plan[r_idx]
+		var max_depth := 1
+		for it in row_items:
+			max_depth = maxi(max_depth, (it["dims"] as Vector2i).y)
+		# Center of this band along `side`: offset by half its depth from cursor.
+		var band_center := lat_cursor + (float(max_depth - 1) * 0.5 if r_idx > 0 else 0.0)
+		if band_center > float(max_lat_steps) and not row_offs.is_empty():
+			band_center = float(abs(row_offs[mini(r_idx, row_offs.size() - 1)]))
+		for it in row_items:
+			var e: Dictionary = it["e"]
+			var dims: Vector2i = it["dims"]
+			var c_center := float(int(it["col_start"])) + float(dims.x) * 0.5
+			var anchor := _clamp_map_point(a + side * (lat_sign * band_center * s) \
+					+ dir * (c_center * s))
+			_place_line_entry(e, anchor, issue, out, dir, side, 0.0, dims.x)
+		# Advance lateral cursor past the full depth of this row (plus 1 gap for
+		# multi-row squads so adjacent bands stay visually distinct).
+		lat_cursor += float(max_depth) + (0.5 if max_depth > 1 else 0.0)
 
 
 func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
@@ -2216,7 +2424,7 @@ func _line_preview_slots(a: Vector3, b: Vector3) -> Array:
 func _issue_line_order(a: Vector3, b: Vector3) -> void:
 	var out: Array = []
 	_line_place_entries(a, b, true, out)
-	_status_label.text = Loc.t("status_line_up", [out.size()])
+	_show_status(Loc.t("status_line_up", [out.size()]))
 
 
 # --- Formation commands (O key popup) ---------------------------------------
@@ -2227,10 +2435,9 @@ const FORMATION_KINDS := ["default", "line", "column", "square", "circle", "spre
 
 func _open_formation_popup() -> void:
 	if selection.is_empty():
-		_status_label.text = Loc.t("status_nothing_selected")
+		_show_status(Loc.t("status_nothing_selected"))
 		return
 	var menu := _new_popup(FORMATION_POPUP_NAME)
-	_popup_mode = "formation"
 	for i in FORMATION_KINDS.size():
 		menu.add_item(FORMATION_KINDS[i].capitalize(), i)
 	menu.id_pressed.connect(_on_formation_item)
@@ -2277,7 +2484,11 @@ func _apply_formation(kind: String) -> void:
 	var rels: Array = []
 	match kind:
 		"line", "column":
-			var along := fwd if kind == "line" else side
+			# "line" spreads horizontally across the camera view (side) and
+			# wraps backward (-fwd); "column" stretches front-to-back (-fwd)
+			# and wraps laterally (side).
+			var along := side if kind == "line" else -fwd
+			var across := -fwd if kind == "line" else side
 			var cap := maxi(12, int((GameWorld.map_half * 2.0 - 8.0)
 					/ maxf(s, 0.5)))
 			var first_row_len := mini(n, cap)
@@ -2285,7 +2496,7 @@ func _apply_formation(kind: String) -> void:
 				var row := int(float(i) / float(cap))
 				var col := int(fmod(float(i), float(cap))) \
 						- int(float(first_row_len - 1) * 0.5)
-				rels.append(along * (float(col) * s) + side * (float(row) * s))
+				rels.append(along * (float(col) * s) + across * (float(row) * s))
 		"square":
 			var cols := maxi(1, int(ceil(sqrt(float(n)))))
 			var rows2 := int(ceil(float(n) / float(cols)))
@@ -2321,6 +2532,26 @@ func _apply_formation(kind: String) -> void:
 						- int(float(rows3 - 1) * 0.5)
 				rels.append(Vector3(float(col3) * s, 0.0, float(row3) * s))
 	var bound := GameWorld.map_half - 4.0
+	# Shift the formation centre inward when near a map border so formations
+	# like Line/Column/Square stay evenly spaced instead of piling onto the wall.
+	var min_rx := 0.0
+	var max_rx := 0.0
+	var min_rz := 0.0
+	var max_rz := 0.0
+	for r in rels:
+		var rv: Vector3 = r
+		min_rx = minf(min_rx, rv.x)
+		max_rx = maxf(max_rx, rv.x)
+		min_rz = minf(min_rz, rv.z)
+		max_rz = maxf(max_rz, rv.z)
+	if -bound - min_rx <= bound - max_rx:
+		center.x = clampf(center.x, -bound - min_rx, bound - max_rx)
+	else:
+		center.x = 0.0
+	if -bound - min_rz <= bound - max_rz:
+		center.z = clampf(center.z, -bound - min_rz, bound - max_rz)
+	else:
+		center.z = 0.0
 	var targets: Array = []
 	for i in n:
 		var t: Vector3 = center + rels[i]
@@ -2349,7 +2580,7 @@ func _apply_formation(kind: String) -> void:
 		for p in pairs_:
 			shape[p[0]] = p[1] - anchor
 		squad_shapes[sid] = shape
-	_status_label.text = Loc.t("status_formation", [kind.capitalize(), n])
+	_show_status(Loc.t("status_formation", [kind.capitalize(), n]))
 
 
 func _update_order_preview() -> void:
@@ -2382,6 +2613,9 @@ func _update_order_preview() -> void:
 		# remember a formation shape (fixes the misaligned green prediction).
 		slots = _order_targets(point).values()
 	for slot: Vector3 in slots:
+		# Skip slots behind the camera plane so unproject_position never mirrors them.
+		if (slot - cam.global_position).dot(cam.global_basis.z) > 0.0:
+			continue
 		var line := Line2D.new()
 		line.width = 2.0
 		line.default_color = col
@@ -2405,19 +2639,25 @@ func _spawn_friendly_at_camera(type_id: String) -> void:
 	fwd.y = 0.0
 	fwd = fwd.normalized()
 	var pos := cam.global_position + fwd * 25.0
+	pos.y = 0.0 # probe in XZ ground coordinates, not at camera altitude
 	var bound := GameWorld.map_half - 4.0
 	pos.x = clampf(pos.x, -bound, bound)
 	pos.z = clampf(pos.z, -bound, bound)
-	# Never spawn on top of an existing unit: probe a few offsets first.
-	for off in [Vector3.ZERO, Vector3(2.6, 0, 0), Vector3(-2.6, 0, 0),
-			Vector3(0, 0, 2.6), Vector3(0, 0, -2.6), Vector3(5.2, 0, 5.2)]:
+	# Never spawn on top of an existing unit: probe candidate XZ offsets first.
+	for off in [Vector3.ZERO, Vector3(3.0, 0, 0), Vector3(-3.0, 0, 0),
+			Vector3(0, 0, 3.0), Vector3(0, 0, -3.0), Vector3(5.2, 0, 5.2),
+			Vector3(-5.2, 0, 5.2), Vector3(5.2, 0, -5.2)]:
 		var tp: Vector3 = pos + off
 		tp.x = clampf(tp.x, -bound, bound)
 		tp.z = clampf(tp.z, -bound, bound)
 		var clear := true
 		for o in _all_units:
-			if o != null and is_instance_valid(o) \
-					and o.global_position.distance_to(tp) < 2.6:
+			if o == null or not is_instance_valid(o) or o.dead:
+				continue
+			var min_sep := maxf(2.6, float(o.sep_radius) + 1.2)
+			var dx: float = o.global_position.x - tp.x
+			var dz: float = o.global_position.z - tp.z
+			if dx * dx + dz * dz < min_sep * min_sep:
 				clear = false
 				break
 		if clear:
@@ -2437,12 +2677,20 @@ func _process(delta: float) -> void:
 	enemy_units = enemy_units.filter(func(u): return is_instance_valid(u) and not u.dead)
 	selection = selection.filter(func(u): return is_instance_valid(u) and not u.dead)
 	_all_units = _all_units.filter(func(u): return is_instance_valid(u))
+	for sid_key in _units_by_id.keys():
+		if not is_instance_valid(_units_by_id[sid_key]):
+			_units_by_id.erase(sid_key)
 	_prune_squads()
 
 	_maintain_sim(delta)
 
-	# Autoscreenshot support for remote/headless testing.
-	if _shot_count < MAX_AUTOSHOOTS:
+	if _toast_timer > 0.0:
+		_toast_timer -= delta
+		if _toast_timer <= 0.0 and _toast_label != null:
+			_toast_label.text = ""
+
+	# Autoscreenshot support (opt-in via TW_AUTOSHOT=1 or ui.autoshot_enabled).
+	if _autoshot_enabled and _shot_count < MAX_AUTOSHOOTS:
 		_shot_timer += delta
 		if _shot_timer >= AUTOSHOT_INTERVAL:
 			_shot_timer = 0.0
@@ -2452,10 +2700,10 @@ func _process(delta: float) -> void:
 	if _markers != null:
 		_markers.refresh(selection)
 
-	# Selection pane refresh (throttled).
+	# Selection pane refresh (throttled by ui.pane_refresh).
 	_pane_refresh -= delta
 	if _pane_refresh <= 0.0:
-		_pane_refresh = 0.3
+		_pane_refresh = _pane_refresh_interval
 		_refresh_pane()
 
 	if battle_over:
@@ -2463,17 +2711,9 @@ func _process(delta: float) -> void:
 
 	# Buildings are static obstacles, not army: they never count toward the
 	# win/loss check (a map with buildings must still be winnable).
-	var fighters_left := 0
-	for u in enemy_units:
-		if is_instance_valid(u) and not u.dead and not u.is_building:
-			fighters_left += 1
-			break
-	var players_left := 0
-	for u in player_units:
-		if is_instance_valid(u) and not u.dead and not u.is_building:
-			players_left += 1
-			break
-	if players_left == 0 and player_units.is_empty():
+	var fighters_left := _count_fighters(enemy_units)
+	var players_left := _count_fighters(player_units)
+	if players_left == 0:
 		_end_battle(Loc.t("status_defeat"))
 	elif fighters_left == 0:
 		_end_battle(Loc.t("status_victory"))
@@ -2602,15 +2842,12 @@ func _show_battle_summary(message: String) -> void:
 
 
 func _physics_process(_delta: float) -> void:
-	var paused_tag := "   [PAUSED]" if battle_paused else ""
 	if battle_over:
 		return
-	var ecount := 0
-	for u in enemy_units:
-		if is_instance_valid(u) and not u.dead and not u.is_building:
-			ecount += 1
-	_status_label.text = "Player: %d units    Enemy: %d units%s" % [
-		player_units.size(), ecount, paused_tag]
+	var paused_tag := Loc.t("status_paused_tag") if battle_paused else ""
+	var ecount := _count_fighters(enemy_units)
+	_status_label.text = Loc.t("status_army_counts", [
+		player_units.size(), ecount, paused_tag])
 
 
 # ---------------------------------------------------------------------------
@@ -2663,6 +2900,8 @@ func _rebuild_grid() -> void:
 
 
 # Local O(k) separation impulse from the grid; units never see the full list.
+# Applies across ALL armies (friendly, enemy, and buildings) using stable
+# `unit_by_sim_index()` lookup so deaths never cause index drift or skipped foes.
 func grid_separation_impulse(u) -> Vector3:
 	var imp := Vector3.ZERO
 	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
@@ -2671,10 +2910,10 @@ func grid_separation_impulse(u) -> Vector3:
 	# claim more room than the legacy fixed constant, so neighbours must be found
 	# with a matching cutoff or they would slide straight through each other.
 	for id in sim_grid.nearby(u.global_position, u.sep_query_radius()):
-		if id == u.sim_index or id >= _all_units.size():
+		if id == u.sim_index:
 			continue
-		var other = _all_units[id]
-		if other == null or other == u or not is_instance_valid(other) or other.dead:
+		var other = unit_by_sim_index(id)
+		if other == null or other == u or other.dead:
 			continue
 		# Per-type AABB footprints (Phase 13): buildings have a wider collision
 		# box, so marching troops slide around walls instead of through them.
@@ -2690,27 +2929,26 @@ func scan_nearest_for(u, chase_range: float):
 		var slot: int = _par_slot_of.get(u.sim_index, -1)
 		if slot >= 0 and slot < _par_out.size():
 			var pid: int = _par_out[slot]
-			if pid >= 0 and pid < _all_units.size():
-				var t = _all_units[pid]
-				if t != null and is_instance_valid(t) and t != u \
-						and not t.dead and t.team != u.team and not t.is_building \
-						and u.global_position.distance_to(t.global_position) <= chase_range:
-					return t
+			var t = unit_by_sim_index(pid) if pid >= 0 else null
+			if t != null and t != u \
+					and not t.dead and t.team != u.team and not t.is_building \
+					and u.global_position.distance_to(t.global_position) <= chase_range:
+				return t
 	if sim_grid != null and sim_grid.count > 0 and u.sim_index >= 0:
 		var id: int = sim_grid.nearest_enemy(u.global_position, u.team, chase_range)
-		if id >= 0 and id < _all_units.size():
-			var t = _all_units[id]
-			# Buildings are grid obstacles for MOVEMENT but never auto-targets —
-			# only an explicit right-click attack order engages one. If the nearest
-			# entity is a building, fall through to the brute-force pass so the
-			# NEXT nearest real unit is still found (hold fire only if nothing else).
-			if t != null and not t.dead and t != u and not t.is_building:
-				return t
-	# Grid cold (first frames of a battle): brute force over living units.
+		var t = unit_by_sim_index(id) if id >= 0 else null
+		# Buildings are grid obstacles for MOVEMENT but never auto-targets —
+		# only an explicit right-click attack order engages one. If the nearest
+		# entity is a building, fall through to the brute-force pass so the
+		# NEXT nearest real unit is still found (hold fire only if nothing else).
+		if t != null and not t.dead and t != u and not t.is_building:
+			return t
+	# Grid cold (first frames of a battle) or blocked by a building: brute force.
 	var best = null
 	var best_d := chase_range
 	for o in _all_units:
-		if o == u or o.dead or o.team == u.team or o.is_building:
+		if o == null or not is_instance_valid(o) or o == u or o.dead \
+				or o.team == u.team or o.is_building:
 			continue
 		var d = u.global_position.distance_to(o.global_position)
 		if d < best_d:
@@ -2719,10 +2957,9 @@ func scan_nearest_for(u, chase_range: float):
 	return best
 
 
-# Dispatch a full parallel nearest-enemy pass over every living unit.
-# Workers query an IMMUTABLE SNAPSHOT grid so the main thread's periodic
-# rebuilds can never pull arrays out from under a running chunk (MD code
-# does the same: neighbour-list builds happen on a fixed cadence).
+# Dispatch a full parallel nearest-enemy pass over every living fighting unit.
+# Workers query an IMMUTABLE SNAPSHOT grid (buildings excluded so they can
+# never become auto-targets) so periodic rebuilds never mutate worker buffers.
 func dispatch_parallel_scan() -> void:
 	if _par_running:
 		return
@@ -2732,13 +2969,12 @@ func dispatch_parallel_scan() -> void:
 	var t := PackedInt32Array()
 	var ids := PackedInt32Array()
 	var ranges := PackedFloat32Array()
-	for iu in range(_all_units.size()):
-		var u = _all_units[iu]
-		if u == null or not is_instance_valid(u) or u.dead:
+	for u in _all_units:
+		if u == null or not is_instance_valid(u) or u.dead or u.is_building:
 			continue
 		# NOTE: sim_index is NOT the live array index — dead units are freed
-		# after their death tween, so entries can drop out and indices drift.
-		# That is exactly why _par_src holds references, not indices.
+		# after their death tween, so entries drop out and indices drift.
+		# _par_src holds direct references and targets resolve via unit_by_sim_index().
 		_par_src.append(u)
 		_par_slot_of[u.sim_index] = p.size()
 		p.append(u.global_position)
@@ -2776,15 +3012,13 @@ func _apply_parallel_results() -> void:
 		var u = _par_src[i]
 		# The unit may have died (and been freed) between dispatch and apply;
 		# its scan result is simply dropped.
-		if u == null or not is_instance_valid(u):
-			continue
 		if u == null or not is_instance_valid(u) or u.dead:
 			continue
 		var id: int = _par_out[i]
-		if id < 0 or id >= _all_units.size():
+		if id < 0:
 			continue
-		var t = _all_units[id]
-		if t == null or not is_instance_valid(t) or t == u or t.dead or t.team == u.team:
+		var t = unit_by_sim_index(id)
+		if t == null or t == u or t.dead or t.team == u.team or t.is_building:
 			continue
 		u.set_cached_target(t)
 		u._tgt_timer = 0.5 + randf() * 0.2 # next refresh cadence
