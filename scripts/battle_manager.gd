@@ -1414,6 +1414,10 @@ func _maintain_sim(delta: float) -> void:
 func _rebuild_grid() -> void:
 	sim.rebuild_grid(_all_units)
 
+func grid_nearby_units(u) -> Array:
+	return sim.grid_nearby_units(u)
+
+
 func grid_separation_impulse(u) -> Vector3:
 	return sim.grid_separation_impulse(u)
 

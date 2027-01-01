@@ -95,17 +95,25 @@ func rebuild_grid(all_units: Array) -> void:
 	sim_grid.build(p, t, ids)
 
 
-# Local O(k) separation impulse from the grid across ALL armies and buildings.
-func grid_separation_impulse(u) -> Vector3:
-	var imp := Vector3.ZERO
+# Local O(k) nearby living units from the spatial grid across ALL armies and buildings.
+func grid_nearby_units(u) -> Array:
+	var out: Array = []
 	if sim_grid == null or sim_grid.count == 0 or u.sim_index < 0:
-		return imp
+		return out
 	for id in sim_grid.nearby(u.global_position, u.sep_query_radius()):
 		if id == u.sim_index:
 			continue
 		var other = unit_by_sim_index(id)
 		if other == null or other == u or other.dead:
 			continue
+		out.append(other)
+	return out
+
+
+# Local O(k) separation impulse from the grid across ALL armies and buildings.
+func grid_separation_impulse(u) -> Vector3:
+	var imp := Vector3.ZERO
+	for other in grid_nearby_units(u):
 		imp += u.separation_push_from(other)
 	return imp
 

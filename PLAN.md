@@ -530,6 +530,25 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
     `entry_script` GDScript files directly from disk.
 - Self-test suite expanded to **277 checks** (275 on alternate maps).
 
+## Phase 16.1 (shipped): stationary-unit de-collision & proactive avoidance
+
+- **Proactive forward obstacle avoidance & stationary yield** (`scripts/unit.gd`,
+  `scripts/sim_scheduler.gd`, `scripts/battle_manager.gd`):
+  - Reuses the single per-frame spatial-grid neighbor query (`grid_nearby_units`)
+    to detect stationary units, buildings, and oncoming units ahead along a
+    mover's heading before hard overlap stalls it.
+  - Head-on oncoming units and dead-center blockers obey the symmetric
+    right-hand slip rule (`+right`), while off-center approaches to stationary
+    units slip around the shorter/clearer side (`-sign(lat)`) instead of
+    crossing the blocker's face or corner; contact fallback threshold lowered
+    (`0.05 → 0.005`).
+  - Cleared `has_move_order` on horizontal (XZ) arrival (`<= 0.4 m`) so arrived
+    units stop acting as rigid walls (and units on hills with `target_pos.y == 0`
+    actually complete their orders), fixed the framerate-dependent separation
+    push deadzone (`sep_imp.length_squared() > 0.0001`), and added a gentle
+    lateral courtesy yield for bumped idle units.
+- Self-test suite expanded to **282 checks** (280 on alternate maps).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

@@ -2247,6 +2247,68 @@ func _run_phase16_launcher_tests(mgr) -> void:
 	ml.discover_and_load_mods(true)
 	mgr.hud.rebuild_mod_buttons()
 
+	# --- Phase 16.1: stationary-unit de-collision & proactive avoidance ------
+	# 1. Moving unit curves cleanly around a stationary unit directly ahead.
+	var p16_mover = mgr._spawn_unit("sword", 0, Vector3(-56.0, 0.0, -56.0))
+	var p16_blocker = mgr._spawn_unit("sword", 0, Vector3(-50.0, 0.0, -56.0))
+	p16_mover.command_move(Vector3(-44.0, 0.0, -56.0), Vector3.ZERO)
+	mgr._rebuild_grid()
+	var max_lat_dev := 0.0
+	for step in 240:
+		if step % 9 == 0:
+			mgr._rebuild_grid()
+		p16_mover._process(1.0 / 60.0)
+		p16_blocker._process(1.0 / 60.0)
+		max_lat_dev = maxf(max_lat_dev, absf(p16_mover.global_position.z - (-56.0)))
+	check("moving unit proactively slips around a stationary unit ahead",
+			max_lat_dev > 0.6
+			and Vector2(p16_mover.global_position.x - (-44.0), p16_mover.global_position.z - (-56.0)).length() < 0.8)
+	check("moving unit clears has_move_order upon horizontal arrival",
+			not p16_mover.has_move_order)
+
+	# 2. Moving unit reaches a destination occupied by a unit that previously arrived.
+	p16_blocker.global_position = Vector3(-50.0, 0.0, -62.0)
+	p16_blocker.command_move(Vector3(-50.0, 0.0, -62.0), Vector3.ZERO)
+	p16_mover.global_position = Vector3(-56.0, 0.0, -62.0)
+	p16_mover.command_move(Vector3(-50.0, 0.0, -62.0), Vector3.ZERO)
+	mgr._rebuild_grid()
+	for step in 240:
+		if step % 9 == 0:
+			mgr._rebuild_grid()
+		p16_blocker._process(1.0 / 60.0)
+		p16_mover._process(1.0 / 60.0)
+	check("arrived stationary unit yields so another unit can reach its target",
+			Vector2(p16_mover.global_position.x - (-50.0), p16_mover.global_position.z - (-62.0)).length() < 0.8)
+
+	# 3. Off-center approach clips the clearer/shorter side rather than crossing
+	#    across the stationary blocker's face.
+	var p16_cav = mgr._spawn_unit("cavalry", 0, Vector3(-50.0, 0.0, -50.0))
+	p16_mover.global_position = Vector3(-56.0, 0.0, -51.2)
+	p16_mover.command_move(Vector3(-44.0, 0.0, -51.2), Vector3.ZERO)
+	mgr._rebuild_grid()
+	var crossed_right := false
+	for step in 240:
+		if step % 9 == 0:
+			mgr._rebuild_grid()
+		p16_mover._process(1.0 / 60.0)
+		p16_cav._process(1.0 / 60.0)
+		if p16_mover.global_position.z > -50.5:
+			crossed_right = true
+	check("off-center mover slips past the shorter side of a stationary blocker",
+			not crossed_right
+			and Vector2(p16_mover.global_position.x - (-44.0), p16_mover.global_position.z - (-51.2)).length() < 0.8)
+
+	# 4. Horizontal arrival check works even on hills where target_pos.y == 0.
+	p16_mover.global_position = Vector3(-44.1, 2.5, -51.2)
+	p16_mover.command_move(Vector3(-44.0, 0.0, -51.2), Vector3.ZERO)
+	p16_mover._process(1.0 / 60.0)
+	check("move order completes cleanly on hills despite target_pos.y == 0",
+			not p16_mover.has_move_order)
+
+	p16_mover._die()
+	p16_blocker._die()
+	p16_cav._die()
+
 
 static func _write_text(path: String, content: String) -> void:
 	var f := FileAccess.open(path, FileAccess.WRITE)

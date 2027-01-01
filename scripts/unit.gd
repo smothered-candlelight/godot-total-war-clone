@@ -115,6 +115,7 @@ var routed: bool = false
 # buff expiries and the charge window are measured against it.
 var _clock := 0.0
 var _last_move_at := -99.0
+var _move_dir: Vector3 = Vector3.ZERO
 # buffs       - temporary effect id -> {mult|add, until}
 # ability_cd  - ability id -> simulation-clock time it becomes usable again.
 var buffs := {}
@@ -512,13 +513,27 @@ func _process(delta: float) -> void:
 		_face_towards(enemy.global_position)
 
 	# --- Anti-stacking & cross-army separation --------------------------
-	# Query the spatial grid ONCE per frame and reuse the impulse for both
-	# positional de-overlapping and movement steering (halves grid lookups).
+	# Query the spatial grid ONCE per frame and reuse the neighbor list for
+	# positional de-overlapping, stationary courtesy yield, and forward
+	# obstacle-avoidance steering.
+	var nearby: Array = []
 	var sep_imp := Vector3.ZERO
 	if not is_building:
-		sep_imp = _separation_impulse()
-		var push := sep_imp * separation_push_speed() * sim_delta
-		if push.length_squared() > 0.0001:
+		nearby = _nearby_units()
+		sep_imp = _separation_impulse_from(nearby)
+		if sep_imp.length_squared() > 0.0001:
+			var push_vec := sep_imp
+			# Stationary idle unit bumped by an actively moving unit: add a
+			# gentle sideways yield so it steps out of the mover's lane
+			# instead of sliding straight ahead along the mover's path.
+			if not has_move_order and not _fighting and not routed and attack_target == null:
+				for o in nearby:
+					if o != null and is_instance_valid(o) and not o.dead \
+							and (float(o._clock) - float(o._last_move_at)) <= 0.15 \
+							and not separation_push_from(o).is_zero_approx():
+						push_vec += Vector3(-sep_imp.z, 0.0, sep_imp.x) * 0.45
+						break
+			var push := push_vec * separation_push_speed() * sim_delta
 			global_position.x = clampf(global_position.x + push.x, -_bound(), _bound())
 			global_position.z = clampf(global_position.z + push.z, -_bound(), _bound())
 			var gw := get_node_or_null("/root/GameWorld")
@@ -529,22 +544,26 @@ func _process(delta: float) -> void:
 	if is_building:
 		return # buildings are static: they shoot, they do not march
 	var move_speed := move_speed_now()
+	if has_move_order:
+		var dxz := Vector2(target_pos.x - global_position.x, target_pos.z - global_position.z)
+		if dxz.length() <= 0.4:
+			has_move_order = false
 	if routed and enemy != null:
 		# Broken units flee directly away from whatever frightened them.
 		var away: Vector3 = global_position - (enemy as Node3D).global_position
 		away.y = 0.0
 		if away.length_squared() > 0.01:
 			_move_towards(global_position + away.normalized() * 24.0,
-					move_speed * 1.1, sim_delta, sep_imp)
-	elif has_move_order and global_position.distance_to(target_pos) > 0.4:
-		_move_towards(target_pos, move_speed, sim_delta, sep_imp)
+					move_speed * 1.1, sim_delta, sep_imp, nearby)
+	elif has_move_order:
+		_move_towards(target_pos, move_speed, sim_delta, sep_imp, nearby)
 	elif enemy != null and attack_target != null and enemy != attack_target and not routed:
 		# Defending against an immediate threat en route to our soft-goal
 		# designated target: melee units engage the threat until it's dealt
 		# with (then resume marching toward `attack_target`); ranged units hold
 		# and shoot the immediate threat in self-defense.
 		if not is_ranged and not in_weapon_range:
-			_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp)
+			_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp, nearby)
 	elif attack_target != null and is_instance_valid(attack_target) and not attack_target.dead:
 		# Pursue a designated attack target. A fire-at-range order halts once
 		# inside weapon range; melee/charge halts at physical contact distance
@@ -552,10 +571,10 @@ func _process(delta: float) -> void:
 		var stand_off := atk_range * 0.95 if order_ranged \
 				else (sep_radius + float(attack_target.sep_radius) - 0.25)
 		if global_position.distance_to(attack_target.global_position) > stand_off:
-			_move_towards(attack_target.global_position, move_speed, sim_delta, sep_imp)
+			_move_towards(attack_target.global_position, move_speed, sim_delta, sep_imp, nearby)
 	elif enemy != null and not in_weapon_range and not is_ranged and not routed:
 		# Chase a melee-band enemy that is out of weapon range.
-		_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp)
+		_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp, nearby)
 	elif not has_move_order and not routed:
 		# Pluggable AI (Phase 15): check unit-specific `ai_id`, or `"default_enemy"`
 		# override for team 1; fall back to the built-in enemy advance.
@@ -572,7 +591,7 @@ func _process(delta: float) -> void:
 			# Simple enemy AI: advance toward the nearest hostile unit.
 			var prey = _resolve_enemy(200.0)
 			if prey:
-				_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp)
+				_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp, nearby)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:
@@ -608,31 +627,73 @@ func move_speed_now() -> float:
 	return maxf(s, 0.1)
 
 
-func _move_towards(p: Vector3, speed: float, delta: float,
-		cached_sep: Variant = null) -> void:
-	var desired := p - global_position
-	desired.y = 0.0
-	if desired.length_squared() < 0.0001:
-		return
-	desired = desired.normalized()
-	_last_move_at = _clock
+func _is_moving_against(heading: Vector3) -> bool:
+	return not is_building and (_clock - _last_move_at) <= 0.15 \
+			and _move_dir.dot(heading) < -0.35
 
-	# Separation: push away from other units (all armies + buildings) crowding
-	# this one. Uses the per-frame cached impulse when provided by _process().
-	var sep: Vector3 = cached_sep if cached_sep is Vector3 else _separation_impulse()
+
+func _move_towards(p: Vector3, speed: float, delta: float,
+		cached_sep: Variant = null, cached_nearby: Variant = null) -> void:
+	var to_p := p - global_position
+	to_p.y = 0.0
+	var dist_to_goal := to_p.length()
+	if dist_to_goal < 0.01:
+		return
+	var desired := to_p / dist_to_goal
+	var right := Vector3(-desired.z, 0.0, desired.x)
+	_last_move_at = _clock
+	_move_dir = desired
+
+	# Reuse the per-frame spatial-grid neighbor list & separation impulse.
+	var nearby: Array = cached_nearby if cached_nearby is Array else _nearby_units()
+	var sep: Vector3 = cached_sep if cached_sep is Vector3 else _separation_impulse_from(nearby)
 	var steer := desired + sep
 
-	# Right-hand slip heuristic (Phase 14): when a collision push opposes our
-	# desired heading (e.g. two units moving head-on in opposite directions, or
-	# walking straight into a building), nudge each unit to its own RIGHT
-	# (`desired.cross(UP) == Vector3(-desired.z, 0, desired.x)`) so they slip
-	# past each other cleanly instead of deadlocking nose-to-nose.
+	# Proactive obstacle-avoidance & de-collision slip (Phase 14 / 16.1):
+	# Detects stationary units, buildings, and oncoming units ahead along
+	# `desired` BEFORE hard overlap stalls the unit:
+	#   * Head-on oncoming movers (or dead-center stationary blockers) always
+	#     slip to their own RIGHT (`+right`) so two opposing units glide past
+	#     each other symmetrically without deadlocking.
+	#   * Off-center stationary blockers slip toward the clearer/shorter side
+	#     (`-sign(lat)`) instead of cutting across the blocker's face or corner.
+	var avoid_side := 0.0
+	for other in nearby:
+		if other == null or other == self or not is_instance_valid(other) or other.dead:
+			continue
+		if not has_move_order and other == attack_target:
+			continue # closing into melee contact with our attack target
+		var rel: Vector3 = other.global_position - global_position
+		rel.y = 0.0
+		var fwd := rel.dot(desired)
+		var lat := rel.dot(right)
+		var clear_r := sep_radius + float(other.sep_radius) + 0.35
+		var lookahead := clear_r + 1.8
+		if fwd > -0.25 and fwd < lookahead and fwd < dist_to_goal - 0.35 and absf(lat) < clear_r:
+			var urgency := clampf(1.0 - maxf(fwd, 0.0) / lookahead, 0.25, 1.0)
+			var head_on: bool = other._is_moving_against(desired)
+			var slip_sign := 1.0
+			if head_on:
+				slip_sign = 1.0 if absf(lat) < clear_r * 0.45 else -signf(lat)
+			elif absf(lat) >= 0.25:
+				slip_sign = -signf(lat)
+			avoid_side += slip_sign * urgency * 1.15
+	if absf(avoid_side) > 0.01:
+		steer += right * clampf(avoid_side, -1.8, 1.8)
+
+	# Contact de-collision fallback: when overlapping an obstacle opposing our
+	# heading, ensure strong tangential deflection consistent with avoid_side
+	# (and never pushing back into a corner opposing `sep`).
 	var opp := -sep.dot(desired)
-	if opp > 0.05:
-		var right := Vector3(-desired.z, 0.0, desired.x)
-		steer += right * maxf(opp * 1.4, 0.85)
+	if opp > 0.005:
+		var contact_sign := 1.0
+		if absf(avoid_side) > 0.05:
+			contact_sign = signf(avoid_side)
+		elif absf(sep.dot(right)) > 0.15:
+			contact_sign = signf(sep.dot(right))
+		steer += right * contact_sign * maxf(opp * 1.6, 0.95)
 	if steer.length_squared() < 0.0001:
-		steer = Vector3(-desired.z, 0.0, desired.x)
+		steer = right
 	var dir := steer.normalized()
 
 	# Terrain matters: roads speed units up, forests/rivers slow them down.
@@ -650,23 +711,42 @@ func _move_towards(p: Vector3, speed: float, delta: float,
 		global_position.y = float(gw.height_at(global_position.x, global_position.z))
 
 
-func _separation_impulse() -> Vector3:
-	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("grid_separation_impulse"):
-		return _mgr.grid_separation_impulse(self)
-	# Standalone fallback: brute-force over the "units" group (all armies).
-	var imp := Vector3.ZERO
+func _nearby_units() -> Array:
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("grid_nearby_units"):
+		return _mgr.grid_nearby_units(self)
+	var out: Array = []
+	var r := sep_query_radius()
+	var r2 := r * r
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
+		if other == null or other == self or not is_instance_valid(other) or other.dead:
+			continue
+		var d := other.global_position - global_position
+		d.y = 0.0
+		if d.length_squared() <= r2:
+			out.append(other)
+	return out
+
+
+func _separation_impulse_from(nearby: Array) -> Vector3:
+	var imp := Vector3.ZERO
+	for other in nearby:
 		if other == null or other == self or not is_instance_valid(other) or other.dead:
 			continue
 		imp += separation_push_from(other)
 	return imp
 
 
+func _separation_impulse() -> Vector3:
+	if _mgr != null and is_instance_valid(_mgr) and _mgr.has_method("grid_separation_impulse"):
+		return _mgr.grid_separation_impulse(self)
+	return _separation_impulse_from(_nearby_units())
+
+
 # Query radius for spatial-grid neighbours: big footprints (cavalry, buildings)
-# need a wider search than the legacy fixed constant.
+# and proactive forward avoidance need a wider search than the legacy constant.
 func sep_query_radius() -> float:
-	return maxf(SEPARATION_RADIUS, sep_radius) * 2.0 + 1.0
+	return maxf(SEPARATION_RADIUS, sep_radius) * 2.0 + 2.2
 
 
 # Box-overlap separation between two units using their per-type footprints

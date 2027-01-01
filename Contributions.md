@@ -163,3 +163,13 @@ Phase 14 bug fixes & cleanup, and CI setup:
     and preset import/export, and live overlay reloading (`reload_overlays()` in
     `unit_data.gd`, `settings.gd`, and `loc.gd`). Expanded test suite to
     **277 checks** (275 on alternate maps).
+- **Phase 16.1 — Stationary-Unit De-Collision & Proactive Avoidance**:
+  - Added proactive forward obstacle avoidance in `scripts/unit.gd` (reusing
+    `SimScheduler.grid_nearby_units()` with zero extra grid lookups), lowered
+    contact-slip threshold (`0.05 → 0.005`), routed off-center stationary
+    approaches around the shorter/clearer side while keeping symmetric
+    right-hand slip for head-on and dead-center encounters, added gentle
+    lateral courtesy yield for bumped idle units, fixed framerate-dependent
+    separation-push deadzone, and cleared `has_move_order` on horizontal (XZ)
+    arrival (including hills). Expanded test suite to **282 checks** (280 on
+    alternate maps).
