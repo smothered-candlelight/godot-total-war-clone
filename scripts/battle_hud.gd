@@ -52,6 +52,7 @@ var ranged_toggle: Button
 var snipe_toggle: Button
 var ability_bar: VBoxContainer
 var mod_bar: HBoxContainer
+var mod_docks := {} # "top" | "bottom" | "left" | "right" -> BoxContainer
 var end_panel = null
 
 
@@ -102,14 +103,8 @@ func build(p_mgr) -> void:
 	ui_layer.add_child(help_btn)
 
 	_build_speed_bar()
-
-	# Optional mod-registered HUD buttons sit beside the help toggle above the
-	# speed bar so mods can expose custom actions without touching core UI.
-	mod_bar = HBoxContainer.new()
-	mod_bar.name = PANE_MOD_BAR_NAME
-	mod_bar.add_theme_constant_override("separation", 6)
-	ui_layer.add_child(mod_bar)
-	rebuild_mod_buttons()
+	_build_mod_docks()
+	refresh_speed_ui()
 
 	drag_fill = Polygon2D.new()
 	drag_fill.color = Color(0.3, 0.8, 1.0, 0.22)
@@ -293,21 +288,93 @@ func refresh_speed_ui() -> void:
 		speed_bar.position = Vector2(16, maxf(sz.y - 52.0, 8.0))
 	if help_btn != null:
 		help_btn.position = Vector2(16, maxf(sz.y - 92.0, 8.0))
-	if mod_bar != null:
-		mod_bar.position = Vector2(168, maxf(sz.y - 92.0, 8.0))
+	layout_mod_docks()
+
+
+func _build_mod_docks() -> void:
+	# Dedicated screen-edge containers for mod-registered HUD buttons so mods
+	# never have to guess arbitrary pixel coordinates:
+	#   "bottom" (default, also aliased as `mod_bar`) -> beside Controls (F8)
+	#   "top"    -> top edge bar (between army counts and unit panel)
+	#   "left"   -> left edge vertical column
+	#   "right"  -> right edge vertical column (just left of the unit panel)
+	var bottom := HBoxContainer.new()
+	bottom.name = PANE_MOD_BAR_NAME
+	bottom.add_theme_constant_override("separation", 6)
+	ui_layer.add_child(bottom)
+
+	var top := HBoxContainer.new()
+	top.name = "ModDockTop"
+	top.add_theme_constant_override("separation", 6)
+	ui_layer.add_child(top)
+
+	var left := VBoxContainer.new()
+	left.name = "ModDockLeft"
+	left.add_theme_constant_override("separation", 6)
+	ui_layer.add_child(left)
+
+	var right := VBoxContainer.new()
+	right.name = "ModDockRight"
+	right.add_theme_constant_override("separation", 6)
+	ui_layer.add_child(right)
+
+	mod_docks = {
+		"bottom": bottom,
+		"top": top,
+		"left": left,
+		"right": right,
+	}
+	mod_bar = bottom
+	rebuild_mod_buttons()
+
+
+func get_mod_dock(edge: String = "bottom") -> BoxContainer:
+	var key := edge.strip_edges().to_lower()
+	if mod_docks.has(key):
+		return mod_docks[key] as BoxContainer
+	return mod_bar
+
+
+func layout_mod_docks() -> void:
+	if mgr == null or mod_docks.is_empty():
+		return
+	var vp = mgr.get_viewport()
+	if vp == null:
+		return
+	var sz: Vector2 = vp.get_visible_rect().size
+	var pane_w := Settings.getf("ui.pane_width", 236.0)
+	var pane_margin := Settings.getf("ui.pane_margin", 16.0)
+	var help_right := 152.0
+	if help_btn != null:
+		help_right = help_btn.position.x + maxf(help_btn.get_combined_minimum_size().x, 128.0) + 8.0
+	if mod_docks.has("bottom"):
+		(mod_docks["bottom"] as Control).position = Vector2(help_right, maxf(sz.y - 92.0, 8.0))
+	if mod_docks.has("top"):
+		(mod_docks["top"] as Control).position = Vector2(260.0, 12.0)
+	if mod_docks.has("left"):
+		(mod_docks["left"] as Control).position = Vector2(16.0, 140.0)
+	if mod_docks.has("right"):
+		var rctrl := mod_docks["right"] as Control
+		var rw := maxf(rctrl.get_combined_minimum_size().x, 96.0)
+		rctrl.position = Vector2(maxf(sz.x - pane_w - pane_margin - rw - 12.0, 260.0), pane_margin)
 
 
 func rebuild_mod_buttons() -> void:
-	if mod_bar == null or mgr == null:
+	if mod_docks.is_empty() or mgr == null:
 		return
-	for c in mod_bar.get_children():
-		mod_bar.remove_child(c)
-		c.free()
+	for dock in mod_docks.values():
+		for c in (dock as Node).get_children():
+			(dock as Node).remove_child(c)
+			c.free()
 	var ml = mgr.get_node_or_null("/root/ModLoader")
 	if ml == null or not ml.has_method("get_hud_buttons"):
 		return
 	for spec in ml.get_hud_buttons():
 		if not (spec is Dictionary):
+			continue
+		var dock_key := str(spec.get("dock", spec.get("edge", "bottom"))).strip_edges().to_lower()
+		var target_dock := get_mod_dock(dock_key)
+		if target_dock == null:
 			continue
 		var btn := Button.new()
 		btn.name = "ModBtn_%s" % str(spec.get("id", "btn")).validate_node_name()
@@ -318,7 +385,8 @@ func rebuild_mod_buttons() -> void:
 		var cb = spec.get("callback", null)
 		if cb is Callable:
 			btn.pressed.connect(func(): (cb as Callable).call(mgr))
-		mod_bar.add_child(btn)
+		target_dock.add_child(btn)
+	layout_mod_docks()
 
 
 func set_drag_rect(a: Vector2, b: Vector2) -> void:

@@ -509,7 +509,7 @@ func _process(delta: float) -> void:
 		# armor_piercing (e.g. Javelins), and dodge work uniformly; melee-only
 		# parry/block are gated by the `melee` flag inside resolve_hit().
 		enemy.resolve_hit(raw, type_id, not is_ranged, self)
-	if enemy != null and in_weapon_range and not has_move_order and not routed:
+	if enemy != null and in_weapon_range and not has_move_order and not routed and not is_building:
 		_face_towards(enemy.global_position)
 
 	# --- Anti-stacking & cross-army separation --------------------------
@@ -600,6 +600,8 @@ func _process(delta: float) -> void:
 
 
 func _face_towards(p: Vector3) -> void:
+	if is_building:
+		return
 	var dir := p - global_position
 	dir.y = 0.0
 	if dir.length_squared() > 0.01:

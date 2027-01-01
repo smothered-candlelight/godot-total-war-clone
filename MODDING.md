@@ -121,7 +121,9 @@ func mod_init(api) -> void:
 	)
 
 	# 5. Declarative HUD buttons & team diplomacy
-	api.register_hud_button({ "id": "my_btn", "label": "Info", "tooltip": "...", "callback": func(mgr): ... })
+	#    "dock" places the button in a dedicated screen-edge holder:
+	#    "bottom" (default, beside Controls F8) | "top" | "left" | "right"
+	api.register_hud_button({ "id": "my_btn", "label": "Info", "dock": "bottom", "tooltip": "...", "callback": func(mgr): ... })
 	api.set_hostile(0, 2, false) # optional team alliance / hostility overrides
 
 	# 6. Lifecycle & combat event hooks (higher priority runs first)
@@ -430,7 +432,7 @@ User-facing text lives in a swappable string database keyed by language code:
 From the project root (Windows):
 
 ```bat
-:: full headless self-test suite (287 checks on default map)
+:: full headless self-test suite (291 checks on default map)
 set TW_SELFTEST=1
 Godot_console.exe --headless --rendering-driver opengl3 --path .
 

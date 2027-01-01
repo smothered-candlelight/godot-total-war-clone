@@ -47,10 +47,12 @@ func mod_init(api) -> void:
 			_refresh_tracker()
 	)
 
-	# 4. Declarative HUD button that toggles the live kill tracker on and off.
+	# 4. Declarative HUD button in the bottom mod dock (beside Controls F8)
+	#    that toggles the live kill tracker on and off.
 	api.register_hud_button({
 		"id": "example_kills",
 		"label": "Kills",
+		"dock": "bottom",
 		"tooltip": "Show / hide live kill tracker (example_pack)",
 		"callback": func(mgr):
 			_toggle_tracker(mgr)
@@ -88,11 +90,15 @@ func _ensure_tracker_ui(mgr) -> void:
 	panel.add_child(lbl)
 
 	mgr.hud.ui_layer.add_child(panel)
-	var vp = mgr.get_viewport()
-	var y_pos := 100.0
-	if vp != null:
-		y_pos = maxf(vp.get_visible_rect().size.y - 138.0, 8.0)
-	panel.position = Vector2(168.0, y_pos)
+	var dock = mgr.hud.get_mod_dock("bottom") if mgr.hud.has_method("get_mod_dock") else null
+	if dock != null and dock is Control:
+		panel.position = (dock as Control).position + Vector2(0.0, -44.0)
+	else:
+		var vp = mgr.get_viewport()
+		var y_pos := 100.0
+		if vp != null:
+			y_pos = maxf(vp.get_visible_rect().size.y - 138.0, 8.0)
+		panel.position = Vector2(168.0, y_pos)
 	_tracker_panel = panel
 	_tracker_label = lbl
 

@@ -567,6 +567,22 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   and off (auto-updating on `unit_killed`).
 - Self-test suite expanded to **287 checks** (285 on alternate maps).
 
+## Phase 16.3 (shipped): dedicated edge mod HUD docks & non-rotating buildings
+
+- **Dedicated screen-edge mod button docks** (`scripts/battle_hud.gd`,
+  `mods/example_pack/init.gd`):
+  - Added four edge button-holders (`"bottom"`, `"top"`, `"left"`, `"right"`)
+    accessible via `ModAPI.register_hud_button({"dock": ...})` and
+    `BattleHud.get_mod_dock(edge)`.
+  - Fixed startup ordering so `mod_bar` (`"bottom"` dock) lays out directly
+    beside the `Controls (F8)` help button on frame 1 (fixing the `Kills`
+    button appearing at `(0, 0)` until the speed bar refreshed), and anchored
+    `example_pack`'s live kill tracker cleanly to the bottom dock.
+- **Non-rotating buildings** (`scripts/unit.gd`): guarded both `_process()` and
+  `_face_towards()` with `is_building` so buildings stay fixed in orientation
+  instead of spinning toward nearby targets.
+- Self-test suite expanded to **291 checks** (289 on alternate maps).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

@@ -2305,6 +2305,50 @@ func _run_phase16_launcher_tests(mgr) -> void:
 	ml.discover_and_load_mods(true)
 	mgr.hud.rebuild_mod_buttons()
 
+	# --- Phase 16.3: 4 edge mod HUD docks & non-rotating buildings -----------
+	check("HUD provides dedicated top/bottom/left/right mod docks",
+			mgr.hud.get_mod_dock("top") != null
+			and mgr.hud.get_mod_dock("bottom") != null
+			and mgr.hud.get_mod_dock("left") != null
+			and mgr.hud.get_mod_dock("right") != null)
+	check("bottom mod dock is aligned beside the Help button on startup",
+			absf(mgr.hud.get_mod_dock("bottom").position.y - mgr.hud.help_btn.position.y) < 1.0
+			and mgr.hud.get_mod_dock("bottom").position.x > mgr.hud.help_btn.position.x)
+	var dock_api = ml.create_api("test_p163")
+	for edge in ["top", "bottom", "left", "right"]:
+		dock_api.register_hud_button({
+			"id": "dock_" + edge,
+			"label": edge.capitalize(),
+			"dock": edge,
+			"callback": func(_m): pass,
+		})
+	mgr.hud.rebuild_mod_buttons()
+	var all_docks_ok := true
+	for edge in ["top", "bottom", "left", "right"]:
+		if mgr.hud.get_mod_dock(edge).find_child("ModBtn_dock_" + edge, true, false) == null:
+			all_docks_ok = false
+	check("register_hud_button routes buttons into top/bottom/left/right docks", all_docks_ok)
+	ml.clear_tag("test_p163")
+	mgr.hud.rebuild_mod_buttons()
+
+	# Buildings must never rotate when engaging nearby units.
+	var bscript := load("res://scripts/building.gd")
+	var b_rot = bscript.new()
+	b_rot.setup("building", 2)
+	mgr.add_child(b_rot)
+	b_rot.global_position = Vector3(-40.0, 0.0, -56.0)
+	var b_basis_before: Basis = b_rot.global_basis
+	b_rot._face_towards(Vector3(-35.0, 0.0, -50.0))
+	var b_foe = mgr._spawn_unit("sword", 0, Vector3(-38.0, 0.0, -54.0))
+	b_rot.cached_enemy = b_foe
+	b_rot._tgt_timer = 1.0
+	b_rot._process(0.1)
+	check("buildings never rotate toward targets",
+			b_rot.global_basis.is_equal_approx(b_basis_before))
+	b_foe._die()
+	mgr.remove_child(b_rot)
+	b_rot.queue_free()
+
 	# --- Phase 16.1: stationary-unit de-collision & proactive avoidance ------
 	# 1. Moving unit curves cleanly around a stationary unit directly ahead.
 	var p16_mover = mgr._spawn_unit("sword", 0, Vector3(-56.0, 0.0, -56.0))

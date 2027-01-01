@@ -184,3 +184,10 @@ Phase 14 bug fixes & cleanup, and CI setup:
   - Upgraded `mods/example_pack/init.gd` so clicking **Kills** toggles a live
     kill-tracker HUD panel on and off. Expanded test suite to **287 checks**
     (285 on alternate maps).
+- **Phase 16.3 — Dedicated Edge Mod Docks & Non-Rotating Buildings**:
+  - Added four screen-edge mod button docks (`"bottom"`, `"top"`, `"left"`,
+    `"right"`) in `scripts/battle_hud.gd`, fixed initial layout so the bottom
+    dock (and `example_pack`'s **Kills** button) sits beside `Controls (F8)`
+    from frame 1, and anchored `example_pack`'s kill tracker to the bottom dock.
+  - Prevented buildings from rotating toward targets in `scripts/unit.gd`.
+    Expanded test suite to **291 checks** (289 on alternate maps).
