@@ -122,3 +122,24 @@ Phase 14 bug fixes & cleanup, and CI setup:
   maps) with proper non-zero exit code on failure, verified across all 4 maps +
   `test_combat.gd` + `bench_sim.gd`, and added free GitHub Actions CI
   (`.github/workflows/ci.yml`).
+- **Phase 14.1 — Modular Refactor & Polish**:
+  - Split `scripts/battle_manager.gd` (3,028 → ~815 lines) into
+    `scripts/sim_scheduler.gd`, `scripts/formation_layout.gd`, and
+    `scripts/battle_hud.gd`.
+  - Localized remaining panel headers, tooltips, and human-readable ability
+    effect tooltips; synced `data/settings.json` and `scripts/settings.gd`;
+    normalized legacy CRLF files to LF; fixed fresh-clone `preload`s in
+    `scripts/game_setup.gd` and `menu/main_menu.gd`; added `--import` and
+    timeouts to CI; updated GitHub repo description.
+- **Phase 15 — Luanti-Inspired Modding Core Foundation**:
+  - Added `ModLoader` autoload (`scripts/mod_loader.gd`) and `ModAPI`
+    (`scripts/mod_api.gd`): multi-mod discovery (`res://mods/`, `user://mods/`,
+    `.pck`), topological dependency sorting, multi-mod JSON/map overlays,
+    priority event bus (`battle_init`, `unit_spawn`, `before_damage`,
+    `after_damage`, `unit_killed`, `ability_used`, `battle_tick`, `battle_end`),
+    and runtime registration for units, custom ability effects, pluggable AI,
+    custom victory rules, terrain types, maps, HUD buttons, and team diplomacy.
+  - Added optional custom 3D `scene` models and pluggable `ai` support to
+    `scripts/unit.gd`, shipped `mods/example_pack/` (disabled by default),
+    expanded the self-test suite to **258 checks** (256 on alternate maps), and
+    updated `MODDING.md`, `README.md`, and `PLAN.md`.

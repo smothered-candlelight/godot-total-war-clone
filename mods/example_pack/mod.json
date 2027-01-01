@@ -1,0 +1,11 @@
+{
+  "id": "example_pack",
+  "name": "Example Scripted Mod Pack",
+  "version": "1.0.0",
+  "author": "godot-total-war-clone",
+  "description": "Demonstrates Luanti-style mod packs: custom unit, custom AoE ability effect, pluggable AI, kill-counter hook, custom victory rule, HUD button, and custom map. Set enabled=true to activate.",
+  "enabled": false,
+  "load_order": 100,
+  "depends": [],
+  "entry_script": "init.gd"
+}

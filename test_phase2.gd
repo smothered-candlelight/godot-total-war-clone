@@ -552,6 +552,9 @@ func _run_phase7_input_tests() -> void:
 	# --- Phase 14: review & user-reported issue regression tests -------------
 	await _run_phase14_tests(mgr, cam)
 
+	# --- Phase 15: Luanti-style ModLoader, ModAPI & Event Bus ----------------
+	await _run_phase15_modding_tests(mgr, cam)
+
 	# --- Esc / group keys still work through _input ------------------------
 	await get_tree().process_frame # let any queued popup-window teardown finish
 	mgr._select_all()
@@ -1194,17 +1197,20 @@ func _run_phase11_tests(mgr, cam) -> void:
 		push_u.attack_target = null
 		push_v.attack_target = null
 		push_u.has_move_order = false
-		push_v.has_move_order = false
+		push_u.command_halt()
+		push_v.command_halt()
 		var shared: Vector3 = push_u.global_position + Vector3(0.1, 0.0, 0.0)
 		push_u.global_position = shared
 		# Near-identical but not exactly identical: a truly identical pair has no
 		# separation direction at all.
 		push_v.global_position = shared + Vector3(0.3, 0.0, 0.0)
+		mgr._rebuild_grid()
 		for i in 30:
 			push_u._process(0.1)
 			push_v._process(0.1)
 			if i % 5 == 0:
-				await get_tree().process_frame # let the manager rebuild the grid
+				mgr._rebuild_grid()
+				await get_tree().process_frame
 		var apart: Vector3 = push_u.global_position - push_v.global_position
 		apart.y = 0.0
 		check("idle units pushed apart, never stacked", apart.length() > 0.5)
@@ -1913,3 +1919,139 @@ func _run_phase14_tests(mgr, cam) -> void:
 	for i in 10:
 		mgr._maintain_sim(0.05)
 		await get_tree().process_frame
+
+
+func _run_phase15_modding_tests(mgr, _cam) -> void:
+	var ml = get_node_or_null("/root/ModLoader")
+	check("ModLoader autoload is active", ml != null)
+	if ml == null:
+		return
+
+	# --- Dependency topological sort -----------------------------------------
+	var fake_mods := {
+		"addon": {"id": "addon", "load_order": 10, "depends": ["core_mod"]},
+		"core_mod": {"id": "core_mod", "load_order": 50, "depends": []},
+		"broken": {"id": "broken", "load_order": 1, "depends": ["missing_dep"]},
+	}
+	var sorted: Array = ml._resolve_load_order(fake_mods)
+	check("mod dependency sort orders dependencies first and skips broken",
+			sorted.size() == 2
+			and str(sorted[0]["id"]) == "core_mod"
+			and str(sorted[1]["id"]) == "addon")
+
+	var api = ml.create_api("test_p15", "res://mods/example_pack")
+
+	# --- Programmatic unit registration & custom ability effect --------------
+	api.register_unit("mod_test_knight", {
+		"display": "Test Knight",
+		"color": [0.9, 0.8, 0.2],
+		"max_hp": 120,
+		"atk": 15,
+		"atk_range": 2.8,
+		"ranged": false,
+		"speed": 6.0,
+		"bonus": {},
+		"ai": "test_custom_ai",
+		"abilities": [{
+			"id": "mod_heal_aura",
+			"name": "Heal Aura",
+			"cooldown": 10.0,
+			"effect": {"test_aoe_heal": 25.0}
+		}]
+	})
+	check("ModAPI.register_unit registers a new unit type",
+			UnitDataRef.TYPES.has("mod_test_knight"))
+	var aoe_triggered := [0.0]
+	api.register_ability_effect("test_aoe_heal", func(_u, val, _eff, _m):
+		aoe_triggered[0] += float(val))
+	var knight = mgr._spawn_unit("mod_test_knight", 0, Vector3(-40.0, 0.0, 62.0))
+	check("mod-registered unit spawns with custom ai_id",
+			knight != null and knight.ai_id == "test_custom_ai")
+	var used: bool = knight.use_ability(knight.abilities()[0])
+	check("custom mod ability effect executes on use_ability",
+			used and absf(aoe_triggered[0] - 25.0) < 0.01)
+
+	# --- Combat hooks: before_damage (cancel & scale), after_damage, unit_killed
+	var hook_log := {"before": 0, "after": 0, "killed_by": null}
+	var cancel_flag := [true]
+	api.register_hook("before_damage", func(ctx):
+		hook_log["before"] += 1
+		if cancel_flag[0]:
+			ctx["cancel"] = true
+		else:
+			ctx["amount"] = float(ctx["amount"]) * 2.0)
+	api.register_hook("after_damage", func(_ctx):
+		hook_log["after"] += 1)
+	api.register_hook("unit_killed", func(ctx):
+		if ctx.get("unit") != null and ctx["unit"].type_id == "mod_test_knight":
+			hook_log["killed_by"] = ctx.get("killer"))
+
+	var dummy_foe = mgr._spawn_unit("sword", 1, Vector3(-35.0, 0.0, 62.0))
+	var hp_start: float = knight.hp
+	knight.resolve_hit(30.0, "sword", true, dummy_foe)
+	check("before_damage hook can cancel incoming damage",
+			hook_log["before"] == 1 and hook_log["after"] == 0 and knight.hp == hp_start)
+	cancel_flag[0] = false
+	knight.resolve_hit(20.0, "sword", true, dummy_foe)
+	check("before_damage hook can scale damage and fires after_damage",
+			hook_log["after"] == 1 and knight.hp < hp_start - 30.0)
+	knight.resolve_hit(500.0, "sword", true, dummy_foe)
+	check("unit_killed hook fires with killer reference",
+			knight.dead and hook_log["killed_by"] == dummy_foe)
+	dummy_foe._die()
+
+	# --- Pluggable AI handler ------------------------------------------------
+	var ai_ticks := [0]
+	api.register_ai("test_custom_ai", func(_u, _dt, _en, _m):
+		ai_ticks[0] += 1)
+	var ai_unit = mgr._spawn_unit("mod_test_knight", 0, Vector3(-50.0, 0.0, 64.0))
+	ai_unit.has_move_order = false
+	ai_unit.attack_target = null
+	ai_unit._process(0.1)
+	check("pluggable AI handler runs on unit with matching ai_id", ai_ticks[0] >= 1)
+	ai_unit._die()
+
+	# --- Custom victory rule -------------------------------------------------
+	api.register_victory_rule("test_custom_win", func(_m): return "MOD VICTORY")
+	ml.active_victory_rule = "test_custom_win"
+	var vr = ml.evaluate_victory_rule(mgr)
+	check("custom victory rule evaluates via ModLoader", str(vr) == "MOD VICTORY")
+	ml.active_victory_rule = ""
+
+	# --- Declarative HUD button registration ---------------------------------
+	var btn_clicked := [false]
+	api.register_hud_button({
+		"id": "p15_test_btn",
+		"label": "Test Mod",
+		"tooltip": "Phase 15 test",
+		"callback": func(_m): btn_clicked[0] = true,
+	})
+	mgr.hud.rebuild_mod_buttons()
+	var mbtn = mgr.hud.mod_bar.find_child("ModBtn_p15_test_btn", true, false)
+	check("ModAPI.register_hud_button creates button in ModHudBar", mbtn != null)
+	if mbtn != null:
+		mbtn.pressed.emit()
+	check("mod HUD button callback invokes cleanly", btn_clicked[0])
+
+	# --- Map & terrain type registration + Diplomacy -------------------------
+	api.register_map("maps/arena_duel.json", "Arena Duel Test")
+	var gs = get_node_or_null("/root/GameSetup")
+	var found_mod_map := false
+	if gs != null:
+		for entry in gs.list_maps():
+			if str(entry.get("name", "")) == "Arena Duel Test":
+				found_mod_map = true
+	check("ModAPI.register_map adds map to GameSetup.list_maps()", found_mod_map)
+	api.register_terrain_type("lava_test", {"color": [1.0, 0.2, 0.0], "speed_mult": 0.2})
+	check("ModAPI.register_terrain_type adds terrain type to GameWorld",
+			GameWorld.terrain_types.has("lava_test"))
+	api.set_hostile(0, 1, false)
+	check("ModAPI.set_hostile overrides team hostility", not ml.are_hostile(0, 1))
+	ml.clear_diplomacy()
+	check("clearing diplomacy restores default hostility", ml.are_hostile(0, 1))
+
+	# Clean up all Phase 15 test registrations.
+	ml.clear_tag("test_p15")
+	UnitDataRef.TYPES.erase("mod_test_knight")
+	GameWorld.terrain_types.erase("lava_test")
+	mgr.hud.rebuild_mod_buttons()

@@ -38,6 +38,7 @@ var _grid_chars := {}
 signal terrain_changed
 
 var map_path := "res://data/terrain.json" # the map file currently loaded
+var victory_rule := "" # optional custom victory rule id from map JSON (Phase 15)
 
 
 func _ready() -> void:
@@ -54,9 +55,21 @@ func reload_map(path: String) -> void:
 	if cfg.is_empty():
 		print("[GameWorld] WARNING: could not load map '%s'" % path)
 		return
-	var overlay := _load_json("res://mods/terrain.json")
-	_deep_merge(cfg, overlay)
+	# Apply multi-mod terrain.json overlays (skipping base res://data/terrain.json
+	# when loading an alternate map so we don't clobber the chosen map).
+	var ml := get_node_or_null("/root/ModLoader")
+	if ml != null and ml.has_method("json_paths"):
+		for ov_path in ml.json_paths("terrain.json"):
+			if str(ov_path) == "res://data/terrain.json" or str(ov_path) == path:
+				continue
+			var ov := _load_json(str(ov_path))
+			if not ov.is_empty():
+				_deep_merge(cfg, ov)
+	else:
+		var overlay := _load_json("res://mods/terrain.json")
+		_deep_merge(cfg, overlay)
 	map_path = path
+	victory_rule = str(cfg.get("victory_rule", ""))
 
 	map_half = float(cfg.get("map_half", map_half))
 	cell_size = maxf(float(cfg.get("cell_size", cell_size)), 1.0)
@@ -67,6 +80,10 @@ func reload_map(path: String) -> void:
 	var types: Dictionary = cfg.get("types", {})
 	for key in types:
 		terrain_types[str(key)] = _parse_type(types[key])
+	if ml != null and ml.has_method("get_registered_terrain_types"):
+		var extra_types: Dictionary = ml.get_registered_terrain_types()
+		for ek in extra_types:
+			terrain_types[str(ek)] = _parse_type(extra_types[ek])
 	if terrain_types.is_empty():
 		terrain_types["grass"] = {"color": Color(0.6, 0.65, 0.55), "speed_mult": 1.0}
 
@@ -105,6 +122,10 @@ func reload_map(path: String) -> void:
 	_load_buildings(cfg)
 	_ready_done = true
 	terrain_changed.emit()
+
+
+func register_terrain_type(type_id: String, def: Dictionary) -> void:
+	terrain_types[type_id] = _parse_type(def)
 
 
 func _parse_type(t: Dictionary) -> Dictionary:

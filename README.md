@@ -124,8 +124,8 @@ All controls and camera bindings are configurable in `data/settings.json`
 
 | File | Contents |
 | --- | --- |
-| `PLAN.md` | Roadmap, phase history (Phases 1–14), and future work |
-| `MODDING.md` | How to edit units, abilities, maps/terrain, strings, and settings via `data/` + `mods/` JSON |
+| `PLAN.md` | Roadmap, phase history (Phases 1–15), and future work |
+| `MODDING.md` | Luanti-style mod packs, `ModAPI`, JSON data, maps, strings, and settings |
 | `PERFORMANCE.md` | Molecular-dynamics-inspired simulation optimisations and benchmarks |
 | `Contributions.md` | Attribution log of human and AI agent contributions |
 
@@ -135,13 +135,14 @@ Everything runs headless; no rendering is required for the self-test or
 simulation harnesses.
 
 ```
-# Full in-game self-test suite (terrain, mods, groups, pane, drag box, speed,
-# pause, settings, input regressions, spatial grid, order markers, ammo,
-# ranged toggles, squads, snipe, halt, formations, localization, heightfield,
-# buildings, morale/abilities, map reload, footprints, DnD, battle summary,
-# cursor-lock orbit, squad creation, line preview/single-rank, right-hand
-# slip pathfinding, cross-army collisions, soft-goal & squad attack orders):
-# 243 checks on the default map (241 on alternate maps via TW_MAP=...).
+# Full in-game self-test suite (Phases 2–15: terrain, mods, groups, pane,
+# drag box, speed, pause, settings, input regressions, spatial grid, order
+# markers, ammo, ranged toggles, squads, snipe, halt, formations, localization,
+# heightfield, buildings, morale/abilities, map reload, footprints, DnD, battle
+# summary, cursor-lock orbit, squad creation, line preview/single-rank,
+# right-hand slip pathfinding, cross-army collisions, soft-goal & squad attack
+# orders, ModLoader/ModAPI scripted modding):
+# 258 checks on the default map (256 on alternate maps via TW_MAP=...).
 TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
 # Run the self-test suite against an alternate map:
@@ -168,23 +169,32 @@ Test entry points:
 
 ## Architecture (short version)
 
+- `scripts/mod_loader.gd` (`ModLoader` autoload) & `scripts/mod_api.gd` —
+  Luanti-inspired mod pack discovery (`res://mods/`, `user://mods/`, `.pck`),
+  dependency ordering, event bus, and registration API (`register_unit`,
+  `register_ability_effect`, `register_ai`, `register_victory_rule`,
+  `register_hud_button`, `register_map`, `register_terrain_type`, `set_hostile`).
 - `menu/main_menu.gd` / `menu/main_menu.tscn` — pre-battle setup screen (map
   picker and per-team unit composition).
 - `scripts/game_setup.gd` (`GameSetup` autoload) — stores pre-battle map and
-  army composition choices and discovers maps under `data/maps/`.
+  army composition choices and discovers base + mod maps.
 - `scripts/game_world.gd` (`GameWorld` autoload) — map JSON loader, 3D
   heightfield (`height_at`), terrain speed queries, vertex-coloured terrain
   mesh, and `MultiMeshInstance3D` tree/rock decorations.
 - `scripts/unit_data.gd` — unit archetype registry merged from `data/units.json`
-  and `mods/units.json`.
+  and enabled mod overlays.
 - `scripts/settings.gd` — settings layer (`defaults → data/ → mods/`), key &
   mouse binding parser, and runtime `InputMap` registration for camera actions.
-- `scripts/loc.gd` — localization table loader (`data/strings.json` +
-  `mods/strings.json`) selected by `ui.language`.
-- `scripts/battle_manager.gd` — army & building spawning, selection/orders,
-  groups/squads, line & preset formations, HUD/unit panel/abilities/battle
-  summary, speed control, and simulation maintenance (grid rebuilds + parallel
-  target scans).
+- `scripts/loc.gd` — localization table loader (`data/strings.json` + mod
+  overlays) selected by `ui.language`.
+- `scripts/battle_manager.gd` — slim battle orchestrator coordinating spawning,
+  input, selection, orders, squads, and game loop.
+- `scripts/sim_scheduler.gd` — spatial-hash grid maintenance, stable `sim_index`
+  lookup, and `WorkerThreadPool` parallel target scans.
+- `scripts/formation_layout.gd` — pure line, block, and preset formation layout
+  & preview geometry.
+- `scripts/battle_hud.gd` — battle UI, unit/squad panel, ability bar, mod HUD
+  buttons, and battle-end summary overlay.
 - `scripts/squad_manager.gd` — full-screen drag-and-drop squad organiser with
   searchable unit picker.
 - `scripts/order_markers.gd` — pooled ground overlays for the selection: order

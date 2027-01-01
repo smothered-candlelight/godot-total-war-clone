@@ -96,12 +96,22 @@ static var TYPES := {
 
 static var _overlays_applied := false
 
+static func _mod_loader():
+	var ml := Engine.get_main_loop()
+	if ml is SceneTree and (ml as SceneTree).root != null:
+		return (ml as SceneTree).root.get_node_or_null("ModLoader")
+	return null
+
 static func ensure_overlays() -> void:
 	if _overlays_applied:
 		return
 	_overlays_applied = true
-	for path in ["res://data/units.json", "res://mods/units.json"]:
-		var f := FileAccess.open(path, FileAccess.READ)
+	var paths: Array = ["res://data/units.json", "res://mods/units.json"]
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("json_paths"):
+		paths = ml.json_paths("units.json")
+	for path in paths:
+		var f := FileAccess.open(str(path), FileAccess.READ)
 		if f == null:
 			continue
 		var text := f.get_as_text()
@@ -112,6 +122,11 @@ static func ensure_overlays() -> void:
 			continue
 		for type_id in parsed:
 			_apply_overlay(str(type_id), parsed[type_id])
+
+# Programmatic registration / override for scripted mods (ModAPI.register_unit).
+static func register_type(type_id: String, definition: Dictionary) -> void:
+	ensure_overlays()
+	_apply_overlay(type_id, definition)
 
 static func _apply_overlay(type_id: String, overlay) -> void:
 	if not (overlay is Dictionary):

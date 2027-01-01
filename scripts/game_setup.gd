@@ -26,10 +26,12 @@ func _init() -> void:
 		map_path = env_map
 
 
-# Every map database shipped with the project: the default terrain file plus
-# anything under res://data/maps/. Returns [{path, name}] sorted by display
-# name; `name` falls back to the file stem when the file has no "name" key.
+# Every map database shipped with the project plus maps provided by enabled mod
+# packs (`res://mods/<pack>/maps/`, `user://mods/`, or `api.register_map()`).
 func list_maps() -> Array:
+	var ml := get_node_or_null("/root/ModLoader")
+	if ml != null and ml.has_method("discover_maps"):
+		return ml.discover_maps(DEFAULT_MAP)
 	var out: Array = []
 	out.append(_map_entry(DEFAULT_MAP))
 	var dir := DirAccess.open("res://data/maps")

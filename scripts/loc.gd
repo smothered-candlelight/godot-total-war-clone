@@ -25,12 +25,23 @@ static var _loaded := false
 static var _tables := {} # language -> { key: String }
 
 
+static func _mod_loader():
+	var ml := Engine.get_main_loop()
+	if ml is SceneTree and (ml as SceneTree).root != null:
+		return (ml as SceneTree).root.get_node_or_null("ModLoader")
+	return null
+
+
 static func ensure_loaded() -> void:
 	if _loaded:
 		return
 	_loaded = true
-	for path in ["res://data/strings.json", "res://mods/strings.json"]:
-		var parsed := _load_json(path)
+	var paths: Array = ["res://data/strings.json", "res://mods/strings.json"]
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("json_paths"):
+		paths = ml.json_paths("strings.json")
+	for path in paths:
+		var parsed := _load_json(str(path))
 		for lang in parsed:
 			if not (parsed[lang] is Dictionary):
 				continue

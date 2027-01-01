@@ -199,6 +199,11 @@ func apply_parallel_results() -> void:
 
 
 static func _is_hostile(team_a: int, team_b: int) -> bool:
+	var ml := Engine.get_main_loop()
+	if ml is SceneTree and (ml as SceneTree).root != null:
+		var loader = (ml as SceneTree).root.get_node_or_null("ModLoader")
+		if loader != null and loader.has_method("are_hostile"):
+			return bool(loader.are_hostile(team_a, team_b))
 	return team_a != team_b
 
 

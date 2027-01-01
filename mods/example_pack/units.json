@@ -1,0 +1,33 @@
+{
+  "paladin": {
+    "display": "Paladins",
+    "color": [0.95, 0.85, 0.35],
+    "max_hp": 140,
+    "atk": 14,
+    "atk_rate": 1.0,
+    "atk_range": 2.8,
+    "ranged": false,
+    "speed": 5.2,
+    "armor": 0.25,
+    "charge_bonus": 1.4,
+    "morale": 100,
+    "body_size": [1.8, 1.7, 1.8],
+    "ai": "vanguard",
+    "bonus": {
+      "cavalry": 1.25
+    },
+    "abilities": [
+      {
+        "id": "holy_nova",
+        "name": "Holy Nova",
+        "description": "Heals nearby allies (+25 HP) and restores morale within 12 m",
+        "cooldown": 22.0,
+        "effect": {
+          "aoe_heal": 25.0,
+          "aoe_radius": 12.0,
+          "morale_restore": 25
+        }
+      }
+    ]
+  }
+}

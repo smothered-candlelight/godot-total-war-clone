@@ -1,24 +1,98 @@
 # Modding Guide
 
-The game is data-driven on purpose: **you can change almost everything by
-editing JSON files — no code required.** All moddable files live in `data/`,
-and an optional `mods/` overlay folder is merged on top at startup.
+The game is built around a **Luanti-inspired modding architecture** (`ModLoader`
++ `ModAPI`): you can tweak stats via plain JSON **or** ship multi-mod packs with
+dependencies, custom maps, custom 3D scenes, custom ability effects, pluggable
+unit AI, custom victory rules, declarative HUD buttons, and combat/lifecycle
+event hooks — without touching core engine scripts.
 
 ## Quick start
 
-| I want to... | Edit this file |
+| I want to... | Edit / create |
 | --- | --- |
-| Change unit stats, abilities, footprints, or colors | `data/units.json` |
-| Add a brand-new unit type | `data/units.json` |
+| Change unit stats, abilities, footprints, 3D scenes, or AI | `data/units.json` or `mods/<pack>/units.json` |
+| Add a brand-new unit type | `data/units.json` or `mods/<pack>/units.json` |
 | Change the default battlefield map | `data/terrain.json` |
-| Add a new selectable battlefield map | create `data/maps/<my_map>.json` |
-| Change camera / speed / UI / keys / language | `data/settings.json` |
-| Edit or translate UI strings | `data/strings.json` |
-| Keep personal tweaks without touching `data/` | create `mods/units.json`, `mods/terrain.json`, `mods/settings.json`, and/or `mods/strings.json` |
+| Add a new selectable battlefield map | `data/maps/<map>.json` or `mods/<pack>/maps/<map>.json` |
+| Change camera / speed / UI / keys / language | `data/settings.json` or `mods/<pack>/settings.json` |
+| Edit or translate UI strings | `data/strings.json` or `mods/<pack>/strings.json` |
+| Write a scripted mod pack (custom rules, AI, effects, hooks, HUD) | `mods/<pack>/mod.json` + `mods/<pack>/init.gd` (see `mods/example_pack/`) |
+| Drop in personal tweaks or `.pck` packs outside the repo | `user://mods/<pack>/`, `user://mods/*.pck`, or `mods/*.json` |
 
-Precedence: built-in defaults → `data/*.json` → `mods/*.json`. Later files
-win, and dictionaries are merged key-by-key (so you can override a single
-field).
+### Merge precedence (`ModLoader`)
+
+1. Built-in defaults
+2. `res://data/<file>.json`
+3. Enabled mod packs under `res://mods/<pack>/` and `user://mods/<pack>/` in
+   **topological dependency order** (`depends`, tie-broken by `load_order`, then `id`)
+4. Legacy flat overlays (`res://mods/<file>.json`, then `user://mods/<file>.json`)
+
+Later files win, and dictionaries merge key-by-key.
+
+## Mod Packs & Scripted Modding API (Phase 15)
+
+Create a folder under `res://mods/<mod_id>/` or `user://mods/<mod_id>/` with a
+`mod.json` manifest (see the ready-to-enable `mods/example_pack/`):
+
+```jsonc
+{
+  "id": "example_pack",
+  "name": "Example Scripted Mod Pack",
+  "version": "1.0.0",
+  "author": "you",
+  "description": "Adds paladins, AoE healing, vanguard AI, kill counter, and an arena map.",
+  "enabled": true,
+  "load_order": 100,
+  "depends": [],           // list of required mod IDs (sorted before this mod)
+  "entry_script": "init.gd" // optional GDScript implementing `func mod_init(api)`
+}
+```
+
+Any `units.json`, `settings.json`, `strings.json`, `terrain.json`, or
+`maps/*.json` inside an enabled mod pack is discovered and merged automatically.
+`.pck` / `.zip` resource packs placed in `user://mods/` are mounted automatically
+at startup.
+
+### `ModAPI` surface (`func mod_init(api)`)
+
+```gdscript
+extends RefCounted
+
+func mod_init(api) -> void:
+	# 1. Content registration
+	api.register_unit("my_unit", { ... })
+	api.register_terrain_type("lava", { "color": [1.0, 0.25, 0.0], "speed_mult": 0.3 })
+	api.register_map("maps/arena.json", "My Arena")
+
+	# 2. Custom ability effect keys (invoked when a unit uses an ability containing that key)
+	api.register_ability_effect("aoe_heal", func(caster, value, effect_dict, mgr):
+		...
+	)
+
+	# 3. Pluggable AI controllers (referenced via `"ai": "my_ai"` in units.json,
+	#    or register `"default_enemy"` to replace team 1's default AI globally)
+	api.register_ai("vanguard", func(unit, sim_delta, enemy, mgr):
+		...
+	)
+
+	# 4. Custom victory rules (selected via map JSON `"victory_rule"`,
+	#    settings `"battle.victory_rule"`, or `ModLoader.active_victory_rule`)
+	api.register_victory_rule("survive_60s", func(mgr):
+		return "SURVIVED!" if ... else false
+	)
+
+	# 5. Declarative HUD buttons & team diplomacy
+	api.register_hud_button({ "id": "my_btn", "label": "Info", "tooltip": "...", "callback": func(mgr): ... })
+	api.set_hostile(0, 2, false) # optional team alliance / hostility overrides
+
+	# 6. Lifecycle & combat event hooks (higher priority runs first)
+	#    Events: "battle_init", "unit_spawn", "before_damage" (mutable amount/cancel),
+	#            "after_damage", "unit_killed", "ability_used", "battle_tick", "battle_end"
+	api.register_hook("before_damage", func(ctx):
+		if ctx["defender"].type_id == "paladin":
+			ctx["amount"] *= 0.85
+	)
+```
 
 ## `data/units.json` — unit archetypes
 
@@ -70,8 +144,12 @@ Each top-level key is a unit type id. Fields:
   ],
 
   // Phase 13 physical footprint (optional; defaults to [1.6, 1.4, 1.6]):
-  "body_size":       [2.0, 1.6, 2.8]    // [width, height, depth] metres; scales 3D mesh
+  "body_size":       [2.0, 1.6, 2.8],   // [width, height, depth] metres; scales 3D mesh
                                         // and AABB collision/separation footprint
+
+  // Phase 15 extensible visuals & AI (all optional):
+  "scene":           "res://mods/my_pack/models/knight.tscn", // custom 3D model scene
+  "ai":              "vanguard"         // pluggable AI id registered via ModAPI.register_ai
 }
 ```
 
@@ -313,7 +391,7 @@ User-facing text lives in a swappable string database keyed by language code:
 From the project root (Windows):
 
 ```bat
-:: full headless self-test suite (243 checks on default map)
+:: full headless self-test suite (258 checks on default map)
 set TW_SELFTEST=1
 Godot_console.exe --headless --rendering-driver opengl3 --path .
 
@@ -337,18 +415,24 @@ In-game, press **F12** to save a screenshot to
 | File | Role |
 | --- | --- |
 | `menu/main_menu.gd` | Pre-battle setup UI (map & army composition picker) |
+| `scripts/mod_loader.gd` | `ModLoader` autoload: mod pack discovery, dependency sort, registries, event bus |
+| `scripts/mod_api.gd` | `ModAPI` facade passed to scripted mods' `mod_init(api)` |
 | `scripts/game_setup.gd` | `GameSetup` autoload: pre-battle choices & map discovery |
 | `scripts/game_world.gd` | `GameWorld` autoload: map JSON, heightfield, terrain mesh & decorations |
-| `scripts/unit_data.gd` | Unit archetype registry + JSON overlay merging |
+| `scripts/unit_data.gd` | Unit archetype registry + multi-mod JSON overlay merging |
 | `scripts/settings.gd` | Settings layer (`defaults → data/ → mods/`) + binding parser |
-| `scripts/loc.gd` | Localization string loader (`data/strings.json` + `mods/strings.json`) |
-| `scripts/unit.gd` | One unit: movement, AABB separation, combat, morale, abilities |
+| `scripts/loc.gd` | Localization string loader (`data/strings.json` + mod overlays) |
+| `scripts/unit.gd` | One unit: movement, AABB separation, combat hooks, morale, abilities, pluggable AI |
 | `scripts/building.gd` | Static destructible building subclass of `Unit` |
-| `scripts/battle_manager.gd` | Spawning, input, selection, orders, squads, formations, HUD, sim loop |
+| `scripts/battle_manager.gd` | Battle orchestrator: spawning, input, selection, orders, squads, loop |
+| `scripts/sim_scheduler.gd` | Spatial-hash grid maintenance, stable `sim_index` map, parallel target scans |
+| `scripts/formation_layout.gd` | Pure line/block/preset formation & preview geometry engine |
+| `scripts/battle_hud.gd` | HUD, unit/squad panel, ability bar, mod buttons, battle summary overlay |
 | `scripts/squad_manager.gd` | Full-screen drag-and-drop squad organiser overlay |
 | `scripts/order_markers.gd` | Pooled 3D ground order arrows and ranged weapon-range bands |
 | `scripts/sim_grid.gd` | Linked-cell spatial hash grid + parallel worker scan chunk |
-| `battle_camera.gd` | Yaw-plane RTS camera (settings-driven) |
+| `battle_camera.gd` | Yaw-plane RTS camera (settings-driven, cursor-locked orbit) |
+| `mods/example_pack/` | Example scripted mod pack (disabled by default) |
 | `data/units.json` | Shipped unit stats, abilities, and footprints |
 | `data/terrain.json` | Default battlefield map (*Green Fields*) |
 | `data/maps/*.json` | Additional selectable battlefields |

@@ -1,0 +1,22 @@
+{
+  "name": "Arena Duel (Example Mod)",
+  "map_half": 60.0,
+  "cell_size": 4.0,
+  "spawn_x": 36.0,
+  "types": {
+    "grass": { "color": [0.68, 0.62, 0.46], "speed_mult": 1.0 },
+    "rough": { "color": [0.54, 0.46, 0.34], "speed_mult": 0.8 },
+    "road":  { "color": [0.76, 0.70, 0.58], "speed_mult": 1.3 }
+  },
+  "roads": [
+    { "points": [[-60.0, 0.0], [60.0, 0.0]], "half_width": 3.0 }
+  ],
+  "hills": [
+    { "x": 0.0, "z": 0.0, "radius": 16.0, "height": 2.4 }
+  ],
+  "buildings": [],
+  "patches": [
+    { "x": 0.0, "z": -32.0, "radius": 10.0, "type": "rough" },
+    { "x": 0.0, "z": 32.0, "radius": 10.0, "type": "rough" }
+  ]
+}

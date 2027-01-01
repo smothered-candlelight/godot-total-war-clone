@@ -451,17 +451,52 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   temporary `tw_smdiag.gd`; added `Contributions.md` and free GitHub Actions CI
   (`.github/workflows/ci.yml`).
 
+## Phase 14.1 (shipped): modular refactor, full UI localization, CI hardening
+
+- Split `scripts/battle_manager.gd` (3,028 → ~815 lines) into three dedicated
+  modules: `scripts/sim_scheduler.gd`, `scripts/formation_layout.gd`, and
+  `scripts/battle_hud.gd`, keeping all existing hooks and test entry points
+  compatible.
+- Localized all remaining panel headers, tooltips, and human-readable ability
+  effect summaries in `data/strings.json`.
+- Synced `data/settings.json` and `scripts/settings.gd` (`orbit_lock_cursor`,
+  `autoshot_enabled`, full camera/marker defaults), normalized legacy CRLF
+  files to LF, fixed fresh-checkout `preload`s in `game_setup.gd` /
+  `main_menu.gd`, and verified green GitHub Actions CI across all 4 maps.
+
+## Phase 15 (shipped): Luanti-inspired modding engine foundation
+
+- **`ModLoader` autoload (`scripts/mod_loader.gd`) & `ModAPI` (`scripts/mod_api.gd`)**:
+  - Multi-mod pack discovery under `res://mods/<pack>/` and `user://mods/<pack>/`
+    plus automatic `.pck`/`.zip` mounting and backward-compatible flat overlays.
+  - Topological dependency sorting (`depends`, `load_order`, `id`) with graceful
+    skipping on missing/cyclic dependencies.
+  - Layered multi-mod merging across `units.json`, `settings.json`,
+    `strings.json`, `terrain.json`, and mod-shipped `maps/*.json`.
+  - Scripted mod entry point (`"entry_script": "init.gd"` → `mod_init(api)`)
+    exposing `register_unit`, `register_terrain_type`, `register_map`,
+    `register_ability_effect`, `register_ai`, `register_victory_rule`,
+    `register_hud_button`, `set_hostile`, and a priority-ordered event bus
+    (`battle_init`, `unit_spawn`, `before_damage` with cancel/scale,
+    `after_damage`, `unit_killed`, `ability_used`, `battle_tick`, `battle_end`).
+- **Data-driven 3D models & pluggable AI (`scripts/unit.gd`)**: units may
+  specify `"scene": "res://..."` for custom 3D `PackedScene` visuals (falling
+  back to procedural boxes) and `"ai": "<ai_id>"` for custom AI controllers.
+- **Example scripted mod pack (`mods/example_pack/`)**: disabled by default;
+  demonstrates a custom Paladin unit, AoE heal ability effect, Vanguard AI,
+  kill-counter hooks, HUD button, and custom arena map.
+- Self-test suite expanded to **258 checks** (256 on alternate maps).
+
 ## Longer-term roadmap
 
-1. **Modding API / Luanti-style extensibility**: split `battle_manager.gd` into
-   focused services (`formations`, `hud`, `squads`, `sim_scheduler`), add a mod
-   manifest/loader (`mods/<mod_id>/mod.json` + optional GDScript hooks), event
-   bus (`on_unit_spawn`, `on_hit`, `on_ability`, `on_battle_start/end`), and
-   data-driven meshes/AI/UI registration.
+1. **Modding UI & Sandboxing**: in-game Mod Manager screen (toggle/reorder mod
+   packs without editing `mod.json`), declarative mod-menu tabs, and optional
+   sandboxed scripting (Lua/WASM GDExtension) for untrusted community mods.
 2. **Army distinguishability**: separate team identity (tint/banner/border)
    from unit-type colour (`_team_tint()` currently only darkens team 1 by 35%).
 3. **Kiting toggle** (`battle.kite_on_volley`): separate stand-off repositioning
    mode for fast skirmishers (distinct from `VOLLEY` hold-ground).
 4. **Visible arrow/javelin projectiles**: pooled instanced projectiles instead
    of instant damage.
-5. **Kill/casualty tracking** in the battle summary and mounted cavalry visuals.
+5. **Kill/casualty tracking** in the battle summary, undefended-settlement
+   victory rules, and mounted cavalry visuals.

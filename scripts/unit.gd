@@ -92,6 +92,8 @@ var squad_id: int = -1
 # can order attacks against but which auto-targeting ignores. They block
 # movement through their `sep_radius` and fight back with their own attack.
 var is_building: bool = false
+# Optional pluggable AI behavior id from `units.json` -> `"ai"` (Phase 15).
+var ai_id: String = ""
 var sep_radius: float = SEPARATION_RADIUS # largest footprint half-extent (queries)
 # Collision footprint half-extents (x, z) including SEP_MARGIN — set from the
 # unit type's `body_size` in setup(). Defaults match a 1.6m foot soldier.
@@ -145,6 +147,7 @@ func setup(p_type_id: String, p_team: int) -> void:
 		volley_mode = bool(data["default_volley"])
 	if data.has("default_snipe"):
 		snipe_mode = bool(data["default_snipe"])
+	ai_id = str(data.get("ai", ""))
 	_apply_body_size(data)
 	_build_visuals(data)
 
@@ -165,6 +168,21 @@ func _apply_body_size(data: Dictionary) -> void:
 
 
 func _build_visuals(data: Dictionary) -> void:
+	# Data-driven 3D model support (Phase 15): if the unit definition specifies
+	# a PackedScene path (`"scene": "res://..."`), instantiate it as the visual
+	# body; fall back cleanly to the procedural box/house mesh otherwise.
+	var scene_path := str(data.get("scene", "")).strip_edges()
+	if not scene_path.is_empty() and ResourceLoader.exists(scene_path):
+		var packed = load(scene_path)
+		if packed is PackedScene:
+			var model = (packed as PackedScene).instantiate()
+			if model is Node3D:
+				model.name = "CustomModel"
+				add_child(model)
+				_blob = model as MeshInstance3D if model is MeshInstance3D else null
+				_build_ring_and_label(data)
+				_refresh_label()
+				return
 	if is_building:
 		_build_building_visuals(data)
 		_build_ring_and_label(data)
@@ -383,7 +401,7 @@ func _resolve_enemy(chase_range: float):
 
 	# Fast path: cached enemy still close enough to be worth keeping.
 	if cached_enemy != null and is_instance_valid(cached_enemy) \
-			and not cached_enemy.dead and cached_enemy.team != team \
+			and not cached_enemy.dead and _is_hostile_to(cached_enemy.team) \
 			and not cached_enemy.is_building \
 			and _tgt_timer > 0.0 \
 			and global_position.distance_to(cached_enemy.global_position) <= chase_range + TARGET_KEEP_MARGIN:
@@ -401,6 +419,17 @@ func _request_scan(chase_range: float) -> void:
 		cached_enemy = _nearest_enemy(chase_range)
 
 
+func _mod_loader():
+	return get_node_or_null("/root/ModLoader")
+
+
+func _is_hostile_to(other_team: int) -> bool:
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("are_hostile"):
+		return bool(ml.are_hostile(team, other_team))
+	return team != other_team
+
+
 func _nearest_enemy(max_range: float):
 	# Standalone brute-force fallback (no manager): used by `-s` test runs.
 	var best: Node3D = null
@@ -408,7 +437,7 @@ func _nearest_enemy(max_range: float):
 	for u in get_tree().get_nodes_in_group("units"):
 		var other := u as Unit
 		if other == null or not is_instance_valid(other) or other.dead \
-				or other.team == team or other.is_building:
+				or not _is_hostile_to(other.team) or other.is_building:
 			continue
 		var d := global_position.distance_to(other.global_position)
 		if d < best_dist:
@@ -478,7 +507,7 @@ func _process(delta: float) -> void:
 		# Both melee and ranged hits go through resolve_hit() so armor,
 		# armor_piercing (e.g. Javelins), and dodge work uniformly; melee-only
 		# parry/block are gated by the `melee` flag inside resolve_hit().
-		enemy.resolve_hit(raw, type_id, not is_ranged)
+		enemy.resolve_hit(raw, type_id, not is_ranged, self)
 	if enemy != null and in_weapon_range and not has_move_order and not routed:
 		_face_towards(enemy.global_position)
 
@@ -527,11 +556,23 @@ func _process(delta: float) -> void:
 	elif enemy != null and not in_weapon_range and not is_ranged and not routed:
 		# Chase a melee-band enemy that is out of weapon range.
 		_move_towards(enemy.global_position, move_speed, sim_delta, sep_imp)
-	elif team == 1 and not has_move_order and not routed:
-		# Simple enemy AI: advance toward the nearest player unit.
-		var prey = _resolve_enemy(200.0)
-		if prey:
-			_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp)
+	elif not has_move_order and not routed:
+		# Pluggable AI (Phase 15): check unit-specific `ai_id`, or `"default_enemy"`
+		# override for team 1; fall back to the built-in enemy advance.
+		var ml = _mod_loader()
+		var ai_fn = null
+		if ml != null and ml.has_method("get_ai"):
+			if not ai_id.is_empty():
+				ai_fn = ml.get_ai(ai_id)
+			elif team == 1:
+				ai_fn = ml.get_ai("default_enemy")
+		if ai_fn is Callable and (ai_fn as Callable).is_valid():
+			(ai_fn as Callable).call(self, sim_delta, enemy, _mgr)
+		elif team == 1:
+			# Simple enemy AI: advance toward the nearest hostile unit.
+			var prey = _resolve_enemy(200.0)
+			if prey:
+				_move_towards(prey.global_position, move_speed * 0.6, sim_delta, sep_imp)
 
 	_label_timer -= delta
 	if _label_timer <= 0.0:
@@ -661,7 +702,7 @@ func separation_push_from(other) -> Vector3:
 # reduction, reduced by the attacker's armor_piercing) and morale erosion from
 # the wounds taken. `attacker_type` names the struck-from type so its
 # armor_piercing is read; "" pierces nothing.
-func resolve_hit(raw: float, attacker_type: String, melee: bool) -> void:
+func resolve_hit(raw: float, attacker_type: String, melee: bool, attacker = null) -> void:
 	if dead:
 		return
 	var d: Dictionary = UnitData.get_data(type_id)
@@ -679,7 +720,29 @@ func resolve_hit(raw: float, attacker_type: String, melee: bool) -> void:
 			float(UnitData.get_data(attacker_type).get("armor_piercing", 0.0))
 			if attacker_type != "" else 0.0, 0.0, 1.0)
 	var armor := effective_armor() * (1.0 - pierce)
-	take_damage(raw * (1.0 - clampf(armor, 0.0, 0.9)))
+	var final_dmg := raw * (1.0 - clampf(armor, 0.0, 0.9))
+	# Mod combat hook (Phase 15): mods may inspect, scale, or cancel damage.
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("emit_hook"):
+		var ctx := {
+			"attacker": attacker,
+			"defender": self,
+			"amount": final_dmg,
+			"melee": melee,
+			"cancel": false,
+		}
+		ml.emit_hook("before_damage", ctx)
+		if bool(ctx.get("cancel", false)):
+			return
+		final_dmg = maxf(float(ctx.get("amount", final_dmg)), 0.0)
+	take_damage(final_dmg, attacker)
+	if ml != null and ml.has_method("emit_hook"):
+		ml.emit_hook("after_damage", {
+			"attacker": attacker,
+			"defender": self,
+			"amount": final_dmg,
+			"melee": melee,
+		})
 
 
 func effective_armor() -> float:
@@ -702,7 +765,7 @@ func _update_routed(enemy, sim_delta: float) -> void:
 			routed = false
 
 
-func take_damage(amount: float) -> void:
+func take_damage(amount: float, killer = null) -> void:
 	if dead:
 		return
 	hp -= amount
@@ -712,7 +775,7 @@ func take_damage(amount: float) -> void:
 	if not routed and morale <= MORALE_ROUT and not is_building:
 		routed = true
 	if hp <= 0.0:
-		_die()
+		_die(killer)
 
 
 # --- Abilities (Phase 12) ---------------------------------------------------
@@ -753,6 +816,13 @@ func use_ability(ab: Dictionary) -> bool:
 			buffs["speed_mult"] = {"mult": float(eff["speed_mult"]), "until": _clock + dur}
 		if eff.has("armor_add"):
 			buffs["armor_add"] = {"add": float(eff["armor_add"]), "until": _clock + dur}
+	# Custom mod-registered ability effects (Phase 15).
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("get_ability_effect"):
+		for k in eff.keys():
+			var handler = ml.get_ability_effect(str(k))
+			if handler is Callable and (handler as Callable).is_valid():
+				(handler as Callable).call(self, eff[k], eff, _mgr)
 	return true
 
 
@@ -762,7 +832,9 @@ func _buff_clock_reset() -> void:
 			buffs.erase(k)
 
 
-func _die() -> void:
+func _die(killer = null) -> void:
+	if dead:
+		return
 	dead = true
 	set_selected(false)
 	has_move_order = false
@@ -771,6 +843,13 @@ func _die() -> void:
 	order_ranged = false
 	if _label != null:
 		_label.visible = false
-	var tween := create_tween()
-	tween.tween_property(_blob, "scale", Vector3(0.1, 0.1, 0.1), 0.4)
-	tween.tween_callback(queue_free)
+	var ml = _mod_loader()
+	if ml != null and ml.has_method("emit_hook"):
+		ml.emit_hook("unit_killed", {"unit": self, "killer": killer, "mgr": _mgr})
+	var visual: Node3D = _blob if _blob != null else get_node_or_null("CustomModel") as Node3D
+	if visual != null:
+		var tween := create_tween()
+		tween.tween_property(visual, "scale", Vector3(0.1, 0.1, 0.1), 0.4)
+		tween.tween_callback(queue_free)
+	else:
+		queue_free()
