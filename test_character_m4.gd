@@ -12,6 +12,9 @@ extends SceneTree
 
 const CharacterRegistry := preload("res://scripts/character/character_registry.gd")
 const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
+const CharacterAssembler := preload("res://scripts/character/character_assembler.gd")
+const GNMFullBackend := preload("res://scripts/character/gnm_full_backend.gd")
+const GNMPlaceholderFactory := preload("res://scripts/character/gnm_placeholder_factory.gd")
 const CharacterCreatorScene := preload("res://menu/character_creator.tscn")
 const LauncherScene := preload("res://menu/launcher.tscn")
 const SettingsPanelScript := preload("res://scripts/settings_panel.gd")
@@ -50,6 +53,20 @@ func _run_e2e() -> void:
 	cc._on_roll_procedural()
 	cc._on_morph_changed("height", 0.95)
 	cc._on_slot_changed("torso", "armor_han_lamellar")
+	cc._on_gnm352_changed("body_000", 1.75)
+	# Verify L<->R Symmetry toggle mirrors skel_left_arm -> skel_right_arm when enabled,
+	# and leaves counterpart untouched when disabled!
+	cc._gnm352_symmetry_toggle.button_pressed = true
+	cc._on_gnm352_changed("skel_left_arm", 1.40)
+	var fw_sym: Dictionary = cc._working_preset.get("gnm_full_weights", {}) as Dictionary
+	_check("GNM 352 L<->R Symmetry mirrors newly changed skel_left_arm to skel_right_arm",
+			absf(float(fw_sym.get("skel_right_arm", 0.0)) - 1.40) < 0.001)
+	cc._gnm352_symmetry_toggle.button_pressed = false
+	cc._on_gnm352_changed("skel_left_leg", 1.10)
+	fw_sym = cc._working_preset.get("gnm_full_weights", {}) as Dictionary
+	_check("GNM 352 L<->R Symmetry off allows asymmetric skel_left_leg without touching skel_right_leg",
+			absf(float(fw_sym.get("skel_left_leg", 0.0)) - 1.10) < 0.001
+			and absf(float(fw_sym.get("skel_right_leg", 0.0))) < 0.001)
 	cc._working_preset["display_name"] = "General Test E2E"
 	var saved: Dictionary = CharacterRegistry.save_custom_preset(cc._working_preset, false)
 	var custom_pid := int(saved.get("preset_id", -1))
@@ -61,12 +78,78 @@ func _run_e2e() -> void:
 	CharacterRegistry.reload_overlays()
 	CharacterRegistry.load_custom_characters_from(tmp_path)
 	var reloaded := CharacterRegistry.get_by_id(custom_pid)
-	_check("Reloaded custom preset retains display_name, height, and lamellar torso",
+	var reloaded_fw: Dictionary = reloaded.get("gnm_full_weights", {}) as Dictionary
+	_check("Reloaded custom preset retains display_name, height, lamellar torso, and GNM 352 weights",
 			str(reloaded.get("display_name", "")) == "General Test E2E"
 			and absf(float((reloaded.get("gnm_weights", {}) as Dictionary).get("height", 0.0)) - 0.95) < 0.01
-			and str((reloaded.get("outfit_slots", {}) as Dictionary).get("torso", "")) == "armor_han_lamellar")
+			and str((reloaded.get("outfit_slots", {}) as Dictionary).get("torso", "")) == "armor_han_lamellar"
+			and str(reloaded.get("morph_backend", "")) == "full_gnm_godot"
+			and absf(float(reloaded_fw.get("body_000", 0.0)) - 1.75) < 0.01)
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
 	cc.queue_free()
+
+	# 1c. Pure-Godot Full GNM v4 (352-morph + 64-joint rest + LBS) Backend & MakeHuman CC0 Assets
+	_check("GNMFullBackend loads compact binary basis with all 352 official GNM v4 modes & annotations",
+			GNMFullBackend.is_available() and GNMFullBackend.get_mode_count() == 352
+			and GNMFullBackend.get_mode_description("body_000").contains("Weight")
+			and GNMFullBackend.get_mode_description("skel_left_arm").contains("Left Upper Arm")
+			and GNMFullBackend.get_mirror_mode("skel_left_arm") == "skel_right_arm")
+	var full_base := GNMFullBackend.bake_full_gnm_body({}, {}, 0, "neutral")
+	var full_morph := GNMFullBackend.bake_full_gnm_body({"body_000": 2.2, "face_000": 2.0, "skel_head": 1.8}, {}, 0, "male")
+	var b_verts: PackedVector3Array = (full_base["mesh"] as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var m_verts: PackedVector3Array = (full_morph["mesh"] as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var max_vdiff := 0.0
+	for vi in mini(b_verts.size(), m_verts.size()):
+		max_vdiff = maxf(max_vdiff, b_verts[vi].distance_to(m_verts[vi]))
+	var j_deltas: Dictionary = full_morph.get("runtime_joint_deltas", {}) as Dictionary
+	var head_sc: Vector3 = full_morph.get("head_scale_vec", Vector3.ONE) as Vector3
+	_check("GNMFullBackend morphs vertices (>1 cm), computes 64-joint rest deltas, and head scale",
+			max_vdiff > 0.01 and j_deltas.size() > 10 and (full_morph["mesh"] as ArrayMesh).get_surface_count() == 6
+			and head_sc.length() > Vector3.ONE.length() * 1.05)
+
+	# Verify soft clothing deforms seamlessly with Full GNM 352 displacement field!
+	var tunic_base := OutfitRegistry.get_mesh("tunic_militia_cloth", 0)
+	var tunic_def := GNMFullBackend.deform_soft_outfit_mesh("tunic_militia_cloth", tunic_base, full_morph["vertex_deltas"] as PackedVector3Array)
+	var tv0: PackedVector3Array = tunic_base.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var tv1: PackedVector3Array = tunic_def.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var max_cdiff := 0.0
+	for vi in mini(tv0.size(), tv1.size()):
+		max_cdiff = maxf(max_cdiff, tv0[vi].distance_to(tv1[vi]))
+	_check("GNMFullBackend deforms soft clothing meshes (>2 cm under body_000=+2.2)",
+			tunic_def != null and max_cdiff > 0.02 and tunic_def.surface_get_material(0) != null)
+
+	var test_skel := GNMPlaceholderFactory.create_skeleton()
+	GNMFullBackend.apply_morphed_joint_rests(test_skel, j_deltas)
+	var arm_idx := test_skel.find_bone("upperarm_r")
+	if arm_idx >= 0:
+		test_skel.set_bone_pose_rotation(arm_idx, Quaternion(Vector3(0.0, 0.0, 1.0), 0.9))
+	var lbs_mesh := GNMFullBackend.evaluate_lbs_pose(full_morph["mesh"] as ArrayMesh, test_skel)
+	var lbs_verts: PackedVector3Array = lbs_mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] if lbs_mesh != null else PackedVector3Array()
+	var max_lbs_diff := 0.0
+	for vi in mini(m_verts.size(), lbs_verts.size()):
+		max_lbs_diff = maxf(max_lbs_diff, m_verts[vi].distance_to(lbs_verts[vi]))
+	_check("GNMFullBackend pure-Godot LBS deforms skinned mesh vertices under joint rotation",
+			lbs_mesh != null and max_lbs_diff > 0.05)
+	test_skel.free()
+
+	var skin_tex := load("res://assets/textures/gnm_skin_albedo.png") as Texture2D
+	var eye_tex := load("res://assets/textures/gnm_eye_albedo.png") as Texture2D
+	_check("Remapped MakeHuman CC0 skin & eye textures load cleanly",
+			skin_tex != null and skin_tex.get_width() >= 512 and eye_tex != null and eye_tex.get_width() >= 256)
+
+	var mh_oids := [
+		"tunic_militia_cloth", "robe_zhuge_liang_crane", "trousers_cloth",
+		"riding_boots_cavalry", "helmet_bronze_corinthian", "helmet_dragon_warrior",
+		"hair_topknot_officer", "hair_short_crop"
+	]
+	var mh_ok := true
+	for oid in mh_oids:
+		var m0 := OutfitRegistry.get_mesh(oid, 0)
+		var m2 := OutfitRegistry.get_mesh(oid, 2)
+		if m0 == null or m2 == null or m0.get_surface_count() == 0 or m2.get_surface_count() == 0:
+			mh_ok = false
+			print("  [MH MISSING] ", oid)
+	_check("All 8 MakeHuman CC0 outfits load cleanly at LOD 0 and LOD 2", mh_ok)
 
 	# 1b. Mod Launch Menu exposes Character Creator button & Unique Characters list
 	#     containing both historical presets and newly created custom characters
@@ -90,8 +173,9 @@ func _run_e2e() -> void:
 	# 2. SettingsPanel exposes Character & LOD section
 	var sp := SettingsPanelScript.new()
 	root.add_child(sp)
-	_check("SettingsPanel renders Character & LOD knobs",
-			sp._widgets.has("character.lod0_dist")
+	_check("SettingsPanel renders Character & LOD knobs (including morph_backend)",
+			sp._widgets.has("character.morph_backend")
+			and sp._widgets.has("character.lod0_dist")
 			and sp._widgets.has("character.lod0_max_rigs")
 			and sp._widgets.has("character.bakes_per_frame")
 			and sp._widgets.has("character.portrait_3d_enabled"))
@@ -174,8 +258,11 @@ func _run_e2e() -> void:
 	usp.unit = guan_yu
 	root.add_child(usp)
 	usp.refresh(true)
-	_check("UnitStatsPanel displays named character identity & equipped Green Dragon Blade",
-			usp._gear_lbl != null
+	_check("UnitStatsPanel displays named character identity, title, & equipped Green Dragon Blade",
+			guan_yu.get_display_name().contains("Guan Yu")
+			and usp._title_lbl != null
+			and usp._title_lbl.text.contains("Guan Yu")
+			and usp._gear_lbl != null
 			and usp._gear_lbl.text.contains("Guan Yu")
 			and usp._gear_lbl.text.contains("Green Dragon"))
 	usp.queue_free()

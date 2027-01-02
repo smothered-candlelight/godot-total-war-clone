@@ -15,15 +15,20 @@ Modifications (per Apache License 2.0 Section 4(b)):
      surfaces (`skin`, `left_eye`, `right_eye`, `upper_teeth_and_gums`,
      `lower_teeth_and_gums`, `tongue`), 48 skeletal deformation joints (with
      finger skinning weights folded into `left_hand` / `right_hand` and all
-     24 twist helper bones preserved), and 16 transferred GNM identity and
-     facial expression shape keys (`body_000..005`, `face_000..005`,
-     `expr_brow_furrow`, `expr_jaw_shout`, `expr_eye_squint`, `expr_sneer`).
+     24 twist helper bones preserved), and 28 transferred GNM identity and
+     facial expression shape keys (`body_000..005`, 18 semantic face sculpt
+     keys, `expr_brow_furrow`, `expr_jaw_shout`, `expr_eye_squint`, `expr_sneer`).
   2. `gnm_body_lod1.glb` — Decimated to 3,699 triangles (single surface, 0 shape
      keys, 48 joints, max 4 normalized influences per vertex).
-  3. `gnm_body_lod2.glb` — Decimated to 1,109 triangles (single surface, 0 shape
+  3. `gnm_body_lod2.glb` — Decimated to 460 triangles (single surface, 0 shape
      keys, 48 joints, max 2 normalized influences per vertex for GPU bone-matrix
      instanced skinning).
-  4. `gnm_metadata.json` — Export summary metadata (triangle counts, bone counts,
+  4. `gnm_full_basis.bin` — Compact zlib-compressed sparse int16 binary pack
+     encoding all 352 official GNM v4 identity modes (`skel_*`, `body_000..099`,
+     `face_000..099`, `hand_000..007`, `eyes_000..002`, `teeth_000..079`) and
+     the full 352x64x3 `joint_identity_basis` for pure-Godot parametric
+     modeling and Linear Blend Skinning (LBS).
+  5. `gnm_metadata.json` — Export summary metadata (triangle counts, bone counts,
      and shape-key names).
 
 Academic Citation:

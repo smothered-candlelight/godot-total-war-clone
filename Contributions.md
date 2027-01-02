@@ -234,6 +234,41 @@ Phase 14 bug fixes & cleanup, and CI setup:
     `test_character_m4.gd`) plus third-party license documentation
     (`THIRD_PARTY_LICENSES.md`).
 
+- **Phase 26 — Pure-Godot Full GNM v4 (352-Morph + LBS) Backend & MakeHuman CC0 Textures/Outfits**:
+  - Exported `assets/gnm/gnm_full_basis.bin` (2.54 MB zlib-compressed sparse
+    int16 pack of all 352 official Google GNM v4 identity modes + 64-joint
+    `joint_identity_basis`) and implemented `scripts/character/gnm_full_backend.gd`
+    to perform full 352-mode vertex morphing, 64-joint rest-pose computation,
+    bitmask culling, and Linear Blend Skinning (LBS) directly in Godot with
+    zero Python at runtime.
+  - Added selectable `character.morph_backend` (`fast_curated` vs
+    `full_gnm_godot`) in `data/settings.json` / `scripts/settings_panel.gd` and
+    added a live Backend toggle + searchable/categorized **`GNM 352`** tab to
+    `menu/character_creator.gd`.
+  - Remapped MakeHuman Community CC0 skin (`bobby_03_young_female_hairless`)
+    and eye (`mindfront_brown_eye_02`) textures onto Google GNM v4's 6-UDIM
+    surfaces (`assets/textures/gnm_skin_albedo.png`, `gnm_eye_albedo.png`) and
+    wired per-surface textured skin/eye/teeth/tongue materials in
+    `character_assembler.gd`.
+  - Fitted, GNM-skinned, and integrated 8 textured MakeHuman Community CC0
+    clothing, helmet, and hair assets (`assets/outfits/makehuman/*.glb` +
+    `lod2/*.glb`) with automatic glTF `Skin` bind-index remapping and embedded
+    PBR material preservation in `scripts/character/outfit_registry.gd`.
+  - Added anatomical auto-annotations for all 352 modes in `gnm_full_basis.bin`,
+    a `L↔R Symmetry` mirroring toggle in `menu/character_creator.gd`, soft
+    clothing surface deformation + head-gear scaling for Full GNM 352 in
+    `gnm_full_backend.gd`, and built-in historical preset **Diaochan**
+    (`preset_id: 104`) with 4 original Han-style meshes (`assets/outfits/diaochan/`).
+- **Phase 27 — Game MCP Server, Opt-In Godot Bridge & Agent-vs-Agent Arena**:
+  - Added opt-in localhost `MCPBridge` autoload (`scripts/mcp_bridge.gd`)
+    supporting team-scoped Blue/Red orders, async WEGO `step_simulation`,
+    real-time pacing, ASCII tactical map, Character Creator live sculpting, and
+    config-gated QA telemetry (`TW_MCP_ENABLE_QA=1`).
+  - Added zero-dependency Python stdlib MCP stdio server
+    (`tools/tw_mcp_server.py`, `tools/tw_mcp_client.py`), WEGO/real-time
+    Agent-vs-Agent match runner (`tools/agent_arena.py`), end-to-end MCP test
+    suite (`tools/test_mcp_e2e.py`), and `MCP.md`.
+
 ---
 
 ## Third-Party Asset Creators & Libraries
@@ -243,3 +278,4 @@ Full license texts and modification notices are documented in
 
 - **Google Research / Google LLC** — [Google GNM (Generative aNthropometric Model) v4.0](https://huggingface.co/google/gnm-v4) (`v4_0/gnm_body.npz`), licensed under **Apache License 2.0** (`assets/gnm/LICENSE-APACHE-2.0.txt`, `assets/gnm/NOTICE.txt`).
 - **Tomás Laulhé (`@Quaternius`)** — [Universal Animation Library 1 & 2 (Standard)](https://quaternius.com), [Medieval Weapons Pack](https://quaternius.com/packs/medievalweapons.html), and [Ultimate RPG Items Pack](https://quaternius.com/packs/ultimaterpg.html), dedicated under **CC0 1.0 Universal** (`assets/animations/LICENSE-CC0-1.0.txt`, `assets/outfits/quaternius/LICENSE-CC0-1.0.txt`).
+- **MakeHuman Community Contributors** (`bobby_03`, `mindfront`, `donitz`, `rehmanpolanski`, `grinsegold`, `culturalibre`, `cortu`, and the MakeHuman Project base mesh team) — [MakeHuman Community Asset Packs](https://static.makehumancommunity.org/assets/assetpacks/index.html) (`skins01`, `eyes01`, `suits02`, `hats02`, `hair01`), dedicated under **CC0 1.0 Universal** (`assets/textures/LICENSE-CC0-1.0.txt`, `assets/outfits/makehuman/LICENSE-CC0-1.0.txt`).

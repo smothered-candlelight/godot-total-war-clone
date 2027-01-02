@@ -15,6 +15,7 @@ extends Control
 # ---------------------------------------------------------------------------
 
 const Loc := preload("res://scripts/loc.gd")
+const Settings := preload("res://scripts/settings.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const CharacterDNA := preload("res://scripts/character/character_dna.gd")
 const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
@@ -22,6 +23,7 @@ const CharacterRegistry := preload("res://scripts/character/character_registry.g
 const AnimationRegistry := preload("res://scripts/character/animation_registry.gd")
 const AppearanceStore := preload("res://scripts/character/appearance_store.gd")
 const GNMPlaceholderFactory := preload("res://scripts/character/gnm_placeholder_factory.gd")
+const GNMFullBackend := preload("res://scripts/character/gnm_full_backend.gd")
 const CharacterAssembler := preload("res://scripts/character/character_assembler.gd")
 const SkeletonModifierAdapter := preload("res://scripts/character/skeleton_modifier_adapter.gd")
 
@@ -38,6 +40,16 @@ var _preset_ids: Array[int] = []
 var _name_edit: LineEdit
 var _unit_type_opt: OptionButton
 var _gender_opt: OptionButton
+var _backend_opt: OptionButton
+var _editor_tabs: TabContainer
+var _gnm352_cat_opt: OptionButton
+var _gnm352_search_edit: LineEdit
+var _gnm352_active_only: CheckButton
+var _gnm352_symmetry_toggle: CheckButton
+var _gnm352_list_vb: VBoxContainer
+var _gnm352_info_lbl: Label
+var _gnm352_sliders := {}   # mode_name -> HSlider
+var _gnm352_val_lbls := {}  # mode_name -> Label
 var _roll_type_opt: OptionButton
 var _roll_seed_spin: SpinBox
 var _morph_sliders := {}   # key -> HSlider
@@ -153,23 +165,39 @@ func _build_ui() -> void:
 	top.add_child(back_btn)
 
 	var title := Label.new()
-	title.text = Loc.t("creator_title")
+	title.text = "Character Creator"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.clip_text = true
-	title.add_theme_font_size_override("font_size", 20)
+	title.add_theme_font_size_override("font_size", 17)
 	top.add_child(title)
+
+	var b_lbl := Label.new()
+	b_lbl.text = "Backend:"
+	b_lbl.add_theme_font_size_override("font_size", 12)
+	b_lbl.add_theme_color_override("font_color", Color(0.76, 0.86, 0.98))
+	top.add_child(b_lbl)
+
+	_backend_opt = OptionButton.new()
+	_backend_opt.name = "MorphBackendOption"
+	_backend_opt.add_item("Fast Curated (35)", 0)
+	_backend_opt.set_item_metadata(0, "fast_curated")
+	_backend_opt.add_item("Full GNM (352 Godot LBS)", 1)
+	_backend_opt.set_item_metadata(1, "full_gnm_godot")
+	_backend_opt.tooltip_text = "Switch between GPU curated 35 morphs and Pure-Godot Full GNM v4 (all 352 modes + 64-joint rest + LBS)."
+	_backend_opt.item_selected.connect(_on_backend_changed)
+	top.add_child(_backend_opt)
 
 	var save_btn := Button.new()
 	save_btn.name = "SavePresetButton"
-	save_btn.text = Loc.t("creator_save")
-	save_btn.custom_minimum_size = Vector2(96, 30)
+	save_btn.text = "Save Preset"
+	save_btn.custom_minimum_size = Vector2(92, 30)
 	save_btn.pressed.connect(_on_save_preset)
 	top.add_child(save_btn)
 
 	var deploy_btn := Button.new()
 	deploy_btn.name = "DeployCommanderButton"
-	deploy_btn.text = Loc.t("creator_set_commander")
+	deploy_btn.text = "Set Commander"
 	deploy_btn.custom_minimum_size = Vector2(110, 30)
 	deploy_btn.pressed.connect(_on_set_as_commander)
 	top.add_child(deploy_btn)
@@ -443,6 +471,7 @@ func _build_center_preview_column() -> VBoxContainer:
 	for st_name in AnimationRegistry.STATE_KEYS:
 		_anim_opt.add_item(st_name.replace("_", " ").capitalize())
 		_anim_opt.set_item_metadata(_anim_opt.item_count - 1, st_name)
+	_anim_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_anim_opt.selected = 2 # default to Idle
 	_anim_opt.item_selected.connect(_on_anim_changed)
 	ctrl_row.add_child(_anim_opt)
@@ -450,11 +479,11 @@ func _build_center_preview_column() -> VBoxContainer:
 	_stats_lbl = Label.new()
 	_stats_lbl.name = "PreviewStatsLabel"
 	_stats_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_stats_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_stats_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_stats_lbl.clip_text = true
-	_stats_lbl.add_theme_font_size_override("font_size", 12)
+	_stats_lbl.add_theme_font_size_override("font_size", 11)
 	_stats_lbl.add_theme_color_override("font_color", Color(0.80, 0.88, 0.98))
-	ctrl_row.add_child(_stats_lbl)
+	vb.add_child(_stats_lbl)
 
 	return vb
 
@@ -539,6 +568,7 @@ func _reset_morph_keys(keys: Array) -> void:
 
 func _build_right_editor_column() -> TabContainer:
 	var tabs := TabContainer.new()
+	_editor_tabs = tabs
 	tabs.name = "EditorTabs"
 	tabs.custom_minimum_size = Vector2(270, 0)
 	tabs.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -707,7 +737,87 @@ func _build_right_editor_column() -> TabContainer:
 		row.add_child(opt)
 		_slot_options[sname] = opt
 
-	# --- Tab 7: Bespoke Mesh Overrides ---
+	# --- Tab 7: Full GNM 352 (Pure-Godot Parametric Morphs & LBS) ---
+	var g352_vb := _make_editor_tab(tabs, "GNM 352")
+	GNMFullBackend.ensure_loaded()
+	_gnm352_info_lbl = Label.new()
+	_gnm352_info_lbl.name = "GNM352InfoLabel"
+	_gnm352_info_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_gnm352_info_lbl.add_theme_font_size_override("font_size", 11)
+	_gnm352_info_lbl.add_theme_color_override("font_color", Color(0.75, 0.90, 1.0))
+	if GNMFullBackend.is_available():
+		_gnm352_info_lbl.text = "Pure-Godot Full GNM v4 (%d modes + 64-joint rest + LBS). Adjusting any slider activates Full GNM mode." % GNMFullBackend.get_mode_count()
+	else:
+		_gnm352_info_lbl.text = "Full GNM basis pack (res://assets/gnm/gnm_full_basis.bin) not found."
+	g352_vb.add_child(_gnm352_info_lbl)
+
+	var cat_row := HBoxContainer.new()
+	cat_row.add_theme_constant_override("separation", 6)
+	g352_vb.add_child(cat_row)
+
+	_gnm352_cat_opt = OptionButton.new()
+	_gnm352_cat_opt.name = "GNM352CategoryOption"
+	_gnm352_cat_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for cat in GNMFullBackend.CATEGORY_ORDER:
+		var cnt: int = GNMFullBackend.get_modes_for_category(cat).size()
+		_gnm352_cat_opt.add_item("%s (%d)" % [cat, cnt])
+		_gnm352_cat_opt.set_item_metadata(_gnm352_cat_opt.item_count - 1, cat)
+	_gnm352_cat_opt.add_item("All (%d)" % GNMFullBackend.get_mode_count())
+	_gnm352_cat_opt.set_item_metadata(_gnm352_cat_opt.item_count - 1, "ALL")
+	_gnm352_cat_opt.item_selected.connect(func(_i): _rebuild_gnm352_slider_list())
+	cat_row.add_child(_gnm352_cat_opt)
+
+	_gnm352_active_only = CheckButton.new()
+	_gnm352_active_only.name = "GNM352ActiveOnlyToggle"
+	_gnm352_active_only.text = "Active"
+	_gnm352_active_only.tooltip_text = "Show only non-zero 352 modes"
+	_gnm352_active_only.toggled.connect(func(_on): _rebuild_gnm352_slider_list())
+	cat_row.add_child(_gnm352_active_only)
+
+	var search_row := HBoxContainer.new()
+	search_row.add_theme_constant_override("separation", 6)
+	g352_vb.add_child(search_row)
+
+	_gnm352_search_edit = LineEdit.new()
+	_gnm352_search_edit.name = "GNM352SearchEdit"
+	_gnm352_search_edit.placeholder_text = "Filter name or anatomy (e.g. nose, jaw, chest, arm)..."
+	_gnm352_search_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_gnm352_search_edit.text_changed.connect(func(_t): _rebuild_gnm352_slider_list())
+	search_row.add_child(_gnm352_search_edit)
+
+	var sym_row := HBoxContainer.new()
+	sym_row.add_theme_constant_override("separation", 6)
+	g352_vb.add_child(sym_row)
+
+	_gnm352_symmetry_toggle = CheckButton.new()
+	_gnm352_symmetry_toggle.name = "GNM352SymmetryToggle"
+	_gnm352_symmetry_toggle.text = "L↔R Symmetry"
+	_gnm352_symmetry_toggle.button_pressed = true
+	_gnm352_symmetry_toggle.tooltip_text = "When enabled, newly changed sliders with a Left/Right counterpart automatically mirror to both sides."
+	sym_row.add_child(_gnm352_symmetry_toggle)
+
+	var rst_cat_btn := Button.new()
+	rst_cat_btn.name = "GNM352ResetCategoryButton"
+	rst_cat_btn.text = "Reset Cat"
+	rst_cat_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rst_cat_btn.pressed.connect(_on_reset_gnm352_category)
+	sym_row.add_child(rst_cat_btn)
+
+	var zero_all_btn := Button.new()
+	zero_all_btn.name = "GNM352ZeroAllButton"
+	zero_all_btn.text = "Zero 352"
+	zero_all_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	zero_all_btn.pressed.connect(_on_zero_all_gnm352)
+	sym_row.add_child(zero_all_btn)
+
+	_gnm352_list_vb = VBoxContainer.new()
+	_gnm352_list_vb.name = "GNM352SliderList"
+	_gnm352_list_vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_gnm352_list_vb.add_theme_constant_override("separation", 4)
+	g352_vb.add_child(_gnm352_list_vb)
+	_rebuild_gnm352_slider_list()
+
+	# --- Tab 8: Bespoke Mesh Overrides ---
 	var adv_vb := _make_editor_tab(tabs, "Overrides")
 
 	var hint := Label.new()
@@ -829,7 +939,175 @@ func _sync_ui_from_working() -> void:
 
 	_override_lod0_edit.text = str(_working_preset.get("custom_mesh_override", ""))
 	_override_lod2_edit.text = str(_working_preset.get("lod2_mesh_override", ""))
+	if _backend_opt != null:
+		var pb := str(_working_preset.get("morph_backend", "")).strip_edges().to_lower()
+		var fw: Dictionary = _working_preset.get("gnm_full_weights", {}) if _working_preset.get("gnm_full_weights") is Dictionary else {}
+		var eff := pb
+		if eff.is_empty():
+			eff = "full_gnm_godot" if (not fw.is_empty() or Settings.gets("character.morph_backend", "fast_curated") == "full_gnm_godot") else "fast_curated"
+		_backend_opt.selected = 1 if eff == "full_gnm_godot" else 0
 	_syncing_ui = false
+	_rebuild_gnm352_slider_list()
+
+
+func _on_backend_changed(idx: int) -> void:
+	if _syncing_ui or _backend_opt == null:
+		return
+	var bk := str(_backend_opt.get_item_metadata(idx))
+	_working_preset["morph_backend"] = bk
+	_rebuild_preview()
+	if _status_lbl != null:
+		if bk == "full_gnm_godot":
+			_status_lbl.text = "Switched to Full GNM v4 Backend (352 modes + 64-joint rest + Pure-Godot LBS)."
+		else:
+			_status_lbl.text = "Switched to Fast Curated Backend (35 semantic GPU morphs)."
+
+
+func _rebuild_gnm352_slider_list() -> void:
+	if _gnm352_list_vb == null:
+		return
+	for c in _gnm352_list_vb.get_children():
+		_gnm352_list_vb.remove_child(c)
+		c.queue_free()
+	_gnm352_sliders.clear()
+	_gnm352_val_lbls.clear()
+	if not GNMFullBackend.is_available():
+		return
+
+	var cat := "Skeleton"
+	if _gnm352_cat_opt != null and _gnm352_cat_opt.selected >= 0:
+		cat = str(_gnm352_cat_opt.get_item_metadata(_gnm352_cat_opt.selected))
+	var modes: Array = GNMFullBackend.get_all_mode_names() if cat == "ALL" else GNMFullBackend.get_modes_for_category(cat)
+	var query := _gnm352_search_edit.text.strip_edges().to_lower() if _gnm352_search_edit != null else ""
+	var active_only := _gnm352_active_only.button_pressed if _gnm352_active_only != null else false
+	var fw: Dictionary = _working_preset.get("gnm_full_weights", {}) if _working_preset.get("gnm_full_weights") is Dictionary else {}
+
+	var shown := 0
+	for mn_v in modes:
+		var mn := str(mn_v)
+		var desc := GNMFullBackend.get_mode_description(mn)
+		var cur := float(fw.get(mn, 0.0))
+		if active_only and absf(cur) < 0.001:
+			continue
+		if not query.is_empty() and not mn.to_lower().contains(query) and not desc.to_lower().contains(query):
+			continue
+		var has_mirror := not GNMFullBackend.get_mirror_mode(mn).is_empty()
+
+		var item_vb := VBoxContainer.new()
+		item_vb.add_theme_constant_override("separation", 1)
+		_gnm352_list_vb.add_child(item_vb)
+
+		var hdr_row := HBoxContainer.new()
+		hdr_row.add_theme_constant_override("separation", 4)
+		item_vb.add_child(hdr_row)
+
+		var ml := Label.new()
+		ml.text = ("%s ↔" % desc) if has_mirror else desc
+		ml.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		ml.clip_text = true
+		ml.tooltip_text = "%s (%s)" % [desc, mn]
+		ml.add_theme_font_size_override("font_size", 11)
+		hdr_row.add_child(ml)
+
+		var code_lbl := Label.new()
+		code_lbl.text = mn
+		code_lbl.add_theme_font_size_override("font_size", 10)
+		code_lbl.add_theme_color_override("font_color", Color(0.54, 0.62, 0.74))
+		hdr_row.add_child(code_lbl)
+
+		var vl := Label.new()
+		vl.text = "%+.2f" % cur
+		vl.custom_minimum_size = Vector2(38, 0)
+		vl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		vl.add_theme_font_size_override("font_size", 11)
+		vl.add_theme_color_override("font_color", Color(0.95, 0.86, 0.55) if absf(cur) >= 0.001 else Color(0.68, 0.78, 0.90))
+		hdr_row.add_child(vl)
+
+		var sl := HSlider.new()
+		sl.name = "GNM352_%s" % mn
+		sl.min_value = -3.0
+		sl.max_value = 3.0
+		sl.step = 0.05
+		sl.value = cur
+		sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var mn_copy := mn
+		sl.value_changed.connect(func(v): _on_gnm352_changed(mn_copy, float(v)))
+		item_vb.add_child(sl)
+
+		_gnm352_sliders[mn] = sl
+		_gnm352_val_lbls[mn] = vl
+		shown += 1
+
+	if shown == 0:
+		var empty_lbl := Label.new()
+		empty_lbl.text = "(No matching modes in this view)"
+		empty_lbl.add_theme_font_size_override("font_size", 12)
+		empty_lbl.add_theme_color_override("font_color", Color(0.65, 0.72, 0.82))
+		_gnm352_list_vb.add_child(empty_lbl)
+
+
+func _on_gnm352_changed(mode_name: String, val: float) -> void:
+	if _syncing_ui:
+		return
+	var fw: Dictionary = _working_preset.get("gnm_full_weights", {}) if _working_preset.get("gnm_full_weights") is Dictionary else {}
+	if absf(val) < 0.001:
+		fw.erase(mode_name)
+	else:
+		fw[mode_name] = val
+
+	# Mirror newly changed Left/Right sliders when Symmetry is active!
+	var mirrored_name := ""
+	if _gnm352_symmetry_toggle != null and _gnm352_symmetry_toggle.button_pressed:
+		mirrored_name = GNMFullBackend.get_mirror_mode(mode_name)
+		if not mirrored_name.is_empty():
+			if absf(val) < 0.001:
+				fw.erase(mirrored_name)
+			else:
+				fw[mirrored_name] = val
+
+	_working_preset["gnm_full_weights"] = fw
+	if str(_working_preset.get("morph_backend", "")) != "full_gnm_godot":
+		_working_preset["morph_backend"] = "full_gnm_godot"
+		if _backend_opt != null:
+			_syncing_ui = true
+			_backend_opt.selected = 1
+			_syncing_ui = false
+
+	if _gnm352_val_lbls.has(mode_name):
+		var vl := _gnm352_val_lbls[mode_name] as Label
+		vl.text = "%+.2f" % val
+		vl.add_theme_color_override("font_color", Color(0.95, 0.86, 0.55) if absf(val) >= 0.001 else Color(0.68, 0.78, 0.90))
+	if not mirrored_name.is_empty():
+		_syncing_ui = true
+		if _gnm352_sliders.has(mirrored_name):
+			(_gnm352_sliders[mirrored_name] as HSlider).value = val
+		if _gnm352_val_lbls.has(mirrored_name):
+			var mvl := _gnm352_val_lbls[mirrored_name] as Label
+			mvl.text = "%+.2f" % val
+			mvl.add_theme_color_override("font_color", Color(0.95, 0.86, 0.55) if absf(val) >= 0.001 else Color(0.68, 0.78, 0.90))
+		_syncing_ui = false
+	_rebuild_preview()
+
+
+func _on_reset_gnm352_category() -> void:
+	if _gnm352_cat_opt == null:
+		return
+	var cat := str(_gnm352_cat_opt.get_item_metadata(_gnm352_cat_opt.selected))
+	if cat == "ALL":
+		_on_zero_all_gnm352()
+		return
+	var fw: Dictionary = _working_preset.get("gnm_full_weights", {}) if _working_preset.get("gnm_full_weights") is Dictionary else {}
+	for mn_v in GNMFullBackend.get_modes_for_category(cat):
+		fw.erase(str(mn_v))
+	_working_preset["gnm_full_weights"] = fw
+	_rebuild_gnm352_slider_list()
+	_rebuild_preview()
+
+
+func _on_zero_all_gnm352() -> void:
+	_working_preset["gnm_full_weights"] = {}
+	_rebuild_gnm352_slider_list()
+	_rebuild_preview()
 
 
 func _on_morph_changed(key: String, val: float) -> void:
@@ -975,8 +1253,10 @@ func _rebuild_preview() -> Dictionary:
 
 	var gear_arm := OutfitRegistry.compute_total_armor(packed)
 	if _stats_lbl != null:
-		_stats_lbl.text = "Gear Armor: %.0f  |  Body Tris: %d kept / %d culled" % [
-			gear_arm, int(bake["kept_triangles"]), int(bake["culled_triangles"])
+		var fw_cnt: int = (_working_preset.get("gnm_full_weights", {}) as Dictionary).size() if _working_preset.get("gnm_full_weights") is Dictionary else 0
+		var bk_tag := "[Full GNM 352 LBS: %d active]" % fw_cnt if bool(bake.get("used_full_gnm", false)) else "[Curated 35]"
+		_stats_lbl.text = "%s  |  Armor: %.0f  |  Tris: %d / %d culled" % [
+			bk_tag, gear_arm, int(bake["kept_triangles"]), int(bake["culled_triangles"])
 		]
 	return bake
 

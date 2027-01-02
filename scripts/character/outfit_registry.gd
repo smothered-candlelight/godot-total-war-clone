@@ -303,12 +303,15 @@ static func get_mesh(outfit_id: String, lod_tier: int) -> Mesh:
 	var mesh: Mesh = null
 	if not path.is_empty() and ResourceLoader.exists(path):
 		var res = load(path)
+		var bone_remap := PackedInt32Array()
 		if res is Mesh:
 			mesh = res as Mesh
 		elif res is PackedScene:
-			mesh = _extract_first_mesh_from_scene(res as PackedScene)
+			var ext := _extract_mesh_and_remap_from_scene(res as PackedScene)
+			mesh = ext["mesh"] as Mesh
+			bone_remap = ext["remap"] as PackedInt32Array
 		if mesh != null:
-			mesh = _prepare_external_mesh(mesh, def, tier)
+			mesh = _prepare_external_mesh(mesh, def, tier, bone_remap)
 	if mesh == null and ResourceLoader.exists("res://scripts/character/gnm_placeholder_factory.gd"):
 		var factory = load("res://scripts/character/gnm_placeholder_factory.gd")
 		if factory != null and factory.has_method("build_outfit_mesh"):
@@ -318,14 +321,16 @@ static func get_mesh(outfit_id: String, lod_tier: int) -> Mesh:
 	return mesh
 
 
-# Automatically adapts any imported static `.glb`/`.res` outfit mesh to our
-# unified 3-tier GNM pipeline:
+# Automatically adapts any imported `.glb`/`.res` outfit mesh to our unified
+# 3-tier GNM pipeline:
 #   * LOD 0/1 rigid attachments (`attachment_bone != ""`): kept clean for BoneAttachment3D
-#   * LOD 0/1 soft torso armor (`attachment_bone == ""`) lacking `ARRAY_BONES`:
-#     auto-skinned to `spine_03 / spine_02 / spine_01 / upperarm_l/r`
+#   * LOD 0/1 skinned soft outfits with a GNM Skeleton3D: remaps `ARRAY_BONES`
+#     into the 64-joint runtime skeleton order while preserving embedded PBR textures!
+#   * LOD 0/1 unrigged soft torso armor: auto-skinned to `spine_01..03 / upperarm_l/r`
 #   * LOD 2 (GPU Bone-Matrix MultiMesh): merged into 1 single draw-call surface,
-#     offset to bone rest position if rigid, and packed with `UV2` bone weights!
-static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int) -> Mesh:
+#     offset to bone rest position if rigid, and packed with remapped `UV2` bone weights!
+static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int,
+		bone_remap: PackedInt32Array = PackedInt32Array()) -> Mesh:
 	var att_bone := str(def.get("attachment_bone", ""))
 	if tier < 2 and not att_bone.is_empty():
 		return src
@@ -338,11 +343,49 @@ static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int) -> Mes
 	var att_idx: int = int(factory.bone_index(att_bone)) if is_rigid else int(factory.bone_index("spine_02"))
 	var att_offset: Vector3 = factory._bone_global_rest_pos(att_bone) if (is_rigid and tier == 2) else Vector3.ZERO
 
-	# If LOD 0/1 soft mesh ALREADY has skinning weights, return as-is!
+	# LOD 0/1 soft mesh that ALREADY has skinning weights: remap GNM bones -> runtime 64-joint indices
+	# while preserving all embedded materials/textures!
 	if tier < 2 and not is_rigid and src.get_surface_count() > 0:
 		var a0 := src.surface_get_arrays(0)
 		if a0[Mesh.ARRAY_BONES] != null and (a0[Mesh.ARRAY_BONES] as PackedInt32Array).size() > 0:
-			return src
+			if bone_remap.is_empty():
+				return src
+			var remapped := ArrayMesh.new()
+			for s in src.get_surface_count():
+				var arrs := src.surface_get_arrays(s)
+				var sv: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
+				var vn := sv.size()
+				var sb: PackedInt32Array = arrs[Mesh.ARRAY_BONES]
+				var sw: PackedFloat32Array = arrs[Mesh.ARRAY_WEIGHTS]
+				var nb := PackedInt32Array(); nb.resize(vn * 4)
+				var nw := PackedFloat32Array(); nw.resize(vn * 4)
+				var st_b := sb.size() / maxi(vn, 1)
+				for vi in vn:
+					var w_sum := 0.0
+					for k in 4:
+						var br := int(sb[vi * st_b + k]) if k < st_b else 0
+						var bw := float(sw[vi * st_b + k]) if k < st_b else 0.0
+						nb[vi * 4 + k] = bone_remap[br] if (br >= 0 and br < bone_remap.size()) else 1
+						nw[vi * 4 + k] = bw
+						w_sum += bw
+					if w_sum > 0.0001 and absf(w_sum - 1.0) > 0.001:
+						var inv := 1.0 / w_sum
+						for k in 4: nw[vi * 4 + k] *= inv
+					elif w_sum <= 0.0001:
+						nb[vi * 4] = 1; nw[vi * 4] = 1.0
+				var clean_s := []
+				clean_s.resize(Mesh.ARRAY_MAX)
+				clean_s[Mesh.ARRAY_VERTEX] = sv
+				clean_s[Mesh.ARRAY_NORMAL] = arrs[Mesh.ARRAY_NORMAL]
+				clean_s[Mesh.ARRAY_TEX_UV] = arrs[Mesh.ARRAY_TEX_UV]
+				clean_s[Mesh.ARRAY_BONES] = nb
+				clean_s[Mesh.ARRAY_WEIGHTS] = nw
+				clean_s[Mesh.ARRAY_INDEX] = arrs[Mesh.ARRAY_INDEX]
+				remapped.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, clean_s)
+				var smat := src.surface_get_material(s)
+				if smat != null:
+					remapped.surface_set_material(s, smat)
+			return remapped
 
 	var idx_sp1: int = int(factory.bone_index("spine_01"))
 	var idx_sp2: int = int(factory.bone_index("spine_02"))
@@ -366,6 +409,10 @@ static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int) -> Mes
 		var sn = arrs[Mesh.ARRAY_NORMAL]
 		var suv = arrs[Mesh.ARRAY_TEX_UV]
 		var sidx = arrs[Mesh.ARRAY_INDEX]
+		var sb_raw = arrs[Mesh.ARRAY_BONES]
+		var sw_raw = arrs[Mesh.ARRAY_WEIGHTS]
+		var has_skin := (not is_rigid) and sb_raw != null and sw_raw != null and (sb_raw as PackedInt32Array).size() >= sv.size() * 4
+		var st_b := ((sb_raw as PackedInt32Array).size() / maxi(sv.size(), 1)) if has_skin else 4
 		var base_v := verts.size()
 		var vn := sv.size()
 		for i in vn:
@@ -378,7 +425,26 @@ static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int) -> Mes
 			var b1 := 0
 			var w0 := 1.0
 			var w1 := 0.0
-			if not is_rigid:
+			if has_skin:
+				# Pick top-2 remapped bone weights for GPU LOD 2 skinning!
+				var best_w0 := -1.0; var best_w1 := -1.0
+				var best_b0 := 1; var best_b1 := 1
+				var sb_a := sb_raw as PackedInt32Array
+				var sw_a := sw_raw as PackedFloat32Array
+				for k in mini(4, st_b):
+					var br := int(sb_a[i * st_b + k])
+					var bk := bone_remap[br] if (not bone_remap.is_empty() and br >= 0 and br < bone_remap.size()) else clampi(br, 0, 63)
+					var wk := float(sw_a[i * st_b + k])
+					if wk > best_w0:
+						best_w1 = best_w0; best_b1 = best_b0
+						best_w0 = wk; best_b0 = bk
+					elif wk > best_w1:
+						best_w1 = wk; best_b1 = bk
+				b0 = clampi(best_b0, 0, 63)
+				b1 = clampi(best_b1, 0, 63)
+				w0 = clampf(maxf(best_w0, 0.0) / maxf(maxf(best_w0, 0.0) + maxf(best_w1, 0.0), 0.0001), 0.0, 1.0)
+				w1 = 1.0 - w0
+			elif not is_rigid:
 				# Smooth auto-skinning for unrigged torso cuirass meshes
 				if p.x > 0.21 and p.y > 1.24:
 					b0 = idx_al; b1 = idx_sp3; w0 = 0.65; w1 = 0.35
@@ -417,6 +483,8 @@ static func _prepare_external_mesh(src: Mesh, def: Dictionary, tier: int) -> Mes
 		clean[Mesh.ARRAY_WEIGHTS] = weights
 	var out := ArrayMesh.new()
 	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, clean)
+	if tier < 2 and src.get_surface_count() > 0 and src.surface_get_material(0) != null:
+		out.surface_set_material(0, src.surface_get_material(0))
 	return out
 
 
@@ -424,18 +492,46 @@ static func clear_mesh_cache() -> void:
 	_mesh_cache.clear()
 
 
-static func _extract_first_mesh_from_scene(packed: PackedScene) -> Mesh:
+static func _extract_mesh_and_remap_from_scene(packed: PackedScene) -> Dictionary:
 	var inst := packed.instantiate()
 	if inst == null:
-		return null
-	var found: Mesh = null
+		return {"mesh": null, "remap": PackedInt32Array()}
+	var found_mesh: Mesh = null
+	var found_mi: MeshInstance3D = null
+	var found_skel: Skeleton3D = null
 	var stack: Array = [inst]
 	while not stack.is_empty():
 		var n = stack.pop_back()
-		if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
-			found = (n as MeshInstance3D).mesh
-			break
+		if n is Skeleton3D and found_skel == null:
+			found_skel = n as Skeleton3D
+		if n is MeshInstance3D and (n as MeshInstance3D).mesh != null and found_mesh == null:
+			found_mi = n as MeshInstance3D
+			found_mesh = found_mi.mesh
 		for c in n.get_children():
 			stack.append(c)
+	var remap := PackedInt32Array()
+	if ResourceLoader.exists("res://scripts/character/gnm_asset_loader.gd"):
+		var loader = load("res://scripts/character/gnm_asset_loader.gd")
+		if loader != null and loader.has_method("_map_gnm_bone_to_runtime"):
+			if found_mi != null and found_mi.skin != null and found_mi.skin.get_bind_count() > 0:
+				var sk := found_mi.skin
+				var bc := sk.get_bind_count()
+				remap.resize(bc)
+				for k in bc:
+					var bname := String(sk.get_bind_name(k))
+					if bname.is_empty() and found_skel != null:
+						var sb := sk.get_bind_bone(k)
+						if sb >= 0 and sb < found_skel.get_bone_count():
+							bname = found_skel.get_bone_name(sb)
+					remap[k] = int(loader._map_gnm_bone_to_runtime(bname))
+			elif found_skel != null:
+				var bc := found_skel.get_bone_count()
+				remap.resize(bc)
+				for b in bc:
+					remap[b] = int(loader._map_gnm_bone_to_runtime(found_skel.get_bone_name(b)))
 	inst.free()
-	return found
+	return {"mesh": found_mesh, "remap": remap}
+
+
+static func _extract_first_mesh_from_scene(packed: PackedScene) -> Mesh:
+	return _extract_mesh_and_remap_from_scene(packed)["mesh"] as Mesh

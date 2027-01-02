@@ -51,6 +51,7 @@ const CORE_SECTIONS := [
 	{
 		"section": "Character & LOD",
 		"items": [
+			{"key": "character.morph_backend", "label": "GNM Character Morph & LBS Backend", "type": "enum", "options": ["fast_curated", "full_gnm_godot"], "default": "fast_curated", "description": "fast_curated: GPU blend shapes (35 semantic sliders). full_gnm_godot: All 352 official Google GNM v4 modes + 64-joint rest computation & Linear Blend Skinning directly in Godot."},
 			{"key": "character.lod0_dist", "label": "LOD 0 Hero Rig Distance (m)", "type": "float", "min": 8.0, "max": 40.0, "step": 1.0, "default": 18.0},
 			{"key": "character.lod0_max_rigs", "label": "LOD 0 Max Pooled Rigs", "type": "int", "min": 2, "max": 32, "step": 2, "default": 8},
 			{"key": "character.lod1_dist", "label": "LOD 1 Skinned Rig Distance (m)", "type": "float", "min": 20.0, "max": 90.0, "step": 5.0, "default": 45.0},

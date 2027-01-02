@@ -916,7 +916,8 @@ func _make_row(u) -> Button:
 func _populate_unit_row(b: Button, u) -> void:
 	var data: Dictionary = UnitData.get_data(u.type_id)
 	var pct := int(clampf(u.hp / u.max_hp, 0.0, 1.0) * 100.0)
-	var txt := Loc.t("unit_row_fmt", [str(data["display"]), pct])
+	var u_name := str(u.get_display_name()) if u.has_method("get_display_name") else str(data["display"])
+	var txt := Loc.t("unit_row_fmt", [u_name, pct])
 	if u.ammo_left >= 0:
 		txt += "  (%d)" % u.ammo_left
 	var is_routed := bool(u.routed)

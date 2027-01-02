@@ -438,8 +438,13 @@ func _on_save_soldier_cow() -> void:
 	var uid := int(unit.sim_index)
 	var preset: Dictionary = mgr.appearance_store.promote_to_custom_preset(uid, str(unit.type_id), "", true)
 	if not preset.is_empty() and _cow_btn != null:
+		var cname := Loc.t(str(preset.get("display_name", "")))
+		if not cname.is_empty() and "custom_display_name" in unit:
+			unit.custom_display_name = cname
+			if unit.has_method("_refresh_label"):
+				unit._refresh_label()
 		_cow_btn.text = "Saved as Preset #%d" % int(preset["preset_id"])
-		_refresh_appearance_ui()
+		refresh(true)
 
 
 func refresh(force_squad_row: bool = false) -> void:
@@ -453,7 +458,8 @@ func refresh(force_squad_row: bool = false) -> void:
 
 	var data: Dictionary = UnitData.get_data(str(unit.type_id))
 	var team_txt := "Player" if int(unit.team) == 0 else ("Enemy" if int(unit.team) == 1 else "Building")
-	_title_lbl.text = "%s  (%s)" % [str(data.get("display", unit.type_id)), team_txt]
+	var unit_name := str(unit.get_display_name()) if unit.has_method("get_display_name") else str(data.get("display", unit.type_id))
+	_title_lbl.text = "%s  (%s)" % [unit_name, team_txt]
 
 	if unit.dead:
 		_status_lbl.text = Loc.t("stats_status_dead")
@@ -530,8 +536,9 @@ func _refresh_squad_row(force: bool) -> void:
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		b.add_theme_font_size_override("font_size", 12)
 		var is_cur: bool = (int(m.sim_index) == int(unit.sim_index))
+		var m_name := str(m.get_display_name()) if m.has_method("get_display_name") else str(md.get("display", m.type_id))
 		b.text = "%s%s  %d%%  [%s]" % [
-			"\u25b6 " if is_cur else "", str(md.get("display", m.type_id)), mpct, pers_s
+			"\u25b6 " if is_cur else "", m_name, mpct, pers_s
 		]
 		b.set_meta("member_unit", m)
 		var bsb := StyleBoxFlat.new()
@@ -580,8 +587,9 @@ func _refresh_stats_grid(data: Dictionary) -> void:
 	var act_txt := "%s (%s)" % [act_nm, ph_nm] if not ph_nm.is_empty() else act_nm
 	var duel_txt := "None"
 	if unit.duel_partner != null and is_instance_valid(unit.duel_partner) and not unit.duel_partner.dead:
-		var dd: Dictionary = UnitData.get_data(str(unit.duel_partner.type_id))
-		duel_txt = "vs %s" % str(dd.get("display", unit.duel_partner.type_id))
+		var dp = unit.duel_partner
+		var dp_name := str(dp.get_display_name()) if dp.has_method("get_display_name") else str(UnitData.get_data(str(dp.type_id)).get("display", dp.type_id))
+		duel_txt = "vs %s" % dp_name
 
 	var rows := [
 		["Personality", pers_txt],

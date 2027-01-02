@@ -33,23 +33,29 @@ specific map.
 ## Character customization, scavenging & 4-tier distance LOD
 
 Every fighter on the battlefield—from procedural rank-and-file soldiers to named
-historical presets (Guan Yu, Cao Cao, Zhuge Liang in `data/characters.json`) and
+historical presets (Guan Yu, Cao Cao, Zhuge Liang, Diaochan in `data/characters.json`) and
 player-created characters—shares one unified appearance and animation pipeline:
 
 - **Cold sidecar appearance (`scripts/character/appearance_store.gd`)**: keeps
   hot simulation structs lean by storing `preset_id`, immutable `dna_seed`,
   mutable 64-bit `outfit_slots` (8 packed gear slots), and packed skin/hair/faction
   colors in cold sidecar arrays indexed by `unit_id`.
-- **Google GNM v4.0 + Quaternius CC0 assets**: uses decimated, real-time Google
-  GNM v4 body meshes (`assets/gnm/`, Apache 2.0), 21 retargeted Quaternius
-  Universal Animation Library 1 & 2 clips (`assets/animations/`), and 22
-  Quaternius Medieval Weapons & Ultimate RPG gear meshes
-  (`assets/outfits/quaternius/`, CC0 1.0). See `THIRD_PARTY_LICENSES.md`.
-- **Expanded 35-morph Character Creator (`menu/character_creator.tscn`)**:
-  organizes body and facial sculpting into dedicated tabs (`General`, `Face`,
-  `Torso`, `Arms`, `Legs`, `Outfits`, `Overrides`) backed by 18 semantic GNM
-  facial blend shapes, 6 GNM body PCA bases (including gender), and per-bone
-  skeletal proportion scaling.
+- **Google GNM v4.0 + Quaternius & MakeHuman CC0 assets**: uses decimated,
+  real-time Google GNM v4 body meshes + full 352-mode binary basis (`assets/gnm/`,
+  Apache 2.0), remapped MakeHuman CC0 skin & eye textures (`assets/textures/`),
+  8 fitted & skinned MakeHuman CC0 clothing/helmet/hair packs
+  (`assets/outfits/makehuman/`), 21 retargeted Quaternius Universal Animation
+  Library 1 & 2 clips (`assets/animations/`), and 22 Quaternius Medieval Weapons
+  & Ultimate RPG gear meshes (`assets/outfits/quaternius/`, CC0 1.0). See
+  `THIRD_PARTY_LICENSES.md`.
+- **Dual-Backend Character Creator (`menu/character_creator.tscn`)**:
+  choose between **Fast Curated (35)** (GPU blend shapes across `General`,
+  `Face`, `Torso`, `Arms`, `Legs`, `Outfits`, `Overrides` tabs) and
+  **Full GNM (352 Godot LBS)** (`character.morph_backend: "full_gnm_godot"` +
+  the searchable **`GNM 352`** tab), which evaluates all 352 official Google
+  GNM v4 identity modes (`skel_*`, `body_*`, `face_*`, `hand_*`, `eyes_*`,
+  `teeth_*`), computes exact 64-joint rest poses, and runs Linear Blend Skinning
+  directly in Godot with zero Python at runtime.
 - **Purely distance-based 4-tier rendering (`scripts/unit_renderer.gd`)** with
   hysteresis margins:
   - **LOD 0 (`0–18 m ±2 m`)**: Pooled GNM rigs (`HeroRigPool`) with 6 UDIM
@@ -68,7 +74,14 @@ player-created characters—shares one unified appearance and animation pipeline
   mutates a soldier's gear byte, recalculates `armor_rating`, routes them to new
   LOD 2 buckets automatically, and invalidates active LOD 0/1 rig caches.
   Customizing any soldier or historical preset forks a new entry into
-  `user://custom_characters.json` and adds it to the Unique Characters list.
+  `user://custom_characters.json` and adds it to the Unique Characters list;
+  named characters are referred to by their character name across overhead
+  labels, HUD rows, Squad Manager, Unit Stats, and duel notifications.
+- **Game MCP Server & Agent-vs-Agent Arena (`MCP.md`)**: includes an opt-in
+  localhost Godot bridge (`scripts/mcp_bridge.gd`), zero-dependency Python stdio
+  MCP server (`tools/tw_mcp_server.py`, with `--team 0|1` isolation and
+  config-gated `--enable-qa` playtest tools), and a WEGO / real-time Blue-vs-Red
+  match runner (`tools/agent_arena.py`). See `MCP.md`.
 
 ## Unit types & combat
 

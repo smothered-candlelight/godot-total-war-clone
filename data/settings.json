@@ -127,6 +127,7 @@
     "instanced_min_units": 120
   },
   "character": {
+    "morph_backend": "fast_curated",
     "lod0_dist": 18.0,
     "lod0_hysteresis": 2.0,
     "lod0_max_rigs": 8,

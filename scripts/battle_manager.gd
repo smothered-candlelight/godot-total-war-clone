@@ -631,6 +631,11 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3, preset_id: int = -1) 
 	if not u.is_building:
 		appearance_store.init_unit(sid, type_id, team, -1, preset_id)
 		u.armor_bonus_from_gear = appearance_store.get_armor_delta(sid)
+		if preset_id >= 0:
+			var cname := Loc.t(appearance_store.get_display_name(sid, ""))
+			if not cname.is_empty():
+				u.custom_display_name = cname
+				u._refresh_label()
 	if team == 0:
 		player_units.append(u)
 	else:
@@ -2825,6 +2830,10 @@ func _mega_proxy_for(slot: int):
 	if _mega_proxies.has(slot):
 		return _mega_proxies[slot]
 	var p := MegaUnitProxy.new(mega_sim, slot)
+	if appearance_store.has_unit(slot) and appearance_store.preset_id[slot] >= 0:
+		var cname := Loc.t(appearance_store.get_display_name(slot, ""))
+		if not cname.is_empty():
+			p.custom_display_name = cname
 	_mega_proxies[slot] = p
 	return p
 

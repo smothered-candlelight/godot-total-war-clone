@@ -25,7 +25,18 @@ const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
 const CharacterRegistry := preload("res://scripts/character/character_registry.gd")
 const GNMPlaceholderFactory := preload("res://scripts/character/gnm_placeholder_factory.gd")
 const GNMAssetLoader := preload("res://scripts/character/gnm_asset_loader.gd")
+const GNMFullBackend := preload("res://scripts/character/gnm_full_backend.gd")
+const Settings := preload("res://scripts/settings.gd")
 const SKIN_SHADER := preload("res://shaders/skin_character.gdshader")
+
+const SKIN_TEX_PATH := "res://assets/textures/gnm_skin_albedo.png"
+const EYE_TEX_PATH := "res://assets/textures/gnm_eye_albedo.png"
+
+static var _skin_tex_cache: Texture2D = null
+static var _eye_tex_cache: Texture2D = null
+static var _eye_mat_cache: StandardMaterial3D = null
+static var _teeth_mat_cache: StandardMaterial3D = null
+static var _tongue_mat_cache: StandardMaterial3D = null
 
 
 # Build a complete baked character appearance bundle for LOD 0 or LOD 1.
@@ -68,6 +79,10 @@ static func bake_character(dna_seed: int, preset_id: int, packed_outfits: int,
 	var used_override := false
 	var blend_shape_weights := {}
 	var expr_indices: Array = []
+	var runtime_joint_deltas := {}
+	var full_vertex_deltas := PackedVector3Array()
+	var full_head_scale := Vector3.ONE
+	var used_full_gnm := false
 
 	# 1. Bespoke sculpted override mesh check (if provided and exists on disk)
 	var override_path := str(preset.get("custom_mesh_override", "")).strip_edges() if not preset.is_empty() else ""
@@ -82,9 +97,33 @@ static func bake_character(dna_seed: int, preset_id: int, packed_outfits: int,
 				body_mesh = extracted as ArrayMesh
 				used_override = true
 
-	# 2. Official Google GNM v4 `.glb` GPU-morphed + bitmask-culled body mesh
-	#    (shared culled ArrayMesh per mask + GPU set_blend_shape_value -> <0.05 ms!).
+	# 2a. Optional Full Google GNM v4 (352-Morph + 64-Joint Rest + Pure-Godot LBS) Backend!
+	var full_gnm_w: Dictionary = preset.get("gnm_full_weights", {}) if (not preset.is_empty() and preset.get("gnm_full_weights") is Dictionary) else {}
+	var preset_backend := str(preset.get("morph_backend", "")).strip_edges().to_lower() if not preset.is_empty() else ""
+	var global_backend := str(Settings.gets("character.morph_backend", "fast_curated")).strip_edges().to_lower()
+	var want_full_gnm := false
+	if tier == 0:
+		if preset_backend == "full_gnm_godot":
+			want_full_gnm = true
+		elif preset_backend == "fast_curated":
+			want_full_gnm = false
+		else:
+			want_full_gnm = (global_backend == "full_gnm_godot") or (not full_gnm_w.is_empty())
 	var uses_real_gnm := false
+	if body_mesh == null and want_full_gnm and GNMFullBackend.is_available():
+		var full_built := GNMFullBackend.bake_full_gnm_body(full_gnm_w, weights, hidden_mask, gender)
+		if not full_built.is_empty():
+			body_mesh = full_built["mesh"] as ArrayMesh
+			kept_tris = int(full_built["kept_tris"])
+			culled_tris = int(full_built["culled_tris"])
+			runtime_joint_deltas = full_built.get("runtime_joint_deltas", {})
+			full_vertex_deltas = full_built.get("vertex_deltas", PackedVector3Array())
+			full_head_scale = full_built.get("head_scale_vec", Vector3.ONE) as Vector3
+			uses_real_gnm = true
+			used_full_gnm = true
+
+	# 2b. Fast Curated Google GNM v4 `.glb` GPU-morphed + bitmask-culled body mesh
+	#     (shared culled ArrayMesh per mask + GPU set_blend_shape_value -> <0.05 ms!).
 	if body_mesh == null and GNMAssetLoader.has_real_gnm_assets():
 		var gnm_built := GNMAssetLoader.bake_real_gnm_body(weights, h_scale, b_scale, hidden_mask, tier, gender)
 		if not gnm_built.is_empty():
@@ -138,10 +177,13 @@ static func bake_character(dna_seed: int, preset_id: int, packed_outfits: int,
 					"material": omat,
 				})
 			else:
+				var final_soft_mesh: Mesh = omesh
+				if used_full_gnm and not full_vertex_deltas.is_empty():
+					final_soft_mesh = GNMFullBackend.deform_soft_outfit_mesh(oid, omesh, full_vertex_deltas)
 				soft_outfits.append({
 					"outfit_id": oid,
 					"slot": str(def.get("slot", "")),
-					"mesh": omesh,
+					"mesh": final_soft_mesh,
 					"material": omat,
 				})
 
@@ -159,10 +201,13 @@ static func bake_character(dna_seed: int, preset_id: int, packed_outfits: int,
 		"blend_shape_weights": blend_shape_weights,
 		"expr_indices": expr_indices,
 		"uses_real_gnm": uses_real_gnm,
+		"used_full_gnm": used_full_gnm,
+		"runtime_joint_deltas": runtime_joint_deltas,
+		"full_head_scale": full_head_scale,
 		"height_scale": h_scale,
 		"build_scale": b_scale,
-		"scale_vec": Vector3(scale_x, h_scale, scale_z),
-		"bone_scales": bone_scales,
+		"scale_vec": Vector3(h_scale, h_scale, h_scale) if used_full_gnm else Vector3(scale_x, h_scale, scale_z),
+		"bone_scales": {} if used_full_gnm else bone_scales,
 		"gender": gender,
 		"hidden_body_mask": hidden_mask,
 		"kept_triangles": kept_tris,
@@ -178,9 +223,14 @@ static func apply_bake_to_rig(bake: Dictionary, skel: Skeleton3D,
 	if skel == null or body_mi == null:
 		return
 
-	# Keep Skeleton3D rest poses EXACTLY locked to the bind pose of GNM v4 so
-	# inverse bind matrices match vertices 1:1. Apply height/build/shoulder/chest
-	# proportions uniformly to BOTH body AND soft clothing via `skel.scale`!
+	# Apply exact morphed 64-joint rest poses when using the Full GNM 352 Godot LBS backend,
+	# or restore canonical factory rest poses cleanly for Fast Curated mode!
+	if bool(bake.get("used_full_gnm", false)):
+		GNMFullBackend.apply_morphed_joint_rests(skel, bake.get("runtime_joint_deltas", {}) as Dictionary)
+	else:
+		GNMFullBackend.apply_morphed_joint_rests(skel, {})
+
+	# Keep Skeleton3D proportions uniformly applied to BOTH body AND soft clothing!
 	var hs := float(bake.get("height_scale", 1.0))
 	var bs := float(bake.get("build_scale", 1.0))
 	var svec: Vector3 = bake.get("scale_vec", Vector3(bs, hs, bs)) as Vector3
@@ -191,9 +241,6 @@ static func apply_bake_to_rig(bake: Dictionary, skel: Skeleton3D,
 		avg_s / maxf(svec.y, 0.2),
 		avg_s / maxf(svec.z, 0.2)
 	)
-	# Apply per-bone anatomical proportions (head_scale, shoulder_width, chest_depth,
-	# waist_width, muscle_mass, arm_length, leg_length) so EVERY slider visibly
-	# sculpts BOTH the GNM body AND attached/skinned clothing!
 	for b in skel.get_bone_count():
 		skel.set_bone_pose_scale(b, Vector3.ONE)
 	var bscales: Dictionary = bake.get("bone_scales", {}) as Dictionary
@@ -202,13 +249,26 @@ static func apply_bake_to_rig(bake: Dictionary, skel: Skeleton3D,
 		if bi >= 0:
 			skel.set_bone_pose_scale(bi, bscales[bname] as Vector3)
 
-	# 2. Body mesh + UDIM materials + GPU blend-shape weights (< 0.01 ms!)
+	# 2. Body mesh + UDIM per-surface textured materials (skin, eyes, teeth, tongue) + GPU blend shapes
 	var bmesh := bake.get("body_mesh", null) as ArrayMesh
 	var bmat := bake.get("body_material", null) as Material
 	var tier := int(bake.get("lod_tier", 0))
+	var updated_skin: Skin = skel.create_skin_from_rest_transforms() if bool(bake.get("used_full_gnm", false)) else null
 	body_mi.mesh = bmesh
-	body_mi.material_override = bmat
 	body_mi.skeleton = NodePath("..")
+	body_mi.skin = updated_skin
+	if bmesh != null and bool(bake.get("uses_real_gnm", false)) and bmesh.get_surface_count() >= 6:
+		body_mi.material_override = null
+		body_mi.set_surface_override_material(0, bmat)
+		var emat := _get_eye_material()
+		body_mi.set_surface_override_material(1, emat)
+		body_mi.set_surface_override_material(2, emat)
+		var tmat := _get_teeth_material()
+		body_mi.set_surface_override_material(3, tmat)
+		body_mi.set_surface_override_material(4, tmat)
+		body_mi.set_surface_override_material(5, _get_tongue_material())
+	else:
+		body_mi.material_override = bmat
 	if bmesh != null and bmesh.get_blend_shape_count() > 0:
 		var bs_w: Dictionary = bake.get("blend_shape_weights", {})
 		for bi in bmesh.get_blend_shape_count():
@@ -222,12 +282,18 @@ static func apply_bake_to_rig(bake: Dictionary, skel: Skeleton3D,
 		for item in bake.get("soft_outfits", []):
 			var mi := MeshInstance3D.new()
 			mi.name = "Soft_%s" % str(item["outfit_id"]).validate_node_name()
-			mi.mesh = item["mesh"] as Mesh
-			mi.material_override = item["material"] as Material
+			var smesh := item["mesh"] as Mesh
+			mi.mesh = smesh
+			# Preserve embedded textured MakeHuman / Quaternius PBR materials when present!
+			var keep_soft_embedded := smesh != null and smesh.get_surface_count() > 0 \
+					and smesh.surface_get_material(0) != null
+			if not keep_soft_embedded:
+				mi.material_override = item["material"] as Material
 			if tier >= 1:
 				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			soft_root.add_child(mi)
 			mi.skeleton = mi.get_path_to(skel) if (mi.is_inside_tree() and skel.is_inside_tree()) else NodePath("../..")
+			mi.skin = updated_skin
 
 	# 4. Rigid BoneAttachment3D gear (add_child BEFORE setting bone_name so bone_idx resolves!)
 	for bone_key in rigid_sockets.keys():
@@ -256,10 +322,12 @@ static func apply_bake_to_rig(bake: Dictionary, skel: Skeleton3D,
 		mi.mesh = rmesh
 		var slot_s := str(item.get("slot", ""))
 		# Keep weapons and shields undistorted (uniform average scale) when the
-		# character has non-uniform height/build scaling, while helmets/hair stay
-		# fitted to the scaled head.
+		# character has non-uniform height/build scaling, while helmets/hair scale
+		# with the morphed head cranium in Full GNM mode.
 		if slot_s == "main_weapon" or slot_s == "offhand_shield":
 			mi.scale = weapon_unscale
+		elif bool(bake.get("used_full_gnm", false)) and (slot_s == "helmet" or slot_s == "hair" or slot_s == "beard"):
+			mi.scale = bake.get("full_head_scale", Vector3.ONE) as Vector3
 		# Preserve multi-material glTF weapons/shields/crowns (blade/hilt/wood/gold),
 		# applying procedural faction ShaderMaterial only to single-material/untextured meshes.
 		var keep_embedded := rmesh != null and rmesh.get_surface_count() > 0 \
@@ -478,6 +546,45 @@ static func _apply_gnm_morph_to_part(center: Vector3, size: Vector3, tags: Array
 	return {"center": c, "size": s}
 
 
+static func _get_skin_texture() -> Texture2D:
+	if _skin_tex_cache == null and ResourceLoader.exists(SKIN_TEX_PATH):
+		_skin_tex_cache = load(SKIN_TEX_PATH) as Texture2D
+	return _skin_tex_cache
+
+
+static func _get_eye_material() -> StandardMaterial3D:
+	if _eye_mat_cache == null:
+		var m := StandardMaterial3D.new()
+		m.roughness = 0.14
+		m.metallic = 0.0
+		if _eye_tex_cache == null and ResourceLoader.exists(EYE_TEX_PATH):
+			_eye_tex_cache = load(EYE_TEX_PATH) as Texture2D
+		if _eye_tex_cache != null:
+			m.albedo_texture = _eye_tex_cache
+		else:
+			m.albedo_color = Color(0.92, 0.90, 0.88)
+		_eye_mat_cache = m
+	return _eye_mat_cache
+
+
+static func _get_teeth_material() -> StandardMaterial3D:
+	if _teeth_mat_cache == null:
+		var m := StandardMaterial3D.new()
+		m.albedo_color = Color(0.90, 0.87, 0.80)
+		m.roughness = 0.35
+		_teeth_mat_cache = m
+	return _teeth_mat_cache
+
+
+static func _get_tongue_material() -> StandardMaterial3D:
+	if _tongue_mat_cache == null:
+		var m := StandardMaterial3D.new()
+		m.albedo_color = Color(0.52, 0.25, 0.24)
+		m.roughness = 0.65
+		_tongue_mat_cache = m
+	return _tongue_mat_cache
+
+
 static func _make_character_material(role: int, skin: Color, prim: Color, sec: Color,
 		wear: float, scar: float) -> ShaderMaterial:
 	var mat := ShaderMaterial.new()
@@ -489,6 +596,10 @@ static func _make_character_material(role: int, skin: Color, prim: Color, sec: C
 	mat.set_shader_parameter("u_wear_amount", wear)
 	mat.set_shader_parameter("u_scar_intensity", scar)
 	mat.set_shader_parameter("u_wrinkle_strength", 0.0)
+	if role == 0:
+		var stex := _get_skin_texture()
+		if stex != null:
+			mat.set_shader_parameter("u_albedo_tex", stex)
 	return mat
 
 

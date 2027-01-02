@@ -44,6 +44,7 @@ const TARGET_STAGGER := 0.35
 const TARGET_KEEP_MARGIN := 1.5
 
 var type_id: String = "sword"
+var custom_display_name: String = ""
 var team: int = 0 # 0 = player (blue-ish), 1 = enemy (red-ish), 2 = building
 var hp: float = 100.0
 var max_hp: float = 100.0
@@ -614,12 +615,17 @@ func _nearest_enemy(max_range: float):
 	return best
 
 
+func get_display_name() -> String:
+	if not custom_display_name.is_empty():
+		return custom_display_name
+	return str(UnitData.get_data(type_id).get("display", type_id))
+
+
 func _refresh_label() -> void:
 	if _label == null:
 		return
-	var data: Dictionary = UnitData.get_data(type_id)
 	var pct := int(clamp(hp / max_hp, 0.0, 1.0) * 100.0)
-	_label.text = "%s  %d%%" % [data["display"], pct]
+	_label.text = "%s  %d%%" % [get_display_name(), pct]
 
 
 func _process(delta: float) -> void:

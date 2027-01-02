@@ -103,9 +103,17 @@ const SKELETON_SPEC: Array = [
 ]
 
 static var _bone_idx_cache := {}
+static var _canonical_rests_cache: Array[Transform3D] = []
 static var _anim_lib_cache: AnimationLibrary = null
 static var _lod2_body_cache: ArrayMesh = null
 static var _lod3_cache := {} # weapon_class -> ArrayMesh
+
+
+static func get_canonical_rest_transforms() -> Array[Transform3D]:
+	if _canonical_rests_cache.is_empty():
+		for entry in SKELETON_SPEC:
+			_canonical_rests_cache.append(Transform3D(Basis.IDENTITY, entry[2] as Vector3))
+	return _canonical_rests_cache
 
 
 static func bone_index(bone_name: String) -> int:

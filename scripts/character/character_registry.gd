@@ -93,6 +93,15 @@ static func _merge_preset(char_key: String, raw: Dictionary, is_custom: bool) ->
 			for wk in raw[k]:
 				merged_w[str(wk)] = clampf(float(raw[k][wk]), 0.0, 1.0)
 			base["gnm_weights"] = merged_w
+		elif k == "gnm_full_weights" and raw[k] is Dictionary:
+			var merged_fw: Dictionary = base.get("gnm_full_weights", {}).duplicate(true)
+			for fwk in raw[k]:
+				var v := clampf(float(raw[k][fwk]), -4.0, 4.0)
+				if absf(v) > 0.0005:
+					merged_fw[str(fwk)] = v
+				else:
+					merged_fw.erase(str(fwk))
+			base["gnm_full_weights"] = merged_fw
 		elif k == "outfit_slots" and raw[k] is Dictionary:
 			var merged_o: Dictionary = base.get("outfit_slots", {}).duplicate(true)
 			for ok in raw[k]:
@@ -119,6 +128,9 @@ static func _merge_preset(char_key: String, raw: Dictionary, is_custom: bool) ->
 	base["lod2_mesh_override"] = str(base.get("lod2_mesh_override", "")).strip_edges()
 	if not (base.get("gnm_weights") is Dictionary):
 		base["gnm_weights"] = {}
+	if not (base.get("gnm_full_weights") is Dictionary):
+		base["gnm_full_weights"] = {}
+	base["morph_backend"] = str(base.get("morph_backend", "")).strip_edges().to_lower()
 	if not (base.get("outfit_slots") is Dictionary):
 		base["outfit_slots"] = {}
 	base["skin_tint"] = str(base.get("skin_tint", "#D2A684"))
@@ -271,14 +283,16 @@ static func load_custom_characters_from(path: String) -> int:
 
 
 static func _serialize_preset(p: Dictionary) -> Dictionary:
-	return {
+	var out := {
 		"preset_id": int(p.get("preset_id", 1000)),
 		"display_name": str(p.get("display_name", "")),
 		"unit_type": str(p.get("unit_type", "sword")),
 		"gender": str(p.get("gender", "neutral")),
+		"morph_backend": str(p.get("morph_backend", "")),
 		"custom_mesh_override": str(p.get("custom_mesh_override", "")),
 		"lod2_mesh_override": str(p.get("lod2_mesh_override", "")),
 		"gnm_weights": (p.get("gnm_weights", {}) as Dictionary).duplicate(true),
+		"gnm_full_weights": (p.get("gnm_full_weights", {}) as Dictionary).duplicate(true) if p.get("gnm_full_weights") is Dictionary else {},
 		"height_scale": snappedf(float(p.get("height_scale", 1.0)), 0.001),
 		"build_scale": snappedf(float(p.get("build_scale", 1.0)), 0.001),
 		"skin_tint": str(p.get("skin_tint", "#D2A684")),
@@ -288,3 +302,4 @@ static func _serialize_preset(p: Dictionary) -> Dictionary:
 		"scar_intensity": snappedf(float(p.get("scar_intensity", 0.0)), 0.001),
 		"outfit_slots": (p.get("outfit_slots", {}) as Dictionary).duplicate(true),
 	}
+	return out

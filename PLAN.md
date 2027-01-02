@@ -774,6 +774,50 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   pop-up notifications, active-duels panel, `U` hotkey camera jump, optional
   smooth tracking, and per-mod Settings tab).
 
+## Phase 26 (shipped): Pure-Godot Full GNM v4 (352-Morph + LBS) Backend & MakeHuman CC0 Textures/Outfits
+
+- **Pure-Godot Full GNM v4 Backend (`scripts/character/gnm_full_backend.gd`,
+  `assets/gnm/gnm_full_basis.bin`)**:
+  exported a compact 2.54 MB zlib-compressed sparse int16 basis pack of all 352
+  official Google GNM v4 identity modes (`skel_*`, `body_000..099`,
+  `face_000..099`, `hand_000..007`, `eyes_000..002`, `teeth_000..079`) plus the
+  full 64-joint `joint_identity_basis`. Evaluates morphed vertices, exact
+  64-joint rest poses, bitmask under-armor culling, and Linear Blend Skinning
+  (`evaluate_lbs_pose` + morphed `Skeleton3D` skinning) directly in Godot with
+  zero Python at runtime.
+- **Backend Toggle & Searchable `GNM 352` UI (`data/settings.json`,
+  `scripts/settings_panel.gd`, `menu/character_creator.gd`)**:
+  added `character.morph_backend` (`fast_curated` / `full_gnm_godot`) in
+  Settings and a top-bar selector + categorized, searchable **`GNM 352`** tab
+  in the Character Creator with active-only filtering and category/full resets.
+- **MakeHuman Community CC0 Textures & Outfits (`assets/textures/`,
+  `assets/outfits/makehuman/`, `scripts/character/character_assembler.gd`,
+  `scripts/character/outfit_registry.gd`, `data/outfits.json`)**:
+  remapped CC0 MakeHuman skin (`bobby_03_young_female_hairless`) and eye
+  (`mindfront_brown_eye_02`) textures onto Google GNM v4's 6-UDIM surfaces
+  (per-surface skin/eye/teeth/tongue shading), and integrated 8 fitted,
+  textured, GNM-skinned/attached CC0 MakeHuman clothing, helmet, and hair
+  models with automatic glTF `Skin` bind-index remapping and embedded PBR
+  material preservation.
+- **GNM 352 Auto-Annotations, L↔R Symmetry, Soft-Cloth Deformation & Diaochan (`data/characters.json`, `assets/outfits/diaochan/`)**:
+  embedded anatomical descriptions for all 352 modes into `gnm_full_basis.bin`,
+  added `L↔R Symmetry` mirroring, implemented cached 3-nearest-vertex soft
+  clothing surface deformation + cranium headgear scaling in `GNMFullBackend`,
+  and added **Diaochan (`preset_id: 104`)** with 4 original Han-style outfits.
+
+## Phase 27 (shipped): Game MCP Server, Opt-In Godot Bridge & Agent-vs-Agent Arena
+
+- **Opt-In Godot TCP Bridge (`scripts/mcp_bridge.gd`, `project.godot`)**:
+  dormant unless `TW_MCP_PORT` / `--mcp-port` is set (strictly `127.0.0.1`),
+  supporting team-scoped Blue/Red tactical orders, async WEGO `step_simulation`,
+  real-time speed/pause control, compact ASCII tactical map, live event feed,
+  Character Creator sculpting, and config-gated QA telemetry (`TW_MCP_ENABLE_QA=1`).
+- **Pure-Python Stdlib MCP Server & Arena (`tools/tw_mcp_server.py`,
+  `tools/tw_mcp_client.py`, `tools/agent_arena.py`, `MCP.md`)**:
+  zero-dependency MCP stdio server with `--team 0|1` isolation and `--enable-qa`
+  config toggle, plus a Blue-vs-Red WEGO/real-time match runner supporting
+  built-in tactical policies and external agent subprocesses (`tools/test_mcp_e2e.py`).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

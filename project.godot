@@ -21,6 +21,7 @@ GameLogger="*res://scripts/game_logger.gd"
 ModLoader="*res://scripts/mod_loader.gd"
 GameWorld="*res://scripts/game_world.gd"
 GameSetup="*res://scripts/game_setup.gd"
+MCPBridge="*res://scripts/mcp_bridge.gd"
 
 [display]
 

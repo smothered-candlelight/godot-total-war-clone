@@ -376,7 +376,8 @@ func _apply_chip_style(chip: Button, u) -> void:
 		return
 	var d: Dictionary = UnitData.get_data(u.type_id)
 	var sel: bool = _selected_units.has(u)
-	chip.text = "%s (%d%%)" % [str(d["display"]), int(round(100.0 * u.hp / u.max_hp))]
+	var u_name := str(u.get_display_name()) if u.has_method("get_display_name") else str(d["display"])
+	chip.text = "%s (%d%%)" % [u_name, int(round(100.0 * u.hp / u.max_hp))]
 	var accent: Color = d["color"]
 	accent.a = 1.0
 	var normal := StyleBoxFlat.new()
@@ -765,7 +766,7 @@ func _filter_add_list() -> void:
 		if _add_target < 0 and int(u.squad_id) < 0:
 			continue # already unassigned
 		var d: Dictionary = unit_data.get_data(u.type_id)
-		var name_s := str(d["display"])
+		var name_s := str(u.get_display_name()) if u.has_method("get_display_name") else str(d["display"])
 		if not q.is_empty() and not name_s.to_lower().contains(q):
 			continue
 		var b := Button.new()

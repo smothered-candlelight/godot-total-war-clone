@@ -72,6 +72,12 @@ var buffs: Dictionary:
 
 var _clock: float = 0.0
 var duel_partner = null
+var custom_display_name: String = ""
+
+func get_display_name() -> String:
+	if not custom_display_name.is_empty():
+		return custom_display_name
+	return str(UnitData.get_data(type_id).get("display", type_id))
 
 var _fighting: bool:
 	get: return combat_action != 0
