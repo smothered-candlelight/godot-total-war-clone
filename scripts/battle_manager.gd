@@ -1008,6 +1008,35 @@ func on_duel_resolved(winner, loser, center: Vector3, outcome: String) -> void:
 		_try_scavenge_from_fallen(int(winner.sim_index), int(loser.sim_index))
 
 
+func on_mega_duel_resolved(winner_slot: int, loser_slot: int, _center: Vector3, outcome: String) -> void:
+	if outcome == "death" and Settings.getb("character.enable_scavenging", true) \
+			and winner_slot >= 0 and loser_slot >= 0:
+		_try_scavenge_from_fallen(winner_slot, loser_slot)
+
+
+func get_active_duels_info() -> Array:
+	return duel_mgr.get_active_duels_info(self)
+
+
+func focus_camera_on_world(target_pos: Vector3, dist: float = 11.5, height: float = 5.5) -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	# Keep current camera horizontal yaw direction so the jump feels natural and disorientation-free!
+	var back := cam.global_basis.z
+	back.y = 0.0
+	back = back.normalized() if back.length_squared() > 0.001 else Vector3(0.0, 0.0, 1.0)
+	var dest := target_pos + back * clampf(dist, 4.5, 45.0) + Vector3(0.0, clampf(height, 1.5, 30.0), 0.0)
+	var gw := get_node_or_null("/root/GameWorld")
+	if gw != null and gw.has_method("height_at"):
+		dest.y = maxf(dest.y, float(gw.height_at(dest.x, dest.z)) + 1.4)
+	cam.look_at_from_position(dest, target_pos + Vector3(0.0, 1.1, 0.0), Vector3.UP)
+	if "_wheel_target" in cam:
+		cam._wheel_target = 0.0
+	if "_drag_target" in cam:
+		cam._drag_target = Vector2.ZERO
+
+
 func _try_scavenge_from_fallen(looter_id: int, fallen_id: int) -> void:
 	if not appearance_store.has_unit(looter_id) or not appearance_store.has_unit(fallen_id):
 		return
@@ -2633,8 +2662,10 @@ func _mega_process(delta: float, sim_delta: float, sim_active: bool) -> void:
 		_mega_sim_dt_accum = 0.0
 	if need_step:
 		var step_res := mega_sim.step(sim_delta if sim_active else 0.0, sim_active, separation_push)
+		if sim_active:
+			duel_mgr.tick_mega(self, mega_sim, sim_delta)
 		if unit_renderer != null:
-			unit_renderer.sync_mega_sim(mega_sim, cam, delta)
+			unit_renderer.sync_mega_sim(mega_sim, cam, delta, duel_mgr.active_duels)
 		escaped_survivors[0] = mega_sim.escaped_team0
 		escaped_survivors[1] = mega_sim.escaped_team1
 		var d0 := int(step_res.get("deaths_0", 0))

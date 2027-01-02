@@ -80,12 +80,14 @@ unit in `mods/units.json` and destructible `"building"` map props):
   bonus), Axemen (armor-piercing, siege bonus vs buildings).
 - **Ranged**: Archers (long range, 24 ammo), Javelins (mid range, 16 ammo,
   armor-piercing, bonus vs pikes).
-- **Combat & morale**: Per-type attack rates (`atk_rate`), `charge_bonus`,
+- **Combat, duels & morale**: Per-type attack rates (`atk_rate`), `charge_bonus`,
   `armor` / `armor_piercing`, `dodge`, `parry`, `block`, `building_damage`,
   morale erosion on casualties (units rout below 25 morale and rally out of
-  contact above 55), and active **special abilities** (e.g., *Salvo*, *Rally*,
-  *Shield Wall*, *Brace Shields*, *Pike Wall*, *Thunder Charge*, *Quickdraw*,
-  *Frenzy*).
+  contact above 55), personality-driven **1v1 duels** with golden duel rings in
+  both standard and Mega-Sim battles (tracked by the built-in
+  `mods/duel_tracker/` mod with pop-up notifications and `U` camera jump), and
+  active **special abilities** (e.g., *Salvo*, *Rally*, *Shield Wall*, *Brace
+  Shields*, *Pike Wall*, *Thunder Charge*, *Quickdraw*, *Frenzy*).
 - **Footprints**: Each type defines `body_size: [w, h, d]`, scaling its 3D mesh
   and axis-aligned separation footprint.
 
@@ -123,6 +125,7 @@ All controls and camera bindings are configurable in `data/settings.json`
 | 1–9 | Recall unit group (`Ctrl+1–9` assign/ungroup, `Shift+1–7` spawn a friendly test unit at camera) |
 | **Space** | Pause / resume the battle (exactly one toggle per press) |
 | **, / .** | Battle speed down / up (`battle.speed_step`, range `speed_min`–`speed_max`) |
+| **U** | Jump camera to the next ongoing 1v1 duel (*Duel Notifier & Camera Jump* mod, `mods/duel_tracker/`) |
 | Speed bar (bottom-left) | Pause button, `0.5×` / `1×` / `2×` presets, fine slider |
 | **F8** / `Controls (F8)` button | Toggle the controls help overlay (works even after the battle ends) |
 | F12 | Save a screenshot to the user data folder |

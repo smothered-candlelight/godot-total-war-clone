@@ -128,12 +128,18 @@ func mod_init(api) -> void:
 
 	# 6. Lifecycle & combat event hooks (higher priority runs first)
 	#    Events: "battle_init", "unit_spawn", "before_damage" (mutable amount/cancel),
-	#            "after_damage", "unit_killed", "ability_used", "battle_tick", "battle_end"
+	#            "after_damage", "unit_killed", "ability_used", "duel_started",
+	#            "duel_ended", "battle_tick", "battle_end"
 	api.register_hook("before_damage", func(ctx):
 		if ctx["defender"].type_id == "paladin":
 			ctx["amount"] *= 0.85
 	)
 ```
+
+Built-in example & utility mod packs in `res://mods/`:
+- `mods/fps_counter/` — toggleable live FPS, frame time, unit count, and RAM badge.
+- `mods/duel_tracker/` — **Duel Notifier & Camera Jump**: listens to `duel_started` / `duel_ended` (in both standard and Mega-Sim battles), displays pop-up notifications + a live active-duels panel, and jumps/tracks the camera straight to any ongoing duel (click row or press `U`).
+- `mods/example_pack/` — custom Paladin unit, AoE heal ability, vanguard AI, arena map, and kill tracker.
 
 ## `data/units.json` — unit archetypes
 

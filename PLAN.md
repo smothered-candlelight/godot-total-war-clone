@@ -739,6 +739,41 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
   `test_character_m4.gd` (14/14), `test_combat.gd`, `bench_sim.gd`, and 4-map
   `TW_SELFTEST=1`.
 
+## Phase 24–25 (shipped): Expanded 35-Morph Tabs, Ctrl Precision Camera, 10k Mega-Sim Optimization, Zero-Flicker LOD & Duel Tracker Mod
+
+- **35-Morph Categorized Character Creator (`menu/character_creator.gd`,
+  `scripts/character/character_dna.gd`, `gnm_asset_loader.gd`,
+  `character_assembler.gd`, `assets/gnm/gnm_body_lod0.glb`)**:
+  re-exported GNM LOD 0 with 28 GPU shape keys (6 body PCA + 18 semantic
+  facial sculpt morphs + 4 expressions) and organized all 35 body/face morphs
+  into dedicated tabs (`General`, `Face`, `Torso`, `Arms`, `Legs`, `Outfits`,
+  `Overrides`) with gender selection, A-Pose/T-Pose reference poses, deep zoom,
+  and joint-safe under-armor body-triangle culling (`data/outfits.json`).
+- **Precision Camera Slow-Mode (`battle_camera.gd`, `data/settings.json`,
+  `scripts/settings_panel.gd`)**: holding `Ctrl` scales WASD/ZX movement
+  (disabling altitude boost), Q/E/R/F rotation, scroll zoom, and drag orbit by
+  `camera.ctrl_speed_mult` (`0.22×`), with `camera.min_height` lowered to `1.0 m`
+  for cinematic duel close-ups.
+- **5,000 vs 5,000 (10,000-Unit) Mega-Sim Optimization & Zero-Flicker LOD
+  (`shaders/sim_mega.glsl`, `scripts/mega_army_sim.gd`,
+  `shaders/unit_instanced.gdshader`, `scripts/unit_renderer.gd`,
+  `scripts/character/hero_rig_pool.gd`, `assets/outfits/quaternius/lod2/`)**:
+  2-band GPU `NearbyBuf` inside `StatsBuffer` (eliminating per-cell readback
+  stalls: `284 ms → 0.02 ms`), GPU LOD 2↔LOD 3 distance switching & padded
+  frustum culling, decimated LOD 2 body (`460 tris`) & Quaternius gear
+  (`94–150 tris`), body-only LOD 2 shadows, adaptive 1-bone skinning, 30 Hz
+  compute pacing, monotonic 2-pass zero-flicker `HeroRigPool` allocator, and
+  same-frame `VIS_PROMOTED` bit patching (**155 FPS overview**, **97–104 FPS
+  close-up** on AMD Radeon 780M, `0` rapid flickers, `0` desyncs).
+- **Large-Scale Mega-Sim Duels & `duel_tracker` Mod (`scripts/duel_manager.gd`,
+  `scripts/battle_manager.gd`, `mods/duel_tracker/`)**:
+  enabled real 1v1 duels in 600–100,000 unit Mega-Sim battles (`tick_mega()`
+  with golden rings, lethal duel scavenging, LOD 0 duelist promotion priority,
+  and unified `duel_started` / `duel_ended` ModAPI hooks) and shipped the
+  built-in **Duel Notifier & Camera Jump** mod pack (`mods/duel_tracker/`,
+  pop-up notifications, active-duels panel, `U` hotkey camera jump, optional
+  smooth tracking, and per-mod Settings tab).
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

@@ -1,0 +1,49 @@
+{
+  "id": "duel_tracker",
+  "name": "Duel Notifier & Camera Jump",
+  "version": "1.0.0",
+  "author": "godot-total-war-clone",
+  "description": "Notifies you whenever 1v1 duels begin or end (in both standard and Mega-Sim battles) and lets you jump the camera straight to any active duel (click row or press U).",
+  "enabled": true,
+  "load_order": 55,
+  "depends": [],
+  "entry_script": "init.gd",
+  "settings": [
+    {
+      "key": "mods.duel_tracker.show_panel",
+      "label": "Show Active Duels Panel Automatically",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "mods.duel_tracker.show_toasts",
+      "label": "Show Duel Start / Outcome Banner Notifications",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "mods.duel_tracker.camera_dist",
+      "label": "Camera Jump Distance from Duel (m)",
+      "type": "float",
+      "min": 5.0,
+      "max": 30.0,
+      "step": 0.5,
+      "default": 11.5
+    },
+    {
+      "key": "mods.duel_tracker.camera_height",
+      "label": "Camera Jump Height above Duel (m)",
+      "type": "float",
+      "min": 2.0,
+      "max": 18.0,
+      "step": 0.5,
+      "default": 5.5
+    },
+    {
+      "key": "mods.duel_tracker.follow_on_jump",
+      "label": "Smoothly Track Duelists After Jumping",
+      "type": "bool",
+      "default": true
+    }
+  ]
+}

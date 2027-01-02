@@ -385,7 +385,7 @@ func sync_standard(sim_grid, all_units: Array, appearance_store, cam: Camera3D,
 # Mega-Sim O(k) Spatial Promotion (`MegaArmySim.query_nearby_slots`)
 # ---------------------------------------------------------------------------
 
-func sync_mega_sim(mega_sim, appearance_store, cam: Camera3D, delta: float) -> PackedInt32Array:
+func sync_mega_sim(mega_sim, appearance_store, cam: Camera3D, delta: float, active_duels: Array = []) -> PackedInt32Array:
 	_ensure_pools()
 	last_frame_bakes = 0
 	last_pending_bakes = 0
@@ -399,14 +399,28 @@ func sync_mega_sim(mega_sim, appearance_store, cam: Camera3D, delta: float) -> P
 	var near_slots: PackedInt32Array = mega_sim.query_nearby_slots(cam_pos, query_r)
 	var rf: PackedFloat32Array = mega_sim.get_render_floats()
 
-	# Also guarantee currently active in-range rigs stay evaluated even if the
-	# camera just jumped before the next GPU NearbyBuf step!
+	# Also guarantee currently active in-range rigs & nearby active duelists stay evaluated!
+	var duelist_set := {}
+	for d in active_duels:
+		if bool(d.get("is_mega", false)):
+			var sa := int(d.get("slot_a", -1))
+			var sb := int(d.get("slot_b", -1))
+			if sa >= 0: duelist_set[sa] = true
+			if sb >= 0: duelist_set[sb] = true
+
 	var seen_slots := {}
 	var cand_slots := PackedInt32Array()
 	for s in near_slots:
 		if not seen_slots.has(s):
 			seen_slots[s] = true
 			cand_slots.append(s)
+	for extra_uid in duelist_set.keys():
+		var s := int(extra_uid)
+		if not seen_slots.has(s) and s >= 0 and s < int(mega_sim.count) and mega_sim.is_bldg[s] == 0:
+			var o_d := s * 8
+			if o_d + 5 < rf.size() and (int(roundf(rf[o_d + 5])) & 1) == 0:
+				seen_slots[s] = true
+				cand_slots.append(s)
 	for uid_v in _active_by_unit.keys():
 		var s := int(uid_v)
 		if not seen_slots.has(s) and s >= 0 and s < int(mega_sim.count) and mega_sim.is_bldg[s] == 0:
@@ -424,11 +438,12 @@ func sync_mega_sim(mega_sim, appearance_store, cam: Camera3D, delta: float) -> P
 		var o := s * 8
 		var wp := Vector3(rf[o], rf[o + 1], rf[o + 2])
 		var d2 := cam_pos.distance_squared_to(wp)
-		var wt := _evaluate_tier_with_hysteresis(s, d2, false)
+		var is_duel := duelist_set.has(s)
+		var wt := _evaluate_tier_with_hysteresis(s, d2, is_duel)
 		if wt < 0:
 			continue
 		var dist := sqrt(d2)
-		var rdist := _candidate_rank_dist(s, dist, wp, cam, use_frustum_bias, false)
+		var rdist := _candidate_rank_dist(s, dist, wp, cam, use_frustum_bias, is_duel)
 		scored.append({"uid": s, "pos": wp, "yaw": rf[o + 3], "anim_pack": rf[o + 7], "dist": dist, "rank_dist": rdist, "want_tier": wt})
 
 	var eff_max_0 := mini(lod0_max_rigs, 6) if int(mega_sim.count) >= 4000 else lod0_max_rigs

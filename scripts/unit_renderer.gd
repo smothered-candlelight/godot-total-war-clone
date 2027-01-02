@@ -522,7 +522,7 @@ func update_mega_camera_cull(cam: Camera3D) -> void:
 
 # Single-call texture upload (~0.15-0.25 ms for 10,000-30,000 units) + O(k) HeroRigPool sync
 # + GPU-driven LOD 2 <-> LOD 3 distance switching & frustum culling uniforms.
-func sync_mega_sim(mega_sim, cam: Camera3D = null, delta: float = 0.016) -> void:
+func sync_mega_sim(mega_sim, cam: Camera3D = null, delta: float = 0.016, active_duels: Array = []) -> void:
 	if not mega_mode or _mega_tex == null or mega_sim == null:
 		return
 	if _mega_buckets_dirty:
@@ -531,7 +531,7 @@ func sync_mega_sim(mega_sim, cam: Camera3D = null, delta: float = 0.016) -> void
 	update_mega_camera_cull(cam)
 	# Milestone 3 hook: spatial LOD 0/1 promotion via MegaArmySim.query_nearby_slots()
 	if hero_rig_pool != null and cam != null and hero_rig_pool.has_method("sync_mega_sim"):
-		var promoted: PackedInt32Array = hero_rig_pool.sync_mega_sim(mega_sim, appearance_store, cam, delta)
+		var promoted: PackedInt32Array = hero_rig_pool.sync_mega_sim(mega_sim, appearance_store, cam, delta, active_duels)
 		# Patch VIS_PROMOTED bit directly into `render_bytes` on the EXACT SAME FRAME
 		# so promoted LOD 2 meshes vanish and demoted LOD 2 meshes reappear with ZERO 1-frame flicker!
 		if mega_sim.has_method("patch_promoted_in_render_bytes"):
