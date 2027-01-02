@@ -45,6 +45,7 @@ func _process(_delta: float) -> bool:
 				units.append(mgr._spawn_unit(t, team, Vector3(x, 0, z)))
 			print("[bench] spawned %d units on %d cores" % [units.size(), OS.get_processor_count()])
 			mgr.battle_paused = true # freeze combat so the bench is stable
+			mgr._rebuild_grid()
 			state = 2
 			wait_frames = 0
 		2: # wait for the linked-cell grid to be built
@@ -93,6 +94,8 @@ func _process(_delta: float) -> bool:
 			wait_frames = 0
 		6: # wait for the manager to consume one completed parallel pass
 			wait_frames += 1
+			if mgr.sim._par_running:
+				mgr.sim.maintain(0.016, mgr._all_units, false)
 			if mgr.par_applies > results["applies_at_dispatch"]:
 				results["parallel_cycle_ms"] = (Time.get_ticks_usec() - results["dispatch_t0"]) / 1000.0
 				results["parallel_wait_frames"] = wait_frames
@@ -131,8 +134,86 @@ func _report() -> void:
 		results.get("parallel_cycle_ms", -1.0), results.get("parallel_wait_frames", -1)])
 	print("[bench] C mismatches vs B     : %d" % results.get("mismatch_vs_grid", -1))
 	_bench_soa_5000()
+	_bench_modular_lod2_scavenging()
 	print("=================================================")
 	quit.call_deferred()
+
+
+# Milestone 2: verify battle-wide modular LOD 2/3 batching under heavy scavenging
+# across thousands of soldiers and dozens of squads (draw calls scale with unique
+# outfit_id count, NEVER squad count!).
+func _bench_modular_lod2_scavenging() -> void:
+	var OutfitReg = load("res://scripts/character/outfit_registry.gd")
+	var AppStore = load("res://scripts/character/appearance_store.gd")
+	var BoneBaker = load("res://scripts/character/bone_texture_baker.gd")
+	var MegaSim = load("res://scripts/mega_army_sim.gd")
+	var URenderer = load("res://scripts/unit_renderer.gd")
+
+	var btex: ImageTexture = BoneBaker.get_shared_bone_texture()
+	print("[bench] GPU Bone-Matrix Tex   : %dx%d (RGBA16F=%s)" % [
+		btex.get_width(), btex.get_height(),
+		str(BoneBaker.get_shared_bone_image().get_format() == Image.FORMAT_RGBAH)])
+
+	# Spawn 2,400 soldiers split into 60 distinct squads, then heavily scavenge
+	# random helmets/torsos/weapons across every squad.
+	var total_u := 2400
+	var squads_n := 60
+	var msim = MegaSim.new()
+	msim.init_backend(null, "cpu")
+	msim.begin_spawn(total_u)
+	var store = AppStore.new()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 2027
+	var types := ["sword", "spear", "pike", "archer", "cavalry", "axemen"]
+	var per_sq := total_u / squads_n
+	for sq in squads_n:
+		var tid: String = types[sq % types.size()]
+		var tm := sq & 1
+		var pts := PackedVector3Array()
+		pts.resize(per_sq)
+		for k in per_sq:
+			pts[k] = Vector3(rng.randf_range(-70.0, 70.0), 0.0, rng.randf_range(-70.0, 70.0))
+		var sl: PackedInt32Array = msim.add_unit_block(tid, tm, pts, sq)
+		store.init_unit_block(sl, tid, tm)
+
+	# Heavy scavenging: 1,200 soldiers loot mismatched armor/weapons from other classes!
+	var helmets: Array = OutfitReg.outfits_for_slot("helmet")
+	var torsos: Array = OutfitReg.outfits_for_slot("torso")
+	var weapons: Array = OutfitReg.outfits_for_slot("main_weapon")
+	var unique_equipped := {}
+	for i in range(0, total_u, 2):
+		store.equip_scavenged_item(i, "helmet", str(helmets[i % helmets.size()]))
+		store.equip_scavenged_item(i, "torso", str(torsos[(i * 3) % torsos.size()]))
+		store.equip_scavenged_item(i, "main_weapon", str(weapons[(i * 5) % weapons.size()]))
+	for i in total_u:
+		var eq: Dictionary = store.get_equipped_outfits(i)
+		for k in eq:
+			var oid := str(eq[k])
+			if not oid.is_empty():
+				unique_equipped[oid] = true
+
+	msim.finalize_spawn()
+	var ur = URenderer.new()
+	ur.appearance_store = store
+	root.add_child(ur)
+	var t0 := Time.get_ticks_usec()
+	ur.setup_mega_sim(msim, 80.0)
+	var build_ms := float(Time.get_ticks_usec() - t0) / 1000.0
+	var stats: Dictionary = ur.get_lod_stats()
+	var buckets := int(stats["lod2_buckets"])
+	# Expected: 1 shared body bucket + 1 bucket per unique equipped outfit_id (<= unique_equipped + 1),
+	# completely independent of squad count (60 squads * 8 slots would be 480 if per-squad!).
+	var ok_scaling: bool = buckets == unique_equipped.size() + 1 and buckets < squads_n
+	print("[bench] Modular LOD2 (%du, %d squads, 50%% scavenged): %d draw-call buckets (unique_outfits=%d, build=%.1f ms) -> %s" % [
+		total_u, squads_n, buckets, unique_equipped.size(), build_ms,
+		"PASS" if ok_scaling else "FAIL"])
+	# Verify O(k) spatial query around camera
+	var qt0 := Time.get_ticks_usec()
+	var near: PackedInt32Array = msim.query_nearby_slots(Vector3.ZERO, 45.0)
+	var q_ms := float(Time.get_ticks_usec() - qt0) / 1000.0
+	print("[bench] MegaSim spatial query (45m): %d candidates in %.2f ms" % [near.size(), q_ms])
+	ur.queue_free()
+	msim.dispose()
 
 
 # Phase 21: benchmark the SoA combat kernel at 1,000 / 2,500 / 5,000 units!

@@ -37,6 +37,9 @@ var map_path := DEFAULT_MAP
 var map_size_id := "standard"
 var nightfall_minutes := 12.0
 var team_comps := {} # int team -> Array of {type, count}
+var team_commanders := {0: -1, 1: -1} # int team -> CharacterRegistry preset_id (-1 = none)
+var creator_return_scene := "res://menu/main_menu.tscn"
+var creator_initial_preset_id := -1 # -1 = default first, -2 = start new custom character, >= 0 = specific preset_id
 
 
 func map_size_entry(size_id: String = "") -> Dictionary:

@@ -1,0 +1,36 @@
+Google GNM (Generative aNthropometric Model) — v4.0
+Copyright Google LLC.
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0.txt in this directory).
+
+Source:
+  - Hugging Face Hub: https://huggingface.co/google/gnm-v4
+  - GitHub Repository: https://github.com/google/GNM
+  - Source weights file: v4_0/gnm_body.npz
+  - SHA-256 checksum: 262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353
+
+Modifications (per Apache License 2.0 Section 4(b)):
+  The following derived runtime assets in `assets/gnm/` were generated from
+  `v4_0/gnm_body.npz` for real-time Godot 4.8 rendering:
+  1. `gnm_body_lod0.glb` — Decimated to 13,689 triangles across 6 split UDIM
+     surfaces (`skin`, `left_eye`, `right_eye`, `upper_teeth_and_gums`,
+     `lower_teeth_and_gums`, `tongue`), 48 skeletal deformation joints (with
+     finger skinning weights folded into `left_hand` / `right_hand` and all
+     24 twist helper bones preserved), and 16 transferred GNM identity and
+     facial expression shape keys (`body_000..005`, `face_000..005`,
+     `expr_brow_furrow`, `expr_jaw_shout`, `expr_eye_squint`, `expr_sneer`).
+  2. `gnm_body_lod1.glb` — Decimated to 3,699 triangles (single surface, 0 shape
+     keys, 48 joints, max 4 normalized influences per vertex).
+  3. `gnm_body_lod2.glb` — Decimated to 1,109 triangles (single surface, 0 shape
+     keys, 48 joints, max 2 normalized influences per vertex for GPU bone-matrix
+     instanced skinning).
+  4. `gnm_metadata.json` — Export summary metadata (triangle counts, bone counts,
+     and shape-key names).
+
+Academic Citation:
+  Ploumpis, S., Bednarik, J., Zoss, G., Guseinov, R., Prasso, L., Chandran, P.,
+  Boyne, O., Choutas, V., Bolkart, T., Wang, D., Chai, M., Qiu, D., Winberg, S.,
+  Rainer, G., Bridgeman, L., Vicini, D., Riviere, J., Boetzel, Y., Koumis, A.,
+  Busch, J., Herrera, C., Still, J., Ysebert, S., Lincoln, P., Escolano, S. O.,
+  Rhemann, C., Wood, E., Beeler, T., & Zafeiriou, S. (2026).
+  "GNM Head: A Generative aNthropometric Model of the human head."
+  arXiv:2607.23687 (https://arxiv.org/abs/2607.23687).

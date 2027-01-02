@@ -10,6 +10,7 @@ extends Control
 const Loc := preload("res://scripts/loc.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const Settings := preload("res://scripts/settings.gd")
+const CharacterRegistry := preload("res://scripts/character/character_registry.gd")
 
 const TEAMS := [0, 1]
 const TEAM_LABEL_KEYS := ["menu_team_player", "menu_team_enemy"]
@@ -18,6 +19,7 @@ var _map_option: OptionButton
 var _size_option: OptionButton
 var _duration_option: OptionButton
 var _team_headers := {} # team -> Label
+var _commander_opts := {} # team -> OptionButton
 var _comp_boxes := {} # team -> {type_id -> CheckBox}
 var _comp_counts := {} # team -> {type_id -> SpinBox}
 var _all_types := []
@@ -75,6 +77,16 @@ func _build_ui() -> void:
 	title.add_theme_font_size_override("font_size", 30)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	top_bar.add_child(title)
+
+	var creator_btn := Button.new()
+	creator_btn.name = "CharacterCreatorButton"
+	creator_btn.text = Loc.t("menu_character_creator")
+	creator_btn.pressed.connect(func():
+		GameSetup.creator_return_scene = "res://menu/main_menu.tscn"
+		GameSetup.creator_initial_preset_id = -1
+		get_tree().change_scene_to_file("res://menu/character_creator.tscn")
+	)
+	top_bar.add_child(creator_btn)
 
 	# --- battlefield selection ------------------------------------------------
 	var map_h := HBoxContainer.new()
@@ -148,6 +160,29 @@ func _build_ui() -> void:
 		header.add_theme_font_size_override("font_size", 17)
 		hdr_row.add_child(header)
 		_team_headers[team] = header
+		var cmd_lbl := Label.new()
+		cmd_lbl.text = Loc.t("menu_commander_label")
+		cmd_lbl.add_theme_font_size_override("font_size", 12)
+		hdr_row.add_child(cmd_lbl)
+		var cmd_opt := OptionButton.new()
+		cmd_opt.name = "CommanderOption_%d" % team
+		cmd_opt.focus_mode = Control.FOCUS_NONE
+		cmd_opt.add_item("(None)", 0)
+		cmd_opt.set_item_metadata(0, -1)
+		var saved_cmd := int(GameSetup.team_commanders.get(team, -1))
+		var sel_cmd := 0
+		for p in CharacterRegistry.list_presets(true):
+			var pid := int(p["preset_id"])
+			cmd_opt.add_item(Loc.t(str(p.get("display_name", p.get("key", "")))))
+			cmd_opt.set_item_metadata(cmd_opt.item_count - 1, pid)
+			if pid == saved_cmd:
+				sel_cmd = cmd_opt.item_count - 1
+		cmd_opt.selected = sel_cmd
+		var tm_copy: int = int(team)
+		cmd_opt.item_selected.connect(func(i):
+			GameSetup.team_commanders[tm_copy] = int(cmd_opt.get_item_metadata(i)))
+		hdr_row.add_child(cmd_opt)
+		_commander_opts[team] = cmd_opt
 		var fill_half := Button.new()
 		fill_half.name = "FillHalf_%d" % team
 		fill_half.text = "50% Balanced"

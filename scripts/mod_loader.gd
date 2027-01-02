@@ -26,6 +26,9 @@ const ModAPI := preload("res://scripts/mod_api.gd")
 const UnitData := preload("res://scripts/unit_data.gd")
 const Settings := preload("res://scripts/settings.gd")
 const Loc := preload("res://scripts/loc.gd")
+const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
+const CharacterRegistry := preload("res://scripts/character/character_registry.gd")
+const AnimationRegistry := preload("res://scripts/character/animation_registry.gd")
 
 const MOD_ROOTS := ["res://mods", "user://mods"]
 const DEFAULT_CONFIG_PATH := "user://mod_load_order.json"
@@ -297,6 +300,9 @@ func discover_and_load_mods(reload_data_layers: bool = true) -> void:
 		Settings.reload_overlays()
 		Loc.reload_overlays()
 		UnitData.reload_overlays()
+		OutfitRegistry.reload_overlays()
+		CharacterRegistry.reload_overlays()
+		AnimationRegistry.reload_overlays()
 
 	for m in loaded_mods:
 		_run_mod_entry_script(m)
@@ -571,7 +577,18 @@ func move_mod(mod_id: String, delta: int) -> bool:
 			break
 	if idx < 0:
 		return false
-	var target := clampi(idx + delta, 0, discovered_mods.size() - 1)
+	return move_mod_to(mod_id, idx + delta)
+
+
+func move_mod_to(mod_id: String, target_index: int) -> bool:
+	var idx := -1
+	for i in discovered_mods.size():
+		if str(discovered_mods[i]["id"]) == mod_id:
+			idx = i
+			break
+	if idx < 0:
+		return false
+	var target := clampi(target_index, 0, discovered_mods.size() - 1)
 	if target == idx:
 		return false
 	var item = discovered_mods[idx]
@@ -728,6 +745,18 @@ func create_api(tag: String = "runtime", mod_dir: String = "") -> ModAPI:
 func register_unit(type_id: String, definition: Dictionary, _tag: String = "") -> void:
 	UnitData.ensure_overlays()
 	UnitData.register_type(type_id, definition)
+
+
+func register_outfit(outfit_id: String, definition: Dictionary, _tag: String = "") -> void:
+	OutfitRegistry.register_outfit(outfit_id, definition)
+
+
+func register_character(char_key: String, preset: Dictionary, _tag: String = "") -> void:
+	CharacterRegistry.register_character(char_key, preset, false)
+
+
+func register_animation(state_name: String, spec: Dictionary, _tag: String = "") -> void:
+	AnimationRegistry.register_animation(state_name, spec)
 
 
 func register_terrain_type(type_id: String, definition: Dictionary, tag: String = "") -> void:

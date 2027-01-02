@@ -191,3 +191,55 @@ Phase 14 bug fixes & cleanup, and CI setup:
     from frame 1, and anchored `example_pack`'s kill tracker to the bottom dock.
   - Prevented buildings from rotating toward targets in `scripts/unit.gd`.
     Expanded test suite to **291 checks** (289 on alternate maps).
+- **Phases 17–21 — Large-Scale Simulation, Combat Depth & GPU Compute**:
+  - Implemented `UnitStatsPanel` split-pane inspector, Squad Manager batch DnD,
+    deployment phase, map-size scaling up to Titanic (12×), Verlet neighbor
+    lists (`scripts/verlet_neighbors.gd`), RVO2/ORCA avoidance
+    (`scripts/rvo2_solver.gd`), traffic-aware road routing
+    (`scripts/road_nav_graph.gd`), Brawlhalla-style action-frame combat
+    (`scripts/combat_actions.gd`), 16 MBTI personalities
+    (`scripts/personalities.gd`), morale contagion (`scripts/morale_system.gd`),
+    individual duels (`scripts/duel_manager.gd`), GLSL compute shaders
+    (`shaders/sim_combat.glsl`, `shaders/sim_mega.glsl`), and `MegaArmySim`.
+- **Phase 22 — Unified Distance-Based Character Customization (GNM v4), Scavenging, Animation System & Quaternius Asset Integration**:
+  - Built cold sidecar appearance storage (`scripts/character/appearance_store.gd`),
+    deterministic GNM DNA (`character_dna.gd`), Copy-on-Write presets & named
+    historical characters (`character_registry.gd`, `data/characters.json`:
+    Guan Yu, Cao Cao, Zhuge Liang), modular 8-slot gear & live battlefield
+    scavenging (`outfit_registry.gd`, `data/outfits.json`,
+    `equip_scavenged_item()`), and unified animation clip/GPU-slice mapping
+    (`animation_registry.gd`, `data/animations.json`).
+  - Built purely distance-based 4-tier rendering in `scripts/unit_renderer.gd`:
+    `HeroRigPool` (`hero_rig_pool.gd`) with O(k) `SimGrid` / `MegaArmySim`
+    spatial promotion, hysteresis margins, LRU bake caching, per-frame bake
+    throttling, `CharacterAssembler` bitmask body-triangle culling, Godot 4.8
+    `SkeletonModifier3D` stack (`TwoBoneIK3D` → `LookAtModifier3D` →
+    `BoneTwistDisperser3D` → `SpringBoneSimulator3D`), GPU Bone-Matrix Texture
+    skinning (`bone_texture_baker.gd`, `shaders/unit_instanced.gdshader`) with
+    battle-wide modular LOD 2 `MultiMeshInstance3D` buckets, and shadow-free
+    LOD 3 weapon silhouettes.
+  - Exported optimized Google GNM v4.0 LOD 0/1/2 `.glb` meshes via Blender
+    (`assets/gnm/`, `gnm_asset_loader.gd`), retargeted 21 Quaternius UAL 1 & 2
+    locomotion/combat animations onto the GNM v4 skeleton
+    (`assets/animations/quaternius_gnm_anims.json`), and integrated 22 scaled,
+    opaque Quaternius Medieval Weapons & Ultimate RPG `.glb` gear meshes with
+    automatic LOD 0/1 soft-skinning and LOD 2 `UV2` GPU bone packing.
+  - Built `menu/character_creator.tscn` & `menu/character_creator.gd` (with
+    live 3D GNM turntable preview and Copy-on-Write saving), added **Character
+    Creator** and the **Unique Characters** list directly to the Mod Launcher
+    (`menu/launcher.gd`), added optional 3D LOD 0 portraits to
+    `scripts/unit_stats_panel.gd`, added Character & LOD settings in
+    `scripts/settings.gd` / `settings_panel.gd`, and added automated test
+    suites (`test_character_m1.gd`, `test_character_m3.gd`,
+    `test_character_m4.gd`) plus third-party license documentation
+    (`THIRD_PARTY_LICENSES.md`).
+
+---
+
+## Third-Party Asset Creators & Libraries
+
+Full license texts and modification notices are documented in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md):
+
+- **Google Research / Google LLC** — [Google GNM (Generative aNthropometric Model) v4.0](https://huggingface.co/google/gnm-v4) (`v4_0/gnm_body.npz`), licensed under **Apache License 2.0** (`assets/gnm/LICENSE-APACHE-2.0.txt`, `assets/gnm/NOTICE.txt`).
+- **Tomás Laulhé (`@Quaternius`)** — [Universal Animation Library 1 & 2 (Standard)](https://quaternius.com), [Medieval Weapons Pack](https://quaternius.com/packs/medievalweapons.html), and [Ultimate RPG Items Pack](https://quaternius.com/packs/ultimaterpg.html), dedicated under **CC0 1.0 Universal** (`assets/animations/LICENSE-CC0-1.0.txt`, `assets/outfits/quaternius/LICENSE-CC0-1.0.txt`).

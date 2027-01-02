@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ckr3dxtltoko6"
+path="res://.godot/imported/sim_mega.glsl-385c995eed9b7660aead348dae66be18.res"
+
+[deps]
+
+source_file="res://shaders/sim_mega.glsl"
+dest_files=["res://.godot/imported/sim_mega.glsl-385c995eed9b7660aead348dae66be18.res"]
+
+[params]
+

@@ -700,6 +700,45 @@ default map, **241** on each alternate map, plus `test_combat.gd` and
 - Self-test suite expanded to **359 checks** on the default map (**357** on
   each alternate map), all passing with zero errors.
 
+## Phase 22 (shipped): Unified Distance-Based Character Customization (GNM v4), Scavenging & Animation System
+
+- **Cold sidecar appearance & Copy-on-Write presets (`scripts/character/`,
+  `data/outfits.json`, `data/characters.json`, `data/animations.json`)**:
+  decoupled `preset_id`, immutable `dna_seed`, 64-bit packed `outfit_slots` (8
+  equipment slots), and packed skin/hair/faction/wear colors from hot movement
+  and combat loops. Ships historical presets (Guan Yu, Cao Cao, Zhuge Liang),
+  live battlefield scavenging (`equip_scavenged_item()`), and `ModLoader` /
+  `ModAPI` support for modded outfits, characters, and animations.
+- **Purely distance-based 4-tier renderer (`scripts/unit_renderer.gd`,
+  `scripts/character/hero_rig_pool.gd`, `character_assembler.gd`,
+  `bone_texture_baker.gd`, `shaders/unit_instanced.gdshader`,
+  `shaders/skin_character.gdshader`)**:
+  - **LOD 0 (0–18 m ±2 m)** & **LOD 1 (18–45 m ±3 m)**: O(k) spatial promotion
+    via `SimGrid` / `MegaArmySim.query_nearby_slots()`, hysteresis, LRU bake
+    cache, per-frame bake budgeting, bitmask body-triangle culling, and Godot
+    4.8 `SkeletonModifier3D` stack (`TwoBoneIK3D` → `LookAtModifier3D` →
+    `BoneTwistDisperser3D` → `SpringBoneSimulator3D`).
+  - **LOD 2 (45–160 m ±8 m)**: Battle-wide modular `MultiMeshInstance3D`
+    buckets grouped globally by `outfit_id` (zero draw-call fragmentation from
+    scavenging) driven by a shared `192×230 RGBA16F` GPU Bone-Matrix Texture.
+  - **LOD 3 (160 m+)**: Shadow-free weapon-class silhouettes with coarse
+    frustum culling.
+- **Official Google GNM v4.0 & Quaternius CC0 assets (`assets/gnm/`,
+  `assets/animations/`, `assets/outfits/quaternius/`, `THIRD_PARTY_LICENSES.md`)**:
+  game-ready decimated GNM v4 LOD 0/1/2 `.glb` meshes (13.7k / 3.7k / 1.1k tris,
+  6 UDIM surfaces & 16 GPU shape keys on LOD 0), 21 retargeted Quaternius UAL 1
+  & 2 animations shared across LOD 0/1/2, and 22 Quaternius Medieval Weapons &
+  Ultimate RPG gear meshes with automatic LOD 0/1 soft-skinning and LOD 2 `UV2`
+  GPU bone packing.
+- **Character Creator & Launcher Unique Characters (`menu/character_creator.tscn`,
+  `menu/launcher.gd`, `menu/main_menu.gd`, `scripts/unit_stats_panel.gd`)**:
+  live 3D GNM turntable creator launched from both the Mod Launcher and Battle
+  Setup, live **Unique Characters** list in the Launcher, optional 3D LOD 0
+  portraits in `UnitStatsPanel`, and Character & LOD knobs in Settings.
+- Verified with `test_character_m1.gd` (26/26), `test_character_m3.gd` (19/19),
+  `test_character_m4.gd` (14/14), `test_combat.gd`, `bench_sim.gd`, and 4-map
+  `TW_SELFTEST=1`.
+
 ## Longer-term roadmap
 
 1. **Modding UI & Sandboxing**: declarative mod-menu settings tabs and optional

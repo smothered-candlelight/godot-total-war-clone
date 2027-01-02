@@ -1,0 +1,53 @@
+{
+  "source": "google/gnm-v4 (v4_0/gnm_body.npz, Apache 2.0)",
+  "lod0": {
+    "file": "gnm_body_lod0.glb",
+    "size_kb": 1324.3,
+    "verts": 6918,
+    "tris": 13689,
+    "bones": 48,
+    "shape_keys": [
+      "body_000",
+      "body_001",
+      "body_002",
+      "body_003",
+      "body_004",
+      "body_005",
+      "face_000",
+      "face_001",
+      "face_002",
+      "face_003",
+      "face_004",
+      "face_005",
+      "expr_brow_furrow",
+      "expr_jaw_shout",
+      "expr_eye_squint",
+      "expr_sneer"
+    ],
+    "surfaces": 6,
+    "surface_tris": [
+      11716,
+      242,
+      250,
+      589,
+      580,
+      312
+    ]
+  },
+  "lod1": {
+    "file": "gnm_body_lod1.glb",
+    "size_kb": 162.0,
+    "verts": 1889,
+    "tris": 3699,
+    "bones": 48,
+    "shape_keys": []
+  },
+  "lod2": {
+    "file": "gnm_body_lod2.glb",
+    "size_kb": 68.7,
+    "verts": 581,
+    "tris": 1109,
+    "bones": 48,
+    "shape_keys": []
+  }
+}

@@ -143,6 +143,69 @@ Godot 4.8 D3D12 `RenderingDevice`):
   change or when max unit drift exceeds `0.5 × r_skin`, feeding compact CSR
   neighbor lists directly into `scripts/rvo2_solver.gd`.
 
+### 3.2 Phase 22 character customization & 4-tier distance LOD results
+
+Measured with official Google GNM v4.0 LOD 0/1/2 `.glb` assets, 21 retargeted
+Quaternius UAL 1 & 2 animations, and 22 Quaternius gear meshes (`bench_sim.gd`
+and zoom-in profiling):
+
+```
+[PERF] GNMAssetLoader.prewarm() (LOD 0+1+2 once at startup) : 27.3 ms (0 ms cold hitch on zoom)
+[PERF] Warm LOD 0 character bake (GPU blend-shape path)     : 0.87 ms (down from 423.7 ms CPU loop)
+[POLY] Armored GNM LOD 0 body (6 UDIMs, 16 GPU shape keys)  : 7,734 tris kept / 5,955 culled
+[POLY] Armored GNM LOD 1 body (1 surface, 0 shape keys)     : 2,124 tris kept / 1,575 culled
+[POLY] Worst-case zoomed melee (8×LOD0 + 24×LOD1)           : 112,848 body tris (down from ~770k+)
+[LOD2] 2,400 units, 60 squads, 50% scavenged gear           : 42 battle-wide draw-call buckets
+[GRID] MegaSim 45 m spatial promotion query (782 candidates): 1.16 ms
+```
+
+Key architectural properties preserving frame budgets:
+- **Zero GDScript vertex-morph loops at runtime**: `GNMAssetLoader` caches
+  bitmask-culled `ArrayMesh`es globally by `(lod_tier, hidden_mask)` (filtering
+  `ARRAY_INDEX` only) and evaluates per-soldier GNM identity + expression
+  weights natively on the GPU via `MeshInstance3D.set_blend_shape_value()`.
+- **Battle-wide LOD 2 modular batching**: `UnitRenderer` groups LOD 2
+  `MultiMeshInstance3D` nodes globally by `outfit_id` with pooled reusable
+  `PackedFloat32Array` upload buffers, so heavily scavenged armies scale with
+  unique outfit count (~42) rather than squad count.
+- **Disabled inactive pool rigs**: hidden slots in `HeroRigPool` stop their
+  `AnimationPlayer`, disable `SkeletonModifier3D` nodes, and set
+  `PROCESS_MODE_DISABLED` so off-screen rigs consume zero CPU/GPU work.
+
+### 3.3 Mega-Sim 5,000 vs 5,000 (10,000-Unit) Live D3D12 Optimization Results
+
+Measured on the same machine (AMD Radeon 780M integrated GPU, Godot 4.8 D3D12
+Forward Mobile, VSync disabled, `open_field` Epic 4× map with 10,000 live
+soldiers + 2 buildings):
+
+| Scenario (5,000 vs 5,000 = 10,000 units) | Before | After | Gain |
+| :--- | :---: | :---: | :---: |
+| **Battlefield Overview** | 14.7 FPS (68.0 ms) | **155.1 FPS** (6.4 ms) | **10.6×** |
+| **Army Close-Up (LOD 0 + LOD 1 + LOD 2)** | 2.0 FPS (495.0 ms) | **97–104 FPS** (~9.6 ms) | **> 48×** |
+| **`MegaArmySim.query_nearby_slots()`** | 284.13 ms | **0.02–0.15 ms** | **> 1,800×** |
+| **Rendered Primitives / Frame** | 151.21 M | **13.98 M** | **10.8× fewer** |
+| **Draw Calls / Frame** | 112–162 | **85–102** | **~35% fewer** |
+
+Key optimizations applied:
+1. **GPU-side `NearbyBuf` inside `StatsBuffer` (`shaders/sim_mega.glsl`)**:
+   Pass 3 atomically collects up to 512 living non-building slots inside the
+   camera's LOD 1 radius directly on the GPU and returns them in the existing
+   single `StatsBuf` readback—eliminating hundreds of per-cell synchronous
+   `_rd.buffer_get_data()` D3D12 stalls (`284.13 ms → 0.02 ms`).
+2. **GPU-driven LOD 2 ↔ LOD 3 switching & padded frustum culling
+   (`shaders/unit_instanced.gdshader`)**: Mega-Sim LOD 2 buckets collapse
+   distant (`> 92 m`) and off-frustum units before bone-matrix texture fetches,
+   while battle-wide shadow-free LOD 3 silhouettes (`~48–60 tris`, zero bone
+   fetches) render distant ranks seamlessly.
+3. **Decimated LOD 2 gear & body meshes**: `gnm_body_lod2.glb` reduced from
+   `1,109 → 460 tris` and all 22 Quaternius gear items exported to dedicated
+   `assets/outfits/quaternius/lod2/*.glb` (`94–150 tris` each, 6–10× lighter).
+4. **Shadow & vertex-bandwidth budgeting**: LOD 2 shadow casting restricted to
+   base body / bespoke override (skipping tiny outfit/weapon/ring shadow
+   passes), adaptive 1-bone GPU skinning (`u_fast_1bone_skin`) + single-split
+   near shadow coverage (`SHADOW_ORTHOGONAL`, `95 m`) at 6,000+ units, reusable
+   `Image` upload buffer, and ~30 Hz GPU compute pacing for 4,000+ unit battles.
+
 ## 4. Planned / possible next steps (MD roadmap for later phases)
 
 - **Verlet-style skip lists with validity checks** instead of fixed-cadence

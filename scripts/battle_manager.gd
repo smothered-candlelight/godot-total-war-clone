@@ -29,6 +29,7 @@ const SimKernel := preload("res://scripts/sim_kernel.gd")
 const UnitRenderer := preload("res://scripts/unit_renderer.gd")
 const MegaArmySim := preload("res://scripts/mega_army_sim.gd")
 const MegaUnitProxy := preload("res://scripts/mega_unit_proxy.gd")
+const AppearanceStore := preload("res://scripts/character/appearance_store.gd")
 
 const ARMY_LAYOUT := {
 	"pike": -6.0,
@@ -56,6 +57,7 @@ var hud := BattleHud.new()
 var morale_sys := MoraleSystem.new()
 var duel_mgr := DuelManager.new()
 var sim_kernel := SimKernel.new()
+var appearance_store := AppearanceStore.new()
 var mega_sim: MegaArmySim = null
 var mega_sim_active := false
 var mega_sim_threshold := 600
@@ -63,7 +65,9 @@ var mega_selection := PackedInt32Array()
 var mega_squads := {} # sid -> PackedInt32Array (slots)
 var mega_groups := {} # group_num -> PackedInt32Array (slots)
 var _mega_proxies := {} # slot -> MegaUnitProxy (lazy UI cache)
-var _mega_selected_set := {} # slot -> true (O(1) lookup)
+var _mega_selected_set := {}
+var _mega_sim_accum := 0.0
+var _mega_sim_dt_accum := 0.0 # slot -> true (O(1) lookup)
 var unit_renderer: UnitRenderer = null
 var _markers = null # OrderMarkers
 
@@ -252,6 +256,7 @@ func _ready() -> void:
 	unit_renderer = UnitRenderer.new()
 	unit_renderer.name = "UnitRenderer"
 	unit_renderer.instanced_threshold = maxi(Settings.geti("sim.instanced_min_units", 120), 20)
+	unit_renderer.appearance_store = appearance_store
 	add_child(unit_renderer)
 	sim_kernel.init_backend(Settings.gets("sim.combat_backend", "auto"))
 	_spawn_armies()
@@ -477,6 +482,7 @@ func _spawn_armies() -> void:
 						spawned_col.append(_spawn_unit(type_id, team, Vector3(sx, 0.0, z)))
 				if team == 1 and not spawned_col.is_empty():
 					_create_squad(spawned_col, 1)
+	_spawn_commanders(setup_node, player_x, enemy_x)
 	_spawn_buildings()
 	_resolve_overlaps()
 	_battle_start_msec = Time.get_ticks_msec()
@@ -569,6 +575,23 @@ func _check_spawn_layout() -> bool:
 	return true
 
 
+func _spawn_commanders(setup_node, player_x: float, enemy_x: float) -> void:
+	if setup_node == null or not ("team_commanders" in setup_node):
+		return
+	var CharReg := preload("res://scripts/character/character_registry.gd")
+	for team in [0, 1]:
+		var cpid := int(setup_node.team_commanders.get(team, -1))
+		if cpid < 0:
+			continue
+		var preset := CharReg.get_by_id(cpid)
+		if preset.is_empty():
+			continue
+		var ctype := str(preset.get("unit_type", "sword"))
+		var sx := (player_x + 4.0) if team == 0 else (enemy_x - 4.0)
+		var sy := float(GameWorld.height_at(sx, 0.0)) if GameWorld.has_method("height_at") else 0.0
+		_spawn_unit(ctype, team, Vector3(sx, sy, 0.0), cpid)
+
+
 func _spawn_buildings() -> void:
 	for spec in GameWorld.buildings:
 		var p: Vector3 = spec["pos"]
@@ -591,7 +614,7 @@ func _spawn_buildings() -> void:
 		_emit_mod_hook("unit_spawn", {"unit": b, "type_id": "building", "team": 2, "mgr": self})
 
 
-func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
+func _spawn_unit(type_id: String, team: int, pos: Vector3, preset_id: int = -1) -> Node3D:
 	var u := UnitScript.new()
 	var sid := sim.register_unit(u)
 	u.name = "%s_%d" % [type_id, sid]
@@ -600,8 +623,14 @@ func _spawn_unit(type_id: String, team: int, pos: Vector3) -> Node3D:
 	_roster_dirty = true
 	u.setup(type_id, team, _lightweight_spawn)
 	u.global_position = pos
+	if not u.is_building:
+		var init_dir := Vector3.RIGHT if team == 0 else Vector3.LEFT
+		u.global_basis = Basis.looking_at(init_dir, Vector3.UP)
 	u.add_to_group("units")
 	_apply_ranged_defaults(u)
+	if not u.is_building:
+		appearance_store.init_unit(sid, type_id, team, -1, preset_id)
+		u.armor_bonus_from_gear = appearance_store.get_armor_delta(sid)
 	if team == 0:
 		player_units.append(u)
 	else:
@@ -972,6 +1001,27 @@ func on_unit_killed(u) -> void:
 
 func on_duel_resolved(winner, loser, center: Vector3, outcome: String) -> void:
 	morale_sys.on_duel_resolved(self, winner, loser, center, outcome)
+	# Optional live mid-battle scavenging on lethal duel victory (upgrades strictly better armor).
+	if outcome == "death" and Settings.getb("character.enable_scavenging", true) \
+			and winner != null and loser != null and is_instance_valid(winner) \
+			and not winner.dead and not winner.is_building and not loser.is_building:
+		_try_scavenge_from_fallen(int(winner.sim_index), int(loser.sim_index))
+
+
+func _try_scavenge_from_fallen(looter_id: int, fallen_id: int) -> void:
+	if not appearance_store.has_unit(looter_id) or not appearance_store.has_unit(fallen_id):
+		return
+	var OutfitReg := preload("res://scripts/character/outfit_registry.gd")
+	for slot_name in ["torso", "helmet", "legs", "cloak"]:
+		var fallen_oid := appearance_store.get_slot_outfit_id(fallen_id, slot_name)
+		if fallen_oid.is_empty():
+			continue
+		var cur_oid := appearance_store.get_slot_outfit_id(looter_id, slot_name)
+		var f_arm := float(OutfitReg.get_outfit(fallen_oid).get("armor_value", 0.0))
+		var c_arm := float(OutfitReg.get_outfit(cur_oid).get("armor_value", 0.0)) if not cur_oid.is_empty() else 0.0
+		if f_arm > c_arm + 4.0:
+			equip_scavenged_item(looter_id, slot_name, fallen_oid)
+			break
 
 
 func on_unit_escaped(u) -> void:
@@ -2093,7 +2143,8 @@ func _process(delta: float) -> void:
 	if unit_renderer != null:
 		_render_frame_skip = (_render_frame_skip + 1) % 3
 		if not use_batch or not sim_active or _render_frame_skip == 0:
-			unit_renderer.sync(_all_units, get_viewport().get_camera_3d(), false, sim_active, delta)
+			unit_renderer.sync(_all_units, get_viewport().get_camera_3d(), false, sim_active, delta,
+					sim.sim_grid, duel_mgr.active_duels)
 
 	_pane_refresh -= delta
 	if _pane_refresh <= 0.0:
@@ -2507,7 +2558,27 @@ func _spawn_mega_armies(ordered: Array, menu_comps: Array, team_totals: Dictiona
 				var pz := clampf(-z_span * 0.5 + float(col_z) * spacing, -bound, bound)
 				var py := float(GameWorld.height_at(px, pz)) if has_h else 0.0
 				positions[i] = Vector3(px, py, pz)
-			mega_squads[sid] = mega_sim.add_unit_block(type_id, team, positions, sid, v_flag, s_flag)
+			var added_slots := mega_sim.add_unit_block(type_id, team, positions, sid, v_flag, s_flag)
+			mega_squads[sid] = added_slots
+			appearance_store.init_unit_block(added_slots, type_id, team)
+
+	# Spawn optional named historical / custom commanders in Mega-Sim mode.
+	var setup_m := get_node_or_null("/root/GameSetup")
+	if setup_m != null and "team_commanders" in setup_m:
+		var CharReg := preload("res://scripts/character/character_registry.gd")
+		for tm in [0, 1]:
+			var cpid := int(setup_m.team_commanders.get(tm, -1))
+			if cpid < 0:
+				continue
+			var preset := CharReg.get_by_id(cpid)
+			if preset.is_empty():
+				continue
+			var ctype := str(preset.get("unit_type", "sword"))
+			var cx := -GameWorld.map_half * 0.22 if tm == 0 else GameWorld.map_half * 0.22
+			var cy := float(GameWorld.height_at(cx, 0.0)) if GameWorld.has_method("height_at") else 0.0
+			var cslot := mega_sim.add_unit(ctype, tm, Vector3(cx, cy, 0.0), -1, false, null, def_volley, default_snipe)
+			appearance_store.init_unit(cslot, ctype, tm, -1, cpid)
+			mega_sim.set_unit_armor(cslot, appearance_store.get_armor_rating(cslot))
 
 	# Spawn static destructible Building nodes and register them in MegaArmySim.
 	_spawn_buildings()
@@ -2536,11 +2607,34 @@ func _spawn_mega_armies(ordered: Array, menu_comps: Array, team_totals: Dictiona
 func _mega_process(delta: float, sim_delta: float, sim_active: bool) -> void:
 	if mega_sim == null:
 		return
+	var cam := get_viewport().get_camera_3d()
+	if cam != null and mega_sim.has_method("set_camera_query"):
+		var qr := 55.0
+		if unit_renderer != null and unit_renderer.hero_rig_pool != null:
+			qr = float(unit_renderer.hero_rig_pool.lod1_dist) + float(unit_renderer.hero_rig_pool.lod1_hysteresis) + 12.0
+		mega_sim.set_camera_query(cam.global_position, qr)
 	var need_step := sim_active or mega_sim._orders_dirty
+	# For massive 4,000+ unit battles, pace the GPU compute + D3D12 sync pass to
+	# ~30 Hz (accumulating exact sim_delta!) so camera orbit/zoom and rendering
+	# stay silky-smooth at 60+ FPS without halving visual smoothness.
+	if need_step and sim_active and not mega_sim._orders_dirty and mega_sim.count >= 4000:
+		_mega_sim_accum += delta
+		_mega_sim_dt_accum += sim_delta
+		if _mega_sim_accum < 0.032:
+			if unit_renderer != null and cam != null:
+				unit_renderer.update_mega_camera_cull(cam)
+			need_step = false
+		else:
+			sim_delta = _mega_sim_dt_accum
+			_mega_sim_accum = 0.0
+			_mega_sim_dt_accum = 0.0
+	elif need_step:
+		_mega_sim_accum = 0.0
+		_mega_sim_dt_accum = 0.0
 	if need_step:
 		var step_res := mega_sim.step(sim_delta if sim_active else 0.0, sim_active, separation_push)
 		if unit_renderer != null:
-			unit_renderer.sync_mega_sim(mega_sim)
+			unit_renderer.sync_mega_sim(mega_sim, cam, delta)
 		escaped_survivors[0] = mega_sim.escaped_team0
 		escaped_survivors[1] = mega_sim.escaped_team1
 		var d0 := int(step_res.get("deaths_0", 0))
@@ -2549,6 +2643,8 @@ func _mega_process(delta: float, sim_delta: float, sim_active: bool) -> void:
 			_emit_mod_hook("unit_death_batch", {
 				"mgr": self, "mega_sim": mega_sim, "deaths_0": d0, "deaths_1": d1
 			})
+	elif unit_renderer != null and cam != null:
+		unit_renderer.update_mega_camera_cull(cam)
 
 	if sim_active:
 		_tick_nightfall(sim_delta)
@@ -2584,6 +2680,8 @@ func _mega_set_selection(slots: PackedInt32Array) -> void:
 		_mega_selected_set[s] = true
 	if mega_sim != null:
 		mega_sim.set_selection_slots(slots)
+		if unit_renderer != null and unit_renderer.has_method("set_mega_rings_visible"):
+			unit_renderer.set_mega_rings_visible(not slots.is_empty())
 		if battle_phase == BattlePhase.DEPLOYMENT or battle_paused:
 			mega_sim.step(0.0, false, separation_push)
 			if unit_renderer != null:
@@ -3054,3 +3152,36 @@ func get_unit_team(slot: int) -> int:
 		return mega_sim.get_unit_team(slot)
 	var u = sim.unit_by_sim_index(slot)
 	return int(u.team) if u != null else -1
+
+
+# Live Scavenging Hook (Milestone 1+): mutates ONLY the unit's sidecar
+# `outfit_slots` byte, recalculates derived `armor_rating` in hot combat,
+# routes LOD 2 modular buckets on the next frame, and invalidates any cached
+# LOD 0/1 hero rig without altering the soldier's immutable `dna_seed`.
+func equip_scavenged_item(unit_id: int, slot: Variant, outfit_id: String) -> Dictionary:
+	var res := appearance_store.equip_scavenged_item(unit_id, slot, outfit_id)
+	if not bool(res.get("ok", false)):
+		return res
+	var armor_delta := float(res.get("armor_delta", 0.0))
+	var armor_rating := float(res.get("armor_rating", 0.0))
+	if mega_sim_active and mega_sim != null:
+		mega_sim.set_unit_armor(unit_id, armor_rating)
+	else:
+		var u = sim.unit_by_sim_index(unit_id)
+		if u != null and not u.dead:
+			u.armor_bonus_from_gear = armor_delta
+	if unit_renderer != null:
+		if unit_renderer.has_method("on_unit_scavenged"):
+			unit_renderer.on_unit_scavenged(unit_id, int(res["slot_index"]),
+					str(res["old_outfit_id"]), str(res["new_outfit_id"]))
+		unit_renderer.mark_dirty()
+	_emit_mod_hook("item_scavenged", {
+		"unit_id": unit_id,
+		"slot": str(res["slot_name"]),
+		"slot_index": int(res["slot_index"]),
+		"old_outfit_id": str(res["old_outfit_id"]),
+		"new_outfit_id": str(res["new_outfit_id"]),
+		"armor_rating": armor_rating,
+		"mgr": self,
+	})
+	return res

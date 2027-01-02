@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bfdqa8ey3my0m"
+path="res://.godot/imported/sim_combat.glsl-9bf442846cd4a05b02050390eaaa3839.res"
+
+[deps]
+
+source_file="res://shaders/sim_combat.glsl"
+dest_files=["res://.godot/imported/sim_combat.glsl-9bf442846cd4a05b02050390eaaa3839.res"]
+
+[params]
+

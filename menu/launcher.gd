@@ -20,16 +20,50 @@ extends Control
 
 const Loc := preload("res://scripts/loc.gd")
 const SettingsPanel := preload("res://scripts/settings_panel.gd")
+const CharacterRegistry := preload("res://scripts/character/character_registry.gd")
+const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
 
 const START_SCENE_PATH := "res://menu/main_menu.tscn"
 const QUICK_BATTLE_SCENE_PATH := "res://main.tscn"
+const CHARACTER_CREATOR_SCENE_PATH := "res://menu/character_creator.tscn"
+
+
+# Draggable mod load-order row (supports drag-and-drop reordering across any distance).
+class ModOrderRow extends PanelContainer:
+	var mod_id: String = ""
+	var row_index: int = 0
+	var display_label: String = ""
+	var on_drop_reorder: Callable
+
+	func _get_drag_data(_at_position: Vector2) -> Variant:
+		var preview := Label.new()
+		preview.text = "⠿  " + display_label
+		preview.add_theme_font_size_override("font_size", 14)
+		preview.add_theme_color_override("font_color", Color(0.95, 0.96, 1.0))
+		set_drag_preview(preview)
+		return {"type": "mod_order_row", "mod_id": mod_id, "from_index": row_index}
+
+	func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+		return data is Dictionary and str((data as Dictionary).get("type", "")) == "mod_order_row" \
+				and str((data as Dictionary).get("mod_id", "")) != mod_id
+
+	func _drop_data(_at_position: Vector2, data: Variant) -> void:
+		if not _can_drop_data(Vector2.ZERO, data):
+			return
+		var dragged_id := str((data as Dictionary)["mod_id"])
+		if on_drop_reorder.is_valid():
+			on_drop_reorder.call(dragged_id, row_index)
 
 var _summary_lbl: Label
 var _mod_list_vbox: VBoxContainer
 var _details_lbl: Label
 var _sources_vbox: VBoxContainer
+var _chars_hdr_lbl: Label
+var _chars_vbox: VBoxContainer
 var _status_lbl: Label
 var _selected_mod_id: String = ""
+var _move_step: int = 5
+var _move_step_spin: SpinBox = null
 var _file_dialog: FileDialog
 var _dialog_action: String = ""
 var _pending_reload := false
@@ -143,6 +177,12 @@ func _build_ui() -> void:
 	settings_btn.pressed.connect(_open_settings_panel)
 	toolbar.add_child(settings_btn)
 
+	var creator_btn := Button.new()
+	creator_btn.name = "LauncherCharacterCreatorButton"
+	creator_btn.text = Loc.t("launcher_character_creator")
+	creator_btn.pressed.connect(func(): _open_character_creator(-1))
+	toolbar.add_child(creator_btn)
+
 	# --- Main body: left = ordered mod list, right = details + sources -------
 	var body := HBoxContainer.new()
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -159,11 +199,37 @@ func _build_ui() -> void:
 	left_col.add_theme_constant_override("separation", 6)
 	left_panel.add_child(left_col)
 
+	var list_hdr_row := HBoxContainer.new()
+	list_hdr_row.add_theme_constant_override("separation", 8)
+	left_col.add_child(list_hdr_row)
+
 	var list_hdr := Label.new()
 	list_hdr.text = Loc.t("launcher_mod_order_header")
+	list_hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	list_hdr.clip_text = true
 	list_hdr.add_theme_font_size_override("font_size", 15)
 	list_hdr.add_theme_color_override("font_color", Color(0.8, 0.88, 1.0))
-	left_col.add_child(list_hdr)
+	list_hdr_row.add_child(list_hdr)
+
+	var step_lbl := Label.new()
+	step_lbl.text = "Move Step:"
+	step_lbl.add_theme_font_size_override("font_size", 13)
+	step_lbl.add_theme_color_override("font_color", Color(0.75, 0.84, 0.96))
+	list_hdr_row.add_child(step_lbl)
+
+	_move_step_spin = SpinBox.new()
+	_move_step_spin.name = "MoveStepSpin"
+	_move_step_spin.min_value = 1
+	_move_step_spin.max_value = 50
+	_move_step_spin.step = 1
+	_move_step_spin.value = _move_step
+	_move_step_spin.custom_minimum_size = Vector2(72, 0)
+	_move_step_spin.tooltip_text = "Number of positions moved by the ▲N / ▼N buttons"
+	_move_step_spin.value_changed.connect(func(v: float):
+		_move_step = clampi(int(roundf(v)), 1, 50)
+		_refresh_all()
+	)
+	list_hdr_row.add_child(_move_step_spin)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -239,6 +305,44 @@ func _build_ui() -> void:
 	_sources_vbox.add_theme_constant_override("separation", 4)
 	src_scroll.add_child(_sources_vbox)
 
+	# Unique Characters panel (historical + player-created custom characters)
+	var chars_panel := _make_section_panel()
+	chars_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	chars_panel.size_flags_stretch_ratio = 0.85
+	right_col.add_child(chars_panel)
+
+	var chars_box := VBoxContainer.new()
+	chars_box.add_theme_constant_override("separation", 4)
+	chars_panel.add_child(chars_box)
+
+	var chars_top := HBoxContainer.new()
+	chars_top.add_theme_constant_override("separation", 6)
+	chars_box.add_child(chars_top)
+
+	_chars_hdr_lbl = Label.new()
+	_chars_hdr_lbl.name = "UniqueCharactersHeader"
+	_chars_hdr_lbl.text = Loc.t("launcher_unique_characters_header", [0])
+	_chars_hdr_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_chars_hdr_lbl.add_theme_font_size_override("font_size", 15)
+	_chars_hdr_lbl.add_theme_color_override("font_color", Color(0.95, 0.84, 0.52))
+	chars_top.add_child(_chars_hdr_lbl)
+
+	var new_char_btn := Button.new()
+	new_char_btn.name = "LauncherNewCharacterButton"
+	new_char_btn.text = "+ Create"
+	new_char_btn.pressed.connect(func(): _open_character_creator(-2))
+	chars_top.add_child(new_char_btn)
+
+	var chars_scroll := ScrollContainer.new()
+	chars_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	chars_box.add_child(chars_scroll)
+
+	_chars_vbox = VBoxContainer.new()
+	_chars_vbox.name = "UniqueCharactersList"
+	_chars_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_chars_vbox.add_theme_constant_override("separation", 3)
+	chars_scroll.add_child(_chars_vbox)
+
 	# --- Footer --------------------------------------------------------------
 	var footer := HBoxContainer.new()
 	footer.add_theme_constant_override("separation", 10)
@@ -307,7 +411,36 @@ func _refresh_all() -> void:
 				if _pending_reload else base_txt
 	_rebuild_mod_list(mods)
 	_rebuild_sources(ml)
+	_rebuild_unique_characters()
 	_refresh_details(mods)
+
+
+func _rebuild_unique_characters() -> void:
+	if _chars_vbox == null:
+		return
+	CharacterRegistry.ensure_loaded()
+	for c in _chars_vbox.get_children():
+		_chars_vbox.remove_child(c)
+		c.free()
+	var presets := CharacterRegistry.list_presets(true)
+	if _chars_hdr_lbl != null:
+		_chars_hdr_lbl.text = Loc.t("launcher_unique_characters_header", [presets.size()])
+	for p in presets:
+		var pid := int(p["preset_id"])
+		var disp := Loc.t(str(p.get("display_name", p.get("key", ""))))
+		var is_cust := bool(p.get("is_custom", false))
+		var ut := str(p.get("unit_type", "sword")).capitalize()
+		var btn := Button.new()
+		btn.name = "UniqueChar_%d" % pid
+		btn.flat = true
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.text = "%s%s  (%s)" % [disp, " [Custom]" if is_cust else "", ut]
+		btn.add_theme_font_size_override("font_size", 12)
+		if is_cust:
+			btn.add_theme_color_override("font_color", Color(0.72, 0.94, 0.78))
+		btn.pressed.connect(func(): _open_character_creator(pid))
+		_chars_vbox.add_child(btn)
 
 
 func _rebuild_mod_list(mods: Array) -> void:
@@ -333,8 +466,13 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	var missing: Array = m.get("missing_deps", [])
 	var is_selected := (mid == _selected_mod_id)
 
-	var panel := PanelContainer.new()
+	var panel := ModOrderRow.new()
 	panel.name = "ModRow_%s" % mid.validate_node_name()
+	panel.mod_id = mid
+	panel.row_index = idx
+	panel.display_label = str(m.get("name", mid))
+	panel.on_drop_reorder = _on_drop_mod_to
+	panel.tooltip_text = "Drag and drop onto another mod row to reorder"
 	var sb := StyleBoxFlat.new()
 	if is_core:
 		sb.bg_color = Color(0.16, 0.22, 0.30, 0.96) if is_selected else Color(0.12, 0.16, 0.23, 0.94)
@@ -348,12 +486,19 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	panel.add_theme_stylebox_override("panel", sb)
 
 	var h := HBoxContainer.new()
-	h.add_theme_constant_override("separation", 8)
+	h.add_theme_constant_override("separation", 6)
 	panel.add_child(h)
+
+	var handle := Label.new()
+	handle.text = "⠿"
+	handle.tooltip_text = "Drag to reorder"
+	handle.mouse_filter = Control.MOUSE_FILTER_PASS
+	handle.add_theme_color_override("font_color", Color(0.55, 0.65, 0.78))
+	h.add_child(handle)
 
 	var rank := Label.new()
 	rank.text = "#%d" % (idx + 1)
-	rank.custom_minimum_size = Vector2(30, 0)
+	rank.custom_minimum_size = Vector2(28, 0)
 	rank.add_theme_color_override("font_color", Color(0.95, 0.85, 0.45) if is_core else Color(0.65, 0.72, 0.82))
 	h.add_child(rank)
 
@@ -362,7 +507,7 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	cb.button_pressed = enabled
 	if is_core:
 		cb.disabled = true
-		cb.tooltip_text = "Core base game is always enabled; use ▲/▼ to place pre-core framework mods above it."
+		cb.tooltip_text = "Core base game is always enabled; drag or use reorder buttons to place pre-core framework mods above it."
 	else:
 		cb.toggled.connect(_on_mod_toggled.bind(mid))
 	h.add_child(cb)
@@ -371,6 +516,7 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	info_btn.flat = true
 	info_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	info_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	info_btn.mouse_filter = Control.MOUSE_FILTER_PASS
 	var ver := str(m.get("version", ""))
 	var src := str(m.get("source", "built-in"))
 	var label_txt := "%s%s  [%s]  (%s)" % [
@@ -388,21 +534,59 @@ func _make_mod_row(m: Dictionary, idx: int, total: int) -> PanelContainer:
 	info_btn.pressed.connect(_on_select_mod.bind(mid))
 	h.add_child(info_btn)
 
+	var top_btn := Button.new()
+	top_btn.name = "Top_%s" % mid.validate_node_name()
+	top_btn.text = "⤒"
+	top_btn.tooltip_text = "Move to Top"
+	top_btn.disabled = (idx == 0)
+	top_btn.custom_minimum_size = Vector2(28, 0)
+	top_btn.pressed.connect(_on_drop_mod_to.bind(mid, 0))
+	h.add_child(top_btn)
+
+	var up5 := Button.new()
+	up5.name = "Up5_%s" % mid.validate_node_name()
+	up5.text = "▲%d" % _move_step
+	up5.tooltip_text = "Move Up %d" % _move_step
+	up5.disabled = (idx == 0)
+	up5.custom_minimum_size = Vector2(38, 0)
+	up5.pressed.connect(_on_move_mod.bind(mid, -_move_step))
+	h.add_child(up5)
+
 	var up := Button.new()
 	up.name = "Up_%s" % mid.validate_node_name()
 	up.text = "▲"
+	up.tooltip_text = "Move Up 1"
 	up.disabled = (idx == 0)
-	up.custom_minimum_size = Vector2(32, 0)
+	up.custom_minimum_size = Vector2(28, 0)
 	up.pressed.connect(_on_move_mod.bind(mid, -1))
 	h.add_child(up)
 
 	var down := Button.new()
 	down.name = "Down_%s" % mid.validate_node_name()
 	down.text = "▼"
+	down.tooltip_text = "Move Down 1"
 	down.disabled = (idx >= total - 1)
-	down.custom_minimum_size = Vector2(32, 0)
+	down.custom_minimum_size = Vector2(28, 0)
 	down.pressed.connect(_on_move_mod.bind(mid, 1))
 	h.add_child(down)
+
+	var dn5 := Button.new()
+	dn5.name = "Down5_%s" % mid.validate_node_name()
+	dn5.text = "▼%d" % _move_step
+	dn5.tooltip_text = "Move Down %d" % _move_step
+	dn5.disabled = (idx >= total - 1)
+	dn5.custom_minimum_size = Vector2(38, 0)
+	dn5.pressed.connect(_on_move_mod.bind(mid, _move_step))
+	h.add_child(dn5)
+
+	var bot_btn := Button.new()
+	bot_btn.name = "Bottom_%s" % mid.validate_node_name()
+	bot_btn.text = "⤓"
+	bot_btn.tooltip_text = "Move to Bottom"
+	bot_btn.disabled = (idx >= total - 1)
+	bot_btn.custom_minimum_size = Vector2(28, 0)
+	bot_btn.pressed.connect(_on_drop_mod_to.bind(mid, total - 1))
+	h.add_child(bot_btn)
 
 	return panel
 
@@ -514,6 +698,18 @@ func _on_move_mod(mod_id: String, delta: int) -> void:
 	if ml == null:
 		return
 	if ml.move_mod(mod_id, delta):
+		ml.save_config_file()
+		_pending_reload = true
+		_selected_mod_id = mod_id
+		_refresh_all()
+		_set_status(Loc.t("launcher_status_reordered", [mod_id]))
+
+
+func _on_drop_mod_to(mod_id: String, target_index: int) -> void:
+	var ml := _mod_loader()
+	if ml == null:
+		return
+	if ml.move_mod_to(mod_id, target_index):
 		ml.save_config_file()
 		_pending_reload = true
 		_selected_mod_id = mod_id
@@ -647,6 +843,22 @@ func _on_start_game() -> void:
 
 func _on_quick_battle() -> void:
 	_apply_and_launch(QUICK_BATTLE_SCENE_PATH)
+
+
+func _open_character_creator(initial_preset_id: int = -1) -> void:
+	var ml := _mod_loader()
+	if ml != null:
+		ml.save_config_file()
+		if _pending_reload:
+			ml.discover_and_load_mods(true)
+			OutfitRegistry.reload_overlays()
+			CharacterRegistry.reload_overlays()
+			_pending_reload = false
+	var gs := get_node_or_null("/root/GameSetup")
+	if gs != null:
+		gs.creator_return_scene = "res://menu/launcher.tscn"
+		gs.creator_initial_preset_id = initial_preset_id
+	get_tree().change_scene_to_file(CHARACTER_CREATOR_SCENE_PATH)
 
 
 func _open_settings_panel() -> void:

@@ -4,6 +4,7 @@ extends Node3D
 const UnitData := preload("res://scripts/unit_data.gd")
 const Personalities := preload("res://scripts/personalities.gd")
 const CombatActions := preload("res://scripts/combat_actions.gd")
+const AnimationRegistry := preload("res://scripts/character/animation_registry.gd")
 
 const SEPARATION_RADIUS := 2.0
 # Per-type footprints (Phase 13): `body_size` in units.json scales the 3D box
@@ -103,6 +104,10 @@ var sep_radius: float = SEPARATION_RADIUS # largest footprint half-extent (queri
 # unit type's `body_size` in setup(). Defaults match a 1.6m foot soldier.
 var body_size := Vector3(1.6, 1.4, 1.6)
 var sep_ext := Vector2(SEPARATION_RADIUS, SEPARATION_RADIUS)
+
+# Derived armor delta from scavenged equipment (cold appearance stays in
+# BattleManager.appearance_store — hot struct carries only a single float).
+var armor_bonus_from_gear: float = 0.0
 
 var _attack_cd := 0.0
 var _label_timer := 0.0
@@ -754,11 +759,19 @@ func step_sim(sim_delta: float, real_delta: float = -1.0) -> void:
 			(ai_fn as Callable).call(self, sim_delta, enemy, _mgr)
 			moved_this_tick = (_clock - _last_move_at) <= 0.01
 		elif team == 1 or free_roam:
-			# Simple battle AI (enemy default or player Free-Roam): advance toward nearest hostile.
+			# Simple battle AI (enemy default or player Free-Roam): advance toward nearest hostile,
+			# fanning out around blocking allies instead of clumping on one point, and halting cleanly
+			# at melee contact or ranged volley distance.
 			var prey = _resolve_enemy(200.0)
-			if prey:
-				_move_towards(prey.global_position, move_speed * (0.85 if free_roam else 0.6), sim_delta, sep_imp, nearby)
-				moved_this_tick = true
+			if prey != null:
+				var d_prey := global_position.distance_to(prey.global_position)
+				var hold_dist := (atk_range * 0.92) if (is_ranged and volley_mode) else _melee_stand_off(prey, atk_range)
+				if d_prey > hold_dist:
+					var goal_p: Vector3 = _free_roam_spread_goal(prey.global_position, nearby) if free_roam else prey.global_position
+					_move_towards(goal_p, move_speed * (0.85 if free_roam else 0.6), sim_delta, sep_imp, nearby)
+					moved_this_tick = true
+				else:
+					_face_towards(prey.global_position)
 
 	if not moved_this_tick:
 		velocity_xz = Vector3.ZERO
@@ -802,6 +815,54 @@ func _face_towards(p: Vector3) -> void:
 	dir.y = 0.0
 	if dir.length_squared() > 0.01:
 		global_basis = Basis.looking_at(dir.normalized(), Vector3.UP)
+
+
+# Smoothly orient along movement direction so marching units walk forward
+# instead of crab-walking sideways across the battlefield.
+func _face_velocity(vel: Vector3, delta: float) -> void:
+	if is_building:
+		return
+	var d := Vector3(vel.x, 0.0, vel.z)
+	if d.length_squared() <= 0.04:
+		return
+	var target_b := Basis.looking_at(d.normalized(), Vector3.UP)
+	var t := clampf(delta * 10.0, 0.0, 1.0)
+	global_basis = global_basis.orthonormalized().slerp(target_b, t)
+
+
+# Under Free Roam, if friendly soldiers already block the direct corridor to
+# `prey_pos`, bias the approach laterally toward the less crowded flank so
+# soldiers fan out into a line/envelope instead of clustering in a tight pile.
+func _free_roam_spread_goal(prey_pos: Vector3, nearby: Array) -> Vector3:
+	var to_p := prey_pos - global_position
+	to_p.y = 0.0
+	var dist := to_p.length()
+	if dist < 2.2 or nearby.is_empty():
+		return prey_pos
+	var fwd := to_p / dist
+	var right := Vector3(-fwd.z, 0.0, fwd.x)
+	var left_crowd := 0.0
+	var right_crowd := 0.0
+	var ahead_block := 0.0
+	for o in nearby:
+		if o == null or o == self or not is_instance_valid(o) or o.dead or o.team != team:
+			continue
+		var rel: Vector3 = (o as Node3D).global_position - global_position
+		rel.y = 0.0
+		var f := rel.dot(fwd)
+		var l := rel.dot(right)
+		if f > -0.5 and f < minf(dist, 5.5) and absf(l) < 3.6:
+			if absf(l) < 1.8 and f > 0.2:
+				ahead_block += 1.0
+			if l >= 0.0:
+				right_crowd += 1.0
+			else:
+				left_crowd += 1.0
+	if ahead_block <= 0.0:
+		return prey_pos
+	var side := -1.0 if right_crowd > left_crowd else (1.0 if left_crowd > right_crowd else (1.0 if (sim_index & 1) == 0 else -1.0))
+	var spread := clampf(ahead_block * 1.4, 1.4, 4.2)
+	return prey_pos + right * (side * spread)
 
 
 func _bound() -> float:
@@ -927,6 +988,7 @@ func _move_towards(p: Vector3, speed: float, delta: float,
 		if step_v.length() > eff_speed * 1.15:
 			step_v = step_v.normalized() * eff_speed * 1.15
 		velocity_xz = step_v
+		_face_velocity(step_v if step_v.length_squared() > 0.09 else desired, delta)
 		global_position += step_v * delta
 		global_position.x = clampf(global_position.x, -bound, bound)
 		global_position.z = clampf(global_position.z, -bound, bound)
@@ -973,6 +1035,7 @@ func _move_towards(p: Vector3, speed: float, delta: float,
 		steer = right
 	var dir := steer.normalized()
 	velocity_xz = dir * eff_speed
+	_face_velocity(velocity_xz, delta)
 	global_position += velocity_xz * delta
 	global_position.x = clampf(global_position.x, -bound, bound)
 	global_position.z = clampf(global_position.z, -bound, bound)
@@ -1214,10 +1277,36 @@ func resolve_hit(raw: float, attacker_type: String, melee: bool, attacker = null
 
 
 func effective_armor() -> float:
-	var a := float(UnitData.get_data(type_id).get("armor", 0.0))
+	var a := float(UnitData.get_data(type_id).get("armor", 0.0)) + armor_bonus_from_gear
 	if buffs.has("armor_add"):
 		a += float(buffs["armor_add"].get("add", 0.0))
 	return clampf(a, 0.0, 0.9)
+
+
+# Zero-pop unified animation state & normalized phase [0..1) shared across
+# LOD 0 (AnimationTree), LOD 1 (AnimationPlayer), and LOD 2 (GPU bone texture).
+func anim_state_id() -> int:
+	return AnimationRegistry.resolve_state(combat_action, velocity_xz.length_squared(), routed, dead)
+
+
+func anim_phase_norm() -> float:
+	if combat_action != CombatActions.Action.IDLE:
+		var su := float(_action_timings[0])
+		var ac := float(_action_timings[1])
+		var rc := float(_action_timings[2])
+		var total := maxf(su + ac + rc, 0.05)
+		var elapsed := 0.0
+		if combat_phase == CombatActions.Phase.STARTUP:
+			elapsed = maxf(su - combat_phase_timer, 0.0)
+		elif combat_phase == CombatActions.Phase.ACTIVE:
+			elapsed = su + maxf(ac - combat_phase_timer, 0.0)
+		else:
+			elapsed = su + ac + maxf(rc - combat_phase_timer, 0.0)
+		return clampf(elapsed / total, 0.0, 0.999)
+	# Locomotion / idle continuous phase derived from sim clock + deterministic offset.
+	var offset := fmod(float(maxi(sim_index, 0)) * 0.173, 1.0)
+	var freq := 1.8 if routed else (1.25 if velocity_xz.length_squared() > 0.25 else 0.55)
+	return fposmod(_clock * freq + offset, 1.0)
 
 
 func _update_routed(enemy, sim_delta: float) -> void:

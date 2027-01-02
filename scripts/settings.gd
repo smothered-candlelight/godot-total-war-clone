@@ -59,6 +59,20 @@ static var DATA := {
 		"combat_backend": "auto", # "auto" | "gpu" | "cpu"
 		"instanced_min_units": 120,
 	},
+	"character": {
+		"lod0_dist": 18.0,
+		"lod0_hysteresis": 2.0,
+		"lod0_max_rigs": 8,
+		"lod1_dist": 45.0,
+		"lod1_hysteresis": 3.0,
+		"lod1_max_rigs": 24,
+		"lod2_dist": 160.0,
+		"lod2_hysteresis": 8.0,
+		"bakes_per_frame": 2,
+		"lru_cache_size": 48,
+		"portrait_3d_enabled": true,
+		"enable_scavenging": true,
+	},
 	"battle": {
 		"units_per_column": 3,
 		"column_gap": 4.0,

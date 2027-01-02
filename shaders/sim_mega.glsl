@@ -30,6 +30,7 @@ const uint VIS_SELECTED  = 4u;
 const uint VIS_ATTACKING = 8u;
 const uint VIS_BUILDING  = 16u;
 const uint VIS_ESCAPED   = 32u;
+const uint VIS_PROMOTED  = 64u;
 
 const uint ORDER_AUTO    = 0u;
 const uint ORDER_MOVE    = 1u;
@@ -92,7 +93,9 @@ layout(set = 0, binding = 6, std430) restrict buffer RenderBuffer {
 layout(set = 0, binding = 7, std430) restrict buffer StatsBuffer {
 	// [0]=alive0, [1]=alive1, [2]=dead0, [3]=dead1, [4]=routed0, [5]=routed1,
 	// [6]=escaped0, [7]=escaped1, [8]=sum_x0, [9]=sum_z0, [10]=sum_x1, [11]=sum_z1,
-	// [12]=alive_bldg, [13..15]=pad
+	// [12]=alive_bldg, [13]=priority_nearby_count, [14]=outer_nearby_count, [15]=pad,
+	// [16..527]=priority_nearby_slots[512] (already promoted OR within 28m inner ring),
+	// [528..1039]=outer_nearby_slots[512] (28m..cam_query_r outer ring)
 	uint stats[];
 };
 
@@ -123,6 +126,11 @@ layout(set = 0, binding = 8, std140) uniform SimParams {
 	float centroid_z1;
 	float sep_push_scale;
 	float pad0;
+
+	float cam_x;
+	float cam_z;
+	float cam_query_r2;
+	float pad1;
 };
 
 layout(set = 0, binding = 9, std430) restrict readonly buffer OrderBuffer {
@@ -667,9 +675,31 @@ void main() {
 			}
 		}
 
+		// GPU-side 2-band O(k) camera proximity list for HeroRigPool (zero stalls, zero drops!):
+		//   Band A [16..527]:  ALL currently promoted units + inner 28m ring (never crowded out!)
+		//   Band B [528..1039]: outer ring (28m..cam_query_r)
+		uint ord_fl = uint(round(ord.goal_flags.w));
+		bool was_promoted = (ord_fl & 8u) != 0u;
+		if (!is_dead && !is_bldg && cam_query_r2 > 0.0) {
+			vec2 dc = u.pos_vel.xy - vec2(cam_x, cam_z);
+			float d2c = dot(dc, dc);
+			if (was_promoted || d2c <= 784.0) {
+				uint pidx = atomicAdd(stats[13], 1u);
+				if (pidx < 512u) {
+					stats[16u + pidx] = idx;
+				}
+			} else if (d2c <= cam_query_r2) {
+				uint oidx = atomicAdd(stats[14], 1u);
+				if (oidx < 512u) {
+					stats[528u + oidx] = idx;
+				}
+			}
+		}
+
 		// Pack 2 RGBAF texels for zero-copy GPU vertex shader rendering
-		uint order_flags = uint(round(ord.goal_flags.w));
+		uint order_flags = ord_fl;
 		bool is_sel = ((order_flags & 1u) != 0u) && !is_dead && !is_routed_now;
+		bool is_promoted = ((order_flags & 8u) != 0u) && !is_dead;
 		uint vis_flags = 0u;
 		if (is_dead) vis_flags |= VIS_DEAD;
 		if (is_routed_now) vis_flags |= VIS_ROUTED;
@@ -677,10 +707,38 @@ void main() {
 		if ((act == 1u || act == 2u || act == 3u) && ph == 2u) vis_flags |= VIS_ATTACKING;
 		if (is_bldg) vis_flags |= VIS_BUILDING;
 		if (is_escaped) vis_flags |= VIS_ESCAPED;
+		if (is_promoted) vis_flags |= VIS_PROMOTED;
 
 		float hp_ratio = clamp(u.combat_a.x / max(u.combat_a.y, 1.0), 0.0, 1.0);
-		float anim = ((vis_flags & VIS_ATTACKING) != 0u) ? 1.0 : 0.0;
+		// Encode unified (anim_state, anim_phase) matching data/animations.json:
+		// 0=idle, 1=walk, 2=run, 3..9=combat_actions, 10=rout_flee, 11=death
+		uint anim_state = 0u;
+		float spd2 = dot(u.pos_vel.zw, u.pos_vel.zw);
+		if (is_dead) {
+			anim_state = 11u;
+		} else if (is_routed_now) {
+			anim_state = 10u;
+		} else if (act >= 1u && act <= 7u) {
+			anim_state = act + 2u;
+		} else if (spd2 > 56.0) {
+			anim_state = 2u;
+		} else if (spd2 > 0.25) {
+			anim_state = 1u;
+		}
+		float anim_phase = 0.0;
+		if (act >= 1u && act <= 7u) {
+			vec4 tm = action_timings(act, u.combat_b.z);
+			float tot = max(tm.x + tm.y + tm.z, 0.05);
+			float el = (ph == 1u) ? max(tm.x - u.combat_c.x, 0.0)
+					: ((ph == 2u) ? (tm.x + max(tm.y - u.combat_c.x, 0.0))
+					: (tm.x + tm.y + max(tm.z - u.combat_c.x, 0.0)));
+			anim_phase = clamp(el / tot, 0.0, 0.99);
+		} else {
+			float freq = is_routed_now ? 0.06 : ((spd2 > 0.25) ? 0.045 : 0.018);
+			anim_phase = fract(float(step_id) * freq + float(idx) * 0.173);
+		}
+		float anim_packed = float(anim_state) + anim_phase;
 		render_out[idx * 2u] = vec4(u.pos_vel.x, u.move_props.z, u.pos_vel.y, u.move_props.w);
-		render_out[idx * 2u + 1u] = vec4(float(team), float(vis_flags), hp_ratio, anim);
+		render_out[idx * 2u + 1u] = vec4(float(team), float(vis_flags), hp_ratio, anim_packed);
 	}
 }

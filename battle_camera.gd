@@ -31,9 +31,10 @@ const Settings := preload("res://scripts/settings.gd")
 @export var rotation_speed: float = 90.0 # degrees per second (keys)
 @export var zoom_speed: float = 30.0 # metres/sec along the view direction
 
-var min_height := 2.0
+var min_height := 1.0
 var max_height := 360.0
 var shift_speed_mult := 4.5
+var ctrl_speed_mult := 0.22
 
 # Smoothed input accumulators: metres of vertical/dolly travel, pixels of
 # rotation-drag or pan-drag.
@@ -89,6 +90,7 @@ func _apply_settings() -> void:
 	min_height = Settings.getf("camera.min_height", min_height)
 	max_height = Settings.getf("camera.max_height", max_height)
 	shift_speed_mult = maxf(Settings.getf("camera.shift_speed_mult", shift_speed_mult), 1.0)
+	ctrl_speed_mult = clampf(Settings.getf("camera.ctrl_speed_mult", ctrl_speed_mult), 0.05, 0.9)
 	_wheel_mode_vertical = str(Settings.gets("camera.wheel_mode", "vertical")) != "dolly_zoom"
 	_wheel_step = maxf(absf(Settings.getf("camera.wheel_step", 6.0)), 0.1)
 	_drag_smoothing = maxf(Settings.getf("camera.drag_smoothing", 12.0), 1.0)
@@ -142,10 +144,11 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed:
+			var wheel_mult := ctrl_speed_mult if (Input.is_key_pressed(KEY_CTRL) and not Input.is_key_pressed(KEY_SHIFT)) else 1.0
 			if mb.button_index == MOUSE_BUTTON_WHEEL_UP:
-				_wheel_target += _wheel_step
+				_wheel_target += _wheel_step * wheel_mult
 			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-				_wheel_target -= _wheel_step
+				_wheel_target -= _wheel_step * wheel_mult
 			elif not _drag_active:
 				# First matching button press owns the drag. Keyboard state is
 				# unaffected, so keys keep working mid-drag (and vice versa).
@@ -232,10 +235,12 @@ func _process(delta: float) -> void:
 	if direction != Vector3.ZERO:
 		direction = direction.normalized()
 
-	# Hold Shift while WASD/ZX-ing to boost camera movement speed on large maps.
-	# Also scale slightly with altitude so flying across Epic/Colossal/Titanic maps feels snappy.
-	var speed_boost := shift_speed_mult if Input.is_key_pressed(KEY_SHIFT) else 1.0
-	var alt_scale := clampf(1.0 + maxf(global_position.y - 40.0, 0.0) / 140.0, 1.0, 4.0)
+	# Hold Shift while WASD/ZX-ing to boost speed on large maps;
+	# hold Ctrl for precision slow movement (cinematic framing / duel close-ups).
+	var shift_held := Input.is_key_pressed(KEY_SHIFT)
+	var ctrl_slow := Input.is_key_pressed(KEY_CTRL) and not shift_held
+	var speed_boost := shift_speed_mult if shift_held else (ctrl_speed_mult if ctrl_slow else 1.0)
+	var alt_scale := 1.0 if ctrl_slow else clampf(1.0 + maxf(global_position.y - 40.0, 0.0) / 140.0, 1.0, 4.0)
 	var eff_move_speed := move_speed * speed_boost * alt_scale
 
 	# Total War-style movement: WASD stays aligned to the horizontal plane
@@ -284,7 +289,8 @@ func _process(delta: float) -> void:
 	if rotation_amounts != Vector2.ZERO:
 		rotation_amounts = rotation_amounts.normalized()
 
-	var rotation_step := deg_to_rad(rotation_speed) * delta
+	var rot_mult := clampf(ctrl_speed_mult * 1.5, 0.15, 0.65) if ctrl_slow else 1.0
+	var rotation_step := deg_to_rad(rotation_speed) * rot_mult * delta
 	_rotate_by(rotation_amounts.x * rotation_step, rotation_amounts.y * rotation_step)
 
 
@@ -294,6 +300,8 @@ func _apply_drag(delta: float) -> void:
 	var k := clampf(_drag_smoothing * delta, 0.0, 1.0)
 	var applied := _drag_target * k
 	_drag_target -= applied
+	var drag_mult := clampf(ctrl_speed_mult * 1.8, 0.20, 0.70) if (Input.is_key_pressed(KEY_CTRL) and not Input.is_key_pressed(KEY_SHIFT)) else 1.0
+	applied *= drag_mult
 	if _drag_mode == "rotate":
 		# Dragging right spins the view right; dragging down tilts the camera
 		# further down (clamped by pitch_min/max_deg so it can never flip).

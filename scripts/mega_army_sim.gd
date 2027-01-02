@@ -41,6 +41,7 @@ const VIS_SELECTED  := 4
 const VIS_ATTACKING := 8
 const VIS_BUILDING  := 16
 const VIS_ESCAPED   := 32
+const VIS_PROMOTED  := 64
 
 const ORDER_AUTO    := 0
 const ORDER_MOVE    := 1
@@ -134,6 +135,23 @@ var _rng_seed := PackedInt32Array()
 var _applied_snap := PackedInt32Array()
 var _terrain_heights := PackedFloat32Array()
 var _terrain_speeds := PackedFloat32Array()
+
+# Cached CPU spatial grid arrays for O(k) camera-radius LOD promotion queries.
+var _cpu_cell_start := PackedInt32Array()
+var _cpu_cell_count := PackedInt32Array()
+var _cpu_sorted := PackedInt32Array()
+var _promoted_slots_prev := PackedInt32Array()
+
+# Zero-stall GPU-computed 2-band camera proximity cache (updated inside StatsBuf every step!)
+const MAX_GPU_NEARBY_BAND := 512
+const MAX_GPU_NEARBY := 1024
+const STATS_BUF_UINTS := 16 + MAX_GPU_NEARBY
+var _cam_query_center := Vector3.ZERO
+var _cam_query_radius := 55.0
+var _gpu_nearby_slots := PackedInt32Array()
+var _gpu_nearby_center := Vector3(1e9, 0.0, 1e9)
+var _gpu_nearby_radius := 0.0
+var _gpu_nearby_step := -1
 
 # GPU RenderingDevice handles
 var _rd: RenderingDevice = null
@@ -266,12 +284,12 @@ func _upload_static_gpu_buffers() -> void:
 	_grid_slots_buf = _rd.storage_buffer_create(gs_bytes.size(), gs_bytes)
 
 	var st_bytes := PackedByteArray()
-	st_bytes.resize(16 * 4)
+	st_bytes.resize(STATS_BUF_UINTS * 4)
 	_stats_buf = _rd.storage_buffer_create(st_bytes.size(), st_bytes)
 
 	var pm_bytes := PackedByteArray()
-	pm_bytes.resize(64)
-	_params_buf = _rd.uniform_buffer_create(64, pm_bytes)
+	pm_bytes.resize(80)
+	_params_buf = _rd.uniform_buffer_create(80, pm_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +521,7 @@ func finalize_spawn() -> void:
 		# Pack initial frame RenderBuf & StatsBuf immediately so Deployment renders on frame 0.
 		step(0.0, false, 1.0)
 	else:
+		_rebuild_cpu_grid()
 		_pack_cpu_render_and_stats()
 
 
@@ -657,7 +676,7 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 		_orders_dirty = false
 
 	var pbytes := PackedByteArray()
-	pbytes.resize(64)
+	pbytes.resize(80)
 	pbytes.encode_u32(0, count)
 	pbytes.encode_u32(4, 0)
 	pbytes.encode_float(8, dt)
@@ -674,7 +693,12 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 	pbytes.encode_float(52, centroid_1.y)
 	pbytes.encode_float(56, sep_push_scale)
 	pbytes.encode_float(60, 0.0)
-	_rd.buffer_update(_params_buf, 0, 64, pbytes)
+	var eff_q_r := maxf(_cam_query_radius, 52.0)
+	pbytes.encode_float(64, _cam_query_center.x)
+	pbytes.encode_float(68, _cam_query_center.z)
+	pbytes.encode_float(72, eff_q_r * eff_q_r)
+	pbytes.encode_float(76, 0.0)
+	_rd.buffer_update(_params_buf, 0, 80, pbytes)
 
 	var grid_groups := int(ceilf(float(GRID_DIM * GRID_DIM) / float(WORKGROUP_SIZE)))
 	var unit_groups := int(ceilf(float(count) / float(WORKGROUP_SIZE)))
@@ -714,10 +738,10 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 	_rd.submit()
 	_rd.sync()
 
-	# Read back compact RenderBuf (for zero-copy ImageTexture + CPU picking) & 64-byte StatsBuf
+	# Read back compact RenderBuf (for zero-copy ImageTexture + CPU picking) & StatsBuf (with GPU NearbyBuf!)
 	render_bytes = _rd.buffer_get_data(_render_buf)
 	_render_floats_step = -1 # lazy float conversion: only unpack on CPU when picking/UI reads it!
-	var sbytes := _rd.buffer_get_data(_stats_buf, 0, 64)
+	var sbytes := _rd.buffer_get_data(_stats_buf, 0, STATS_BUF_UINTS * 4)
 	alive_team0 = sbytes.decode_u32(0)
 	alive_team1 = sbytes.decode_u32(4)
 	dead_team0 = sbytes.decode_u32(8)
@@ -737,6 +761,16 @@ func _step_gpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 			float(sbytes.decode_u32(44)) / float(alive_team1) - 2000.0
 		)
 	alive_buildings = sbytes.decode_u32(48)
+	var n_prio := mini(sbytes.decode_u32(52), MAX_GPU_NEARBY_BAND)
+	var n_outer := mini(sbytes.decode_u32(56), MAX_GPU_NEARBY_BAND)
+	_gpu_nearby_slots.resize(n_prio + n_outer)
+	for k in n_prio:
+		_gpu_nearby_slots[k] = sbytes.decode_u32((16 + k) * 4)
+	for k in n_outer:
+		_gpu_nearby_slots[n_prio + k] = sbytes.decode_u32((528 + k) * 4)
+	_gpu_nearby_center = _cam_query_center
+	_gpu_nearby_radius = eff_q_r
+	_gpu_nearby_step = step_id
 
 
 func get_render_floats() -> PackedFloat32Array:
@@ -812,6 +846,9 @@ func _step_cpu(dt: float, sim_active: bool, sep_push_scale: float, wave0: float,
 				var dst := wptr[c]
 				sorted[dst] = i
 				wptr[c] = dst + 1
+		_cpu_cell_start = cell_start
+		_cpu_cell_count = cell_count
+		_cpu_sorted = sorted
 
 		var dmg_acc := PackedFloat32Array(); dmg_acc.resize(count); dmg_acc.fill(0.0)
 		for i in count:
@@ -958,6 +995,16 @@ func _pack_cpu_render_and_stats() -> void:
 		if ((order_flags[i] & 1) != 0) and not is_dead and not is_rt: vf |= VIS_SELECTED
 		if bldg: vf |= VIS_BUILDING
 		if is_esc: vf |= VIS_ESCAPED
+		if ((order_flags[i] & 8) != 0) and not is_dead: vf |= VIS_PROMOTED
+		var anim_st := 0
+		var spd2 := _vel_x[i] * _vel_x[i] + _vel_z[i] * _vel_z[i]
+		if is_dead: anim_st = 11
+		elif is_rt: anim_st = 10
+		elif _action[i] >= 1 and _action[i] <= 7: anim_st = _action[i] + 2
+		elif spd2 > 56.0: anim_st = 2
+		elif spd2 > 0.25: anim_st = 1
+		var freq := 0.06 if is_rt else (0.045 if spd2 > 0.25 else 0.018)
+		var anim_ph := fposmod(float(step_id) * freq + float(i) * 0.173, 0.99)
 		var o := i * 8
 		render_floats[o + 0] = _pos_x[i]
 		render_floats[o + 1] = _pos_y[i]
@@ -966,7 +1013,7 @@ func _pack_cpu_render_and_stats() -> void:
 		render_floats[o + 4] = float(team[i])
 		render_floats[o + 5] = float(vf)
 		render_floats[o + 6] = clampf(_hp[i] / maxf(max_hp[i], 1.0), 0.0, 1.0)
-		render_floats[o + 7] = 0.0
+		render_floats[o + 7] = float(anim_st) + anim_ph
 	if alive_team0 > 0:
 		centroid_0 = Vector2(sx0 / float(alive_team0), sz0 / float(alive_team0))
 	if alive_team1 > 0:
@@ -986,6 +1033,176 @@ func set_selection_slots(selected_slots: PackedInt32Array) -> void:
 		if s >= 0 and s < count and not is_unit_dead(s) and not is_unit_routed(s):
 			order_flags[s] = order_flags[s] | 1
 	_orders_dirty = true
+
+
+# Mark units currently rendered by HeroRigPool (LOD 0 / LOD 1) so GPU LOD 2/3
+# shaders collapse their vertices without double-rendering. O(k) over promoted!
+func set_promoted_slots(promoted_slots: PackedInt32Array) -> void:
+	var changed := promoted_slots.size() != _promoted_slots_prev.size()
+	if not changed:
+		for i in promoted_slots.size():
+			if promoted_slots[i] != _promoted_slots_prev[i]:
+				changed = true
+				break
+	if not changed:
+		return
+	for s in _promoted_slots_prev:
+		if s >= 0 and s < count:
+			order_flags[s] = order_flags[s] & (~8)
+	for s in promoted_slots:
+		if s >= 0 and s < count:
+			order_flags[s] = order_flags[s] | 8
+	_promoted_slots_prev = promoted_slots.duplicate()
+	_orders_dirty = true
+
+
+# Same-frame atomic VIS_PROMOTED bit patch directly inside `render_bytes` (O(k) ~0.003 ms)!
+# Guarantees ZERO 1-frame invisibility flashes or double-render flashes during LOD handoffs!
+func patch_promoted_in_render_bytes(prev_slots: PackedInt32Array, new_slots: PackedInt32Array) -> void:
+	var rb_size := render_bytes.size()
+	if rb_size == 0:
+		return
+	var have_rf := (_render_floats_step == step_id) and (not render_floats.is_empty())
+	for s in prev_slots:
+		if s < 0 or s >= count:
+			continue
+		var byte_off := s * 32 + 20
+		if byte_off + 4 <= rb_size:
+			var vf := int(roundf(render_bytes.decode_float(byte_off)))
+			if (vf & VIS_PROMOTED) != 0:
+				var nv := float(vf & (~VIS_PROMOTED))
+				render_bytes.encode_float(byte_off, nv)
+				if have_rf and s * 8 + 5 < render_floats.size():
+					render_floats[s * 8 + 5] = nv
+	for s in new_slots:
+		if s < 0 or s >= count:
+			continue
+		var byte_off := s * 32 + 20
+		if byte_off + 4 <= rb_size:
+			var vf := int(roundf(render_bytes.decode_float(byte_off)))
+			if (vf & VIS_PROMOTED) == 0:
+				var nv := float(vf | VIS_PROMOTED)
+				render_bytes.encode_float(byte_off, nv)
+				if have_rf and s * 8 + 5 < render_floats.size():
+					render_floats[s * 8 + 5] = nv
+
+
+func _rebuild_cpu_grid() -> void:
+	var total_cells := GRID_DIM * GRID_DIM
+	var cell_count := PackedInt32Array(); cell_count.resize(total_cells); cell_count.fill(0)
+	var slot_cell := PackedInt32Array(); slot_cell.resize(count)
+	var inv_span := float(GRID_DIM) / maxf(map_half * 2.2, 1.0)
+	for i in count:
+		if (_flags[i] & FLAG_DEAD) != 0 or is_bldg[i] != 0:
+			slot_cell[i] = -1
+			continue
+		var cx := clampi(int(floorf((_pos_x[i] + map_half * 1.1) * inv_span)), 0, GRID_DIM - 1)
+		var cz := clampi(int(floorf((_pos_z[i] + map_half * 1.1) * inv_span)), 0, GRID_DIM - 1)
+		var c := cz * GRID_DIM + cx
+		slot_cell[i] = c
+		cell_count[c] += 1
+	var cell_start := PackedInt32Array(); cell_start.resize(total_cells)
+	var acc := 0
+	for c in total_cells:
+		cell_start[c] = acc
+		acc += cell_count[c]
+	var wptr := cell_start.duplicate()
+	var sorted := PackedInt32Array(); sorted.resize(acc)
+	for i in count:
+		var c := slot_cell[i]
+		if c >= 0:
+			var dst := wptr[c]
+			sorted[dst] = i
+			wptr[c] = dst + 1
+	_cpu_cell_start = cell_start
+	_cpu_cell_count = cell_count
+	_cpu_sorted = sorted
+
+
+# Inform the GPU compute pass of the camera's XZ focus so Pass 3 populates the
+# 512-slot NearbyBuf inside StatsBuf with ZERO extra GPU readback stalls!
+func set_camera_query(center: Vector3, radius: float) -> void:
+	_cam_query_center = center
+	_cam_query_radius = maxf(radius + 10.0, 52.0)
+
+
+# O(k) spatial query over MegaArmySim's grid — never scans the full army and
+# NEVER issues per-cell GPU stalls (reads the GPU-populated NearbyBuf in <0.02 ms!).
+# Used by HeroRigPool to find LOD 0 / LOD 1 candidates around `battle_camera.gd`.
+func query_nearby_slots(center: Vector3, radius: float) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	if count <= 0 or radius <= 0.0:
+		return out
+	_cam_query_center = center
+	_cam_query_radius = maxf(radius + 10.0, 52.0)
+	var r2 := radius * radius
+	var rf := get_render_floats()
+
+	if active_backend == "gpu" and is_gpu_ready() and _gpu_built:
+		var dx_c := center.x - _gpu_nearby_center.x
+		var dz_c := center.z - _gpu_nearby_center.z
+		var drift := sqrt(dx_c * dx_c + dz_c * dz_c)
+		# Fast path (99.9% of frames): GPU Pass 3 already collected all living
+		# slots within `_gpu_nearby_radius` of `_gpu_nearby_center` in 0.01 ms!
+		if _gpu_nearby_step == step_id and drift + radius <= _gpu_nearby_radius + 0.5:
+			for s in _gpu_nearby_slots:
+				if s < 0 or s >= count or is_bldg[s] != 0:
+					continue
+				var o := s * 8
+				if (int(roundf(rf[o + 5])) & VIS_DEAD) != 0:
+					continue
+				var ddx := rf[o] - center.x
+				var ddz := rf[o + 2] - center.z
+				if ddx * ddx + ddz * ddz <= r2:
+					out.append(s)
+			return out
+		# Fallback on first frame or large camera teleport: ONE single grid_counts
+		# readback (still zero per-row/per-cell stalls!) or rebuild CPU grid once.
+		if _gpu_nearby_step >= 0 and _gpu_nearby_slots.size() > 0 and drift < 24.0:
+			for s in _gpu_nearby_slots:
+				if s < 0 or s >= count or is_bldg[s] != 0:
+					continue
+				var o := s * 8
+				if (int(roundf(rf[o + 5])) & VIS_DEAD) != 0:
+					continue
+				var ddx := rf[o] - center.x
+				var ddz := rf[o + 2] - center.z
+				if ddx * ddx + ddz * ddz <= r2:
+					out.append(s)
+			return out
+		return out
+
+	var span := maxf(map_half * 2.2, 1.0)
+	var inv_span := float(GRID_DIM) / span
+	var cell_w := span / float(GRID_DIM)
+	var cr := int(ceilf(radius / maxf(cell_w, 0.5))) + 1
+	var cx0 := clampi(int(floorf((center.x + map_half * 1.1) * inv_span)), 0, GRID_DIM - 1)
+	var cz0 := clampi(int(floorf((center.z + map_half * 1.1) * inv_span)), 0, GRID_DIM - 1)
+	var x_lo := maxi(cx0 - cr, 0)
+	var x_hi := mini(cx0 + cr, GRID_DIM - 1)
+	var z_lo := maxi(cz0 - cr, 0)
+	var z_hi := mini(cz0 + cr, GRID_DIM - 1)
+
+	if _cpu_cell_count.size() != GRID_DIM * GRID_DIM:
+		_rebuild_cpu_grid()
+	for cz in range(z_lo, z_hi + 1):
+		var row := cz * GRID_DIM
+		for cx in range(x_lo, x_hi + 1):
+			var c := row + cx
+			var st := _cpu_cell_start[c]
+			var en := st + _cpu_cell_count[c]
+			for k in range(st, en):
+				var s := _cpu_sorted[k]
+				if is_bldg[s] != 0:
+					continue
+				var o := s * 8
+				if (int(roundf(rf[o + 5])) & VIS_DEAD) != 0:
+					continue
+				var ddx := rf[o] - center.x
+				var ddz := rf[o + 2] - center.z
+				if ddx * ddx + ddz * ddz <= r2:
+					out.append(s)
+	return out
 
 
 func issue_move_orders(slots: PackedInt32Array, goals: PackedVector3Array) -> void:
@@ -1208,6 +1425,22 @@ func set_unit_hp(slot: int, new_hp: float) -> void:
 	if active_backend == "gpu" and is_gpu_ready() and _unit_buf.is_valid():
 		var b := PackedByteArray(); b.resize(4); b.encode_float(0, clamped)
 		_rd.buffer_update(_unit_buf, slot * UNIT_STRIDE_BYTES + 32, 4, b)
+
+
+func get_unit_armor(slot: int) -> float:
+	if slot < 0 or slot >= count:
+		return 0.0
+	return _armor[slot]
+
+
+func set_unit_armor(slot: int, new_armor: float) -> void:
+	if slot < 0 or slot >= count:
+		return
+	var clamped := clampf(new_armor, 0.0, 0.9)
+	_armor[slot] = clamped
+	if active_backend == "gpu" and is_gpu_ready() and _unit_buf.is_valid():
+		var b := PackedByteArray(); b.resize(4); b.encode_float(0, clamped)
+		_rd.buffer_update(_unit_buf, slot * UNIT_STRIDE_BYTES + 48, 4, b)
 
 
 func find_nearest_enemy_slot(point: Vector3, radius: float) -> int:

@@ -427,6 +427,87 @@ User-facing text lives in a swappable string database keyed by language code:
 - Missing keys fall back to `"en"`, then to the raw key string.
 - `%s` / `%d` placeholders are formatted via `Loc.t("key", [arg1, ...])`.
 
+## Character Customization, Outfits, Presets & Animations
+
+Every soldier and named general shares one unified, purely distance-based
+appearance and animation pipeline (`LOD 0` 0–18 m, `LOD 1` 18–45 m, `LOD 2`
+45–160 m battle-wide modular instancing, `LOD 3` 160 m+ silhouettes). Mods can
+layer JSON overlays for `outfits.json`, `characters.json`, and `animations.json`
+inside any mod pack (`res://mods/<pack>/` or `user://mods/<pack>/`), or
+register entries programmatically via `ModAPI`:
+
+```gdscript
+func mod_init(api) -> void:
+	api.register_outfit("armor_mod_imperial", {
+		"slot": "torso",
+		"display": "Imperial Dragon Armor",
+		"lod0_mesh": "res://mods/my_pack/outfits/lod0/imperial.glb",
+		"lod1_mesh": "res://mods/my_pack/outfits/lod1/imperial.glb",
+		"lod2_mesh": "res://mods/my_pack/outfits/lod2/imperial.glb",
+		"hidden_body_mask": ["UpperTorso", "LowerTorso", "UpperArms"],
+		"attachment_bone": "",
+		"armor_value": 55.0
+	})
+	api.register_character("lu_bu", {
+		"preset_id": 201,
+		"display_name": "Lu Bu",
+		"unit_type": "cavalry",
+		"gnm_weights": { "height": 0.98, "shoulder_width": 0.88, "muscle_mass": 0.95 },
+		"outfit_slots": { "helmet": "helmet_cavalry_plumed", "torso": "armor_mod_imperial" }
+	})
+	api.register_hook("item_scavenged", func(ctx):
+		print("Unit %d scavenged %s -> armor %.2f" % [
+			ctx["unit_id"], ctx["new_outfit_id"], ctx["armor_rating"]
+		])
+	)
+```
+
+### `data/outfits.json` — modular equipment catalog
+
+Supported slots (8 packed 1-byte IDs, up to 255 items per slot):
+`hair`, `beard`, `helmet`, `torso`, `legs`, `cloak`, `main_weapon`, `offhand_shield`.
+
+- **`hidden_body_mask`**: array of GNM body regions stripped from the baked
+  LOD 0/1 body mesh to prevent poke-through (`Head`, `Neck`, `UpperTorso`,
+  `LowerTorso`, `Pelvis`, `UpperArms`, `Forearms`, `Hands`, `Thighs`, `Calves`,
+  `Feet`, `Back`).
+- **`attachment_bone`**: leave `""` for skinned soft gear (robes, armor,
+  greaves, cloaks); set to a 64-joint GNM bone name (e.g., `"head"`, `"hand_r"`,
+  `"hand_l"`, `"spine_02"`) for rigid `BoneAttachment3D` mounts.
+- **`armor_value`**: RPG armor points summed across equipped slots to derive
+  live combat `armor_rating` when scavenging (`BattleManager.equip_scavenged_item()`).
+- **Drop-in `.glb` meshes**: Modders can point `lod0_mesh` / `lod1_mesh` /
+  `lod2_mesh` at any standard static `.glb` file. `OutfitRegistry` preserves
+  embedded multi-material finishes on rigid weapons/shields/crowns, automatically
+  skins unrigged soft torso cuirasses onto `spine_01..03` + `upperarm_l/r` for
+  LOD 0/1, and merges/bone-offsets/packs `UV2` GPU bone weights automatically
+  for single-draw-call LOD 2 instancing.
+
+### `data/characters.json` & `user://custom_characters.json`
+
+- Named historical characters (e.g., `guan_yu`, `cao_cao`, `zhuge_liang`) and
+  player-created presets created via the **Character Creator** (`menu/character_creator.tscn`,
+  accessible from both the Mod Launcher's **Unique Characters** panel and Battle Setup)
+  or Copy-on-Write promotion from `UnitStatsPanel`.
+- Supports both **parametric GNM morph presets** (`gnm_weights`, `skin_tint`,
+  `outfit_slots`) and **bespoke sculpted overrides** (`custom_mesh_override`,
+  `lod2_mesh_override`) skinned to the same 64-joint GNM humanoid skeleton.
+
+### `data/units.json` `"appearance_profile"`
+
+Optional per-archetype dictionary mapping each of the 8 slots to an array of
+candidate `outfit_id` strings rolled deterministically from each soldier's
+immutable `dna_seed`. Unit definitions without `"appearance_profile"` fall back
+cleanly to built-in defaults.
+
+### `data/animations.json` & GPU Bone-Matrix Texture
+
+Maps every combat & locomotion state (`idle`, `walk`, `run`, `light_attack`,
+`heavy_attack`, `ranged_shot`, `dodge`, `block`, `parry`, `staggered`,
+`rout_flee`, `death`) to both a `Skeleton3D` `AnimationLibrary` clip (LOD 0/1)
+and a `(start_frame, end_frame, fps)` slice in the shared `192×N RGBA16F` GPU
+Bone-Matrix Texture baked by `scripts/character/bone_texture_baker.gd` (LOD 2).
+
 ## Testing your mod
 
 From the project root (Windows):
@@ -455,8 +536,11 @@ In-game, press **F12** to save a screenshot to
 
 | File | Role |
 | --- | --- |
-| `menu/launcher.gd` | Game Launcher & Mod Manager entry screen (toggles, load order, JSON presets, external mods) |
-| `menu/main_menu.gd` | Pre-battle setup UI (map & army composition picker) |
+| `menu/launcher.gd` | Game Launcher & Mod Manager entry screen (toggles, load order, JSON presets, external mods, Character Creator & Unique Characters list) |
+| `menu/character_creator.gd` | Interactive 3D GNM Character Creator studio (parametric morphs, 8 outfit slots, Copy-on-Write saving) |
+| `menu/main_menu.gd` | Pre-battle setup UI (map, commander, & army composition picker) |
+| `scripts/character/` | Unified character appearance, DNA, registries, GNM loader, assembler, modifier stack, bone-texture baker, and `HeroRigPool` |
+| `THIRD_PARTY_LICENSES.md` | Verbatim license attributions & modification notices (Google GNM v4.0 Apache 2.0, Quaternius CC0 1.0) |
 | `scripts/mod_loader.gd` | `ModLoader` autoload: mod pack discovery, external folders/packs, JSON load order, live reload, event bus |
 | `scripts/mod_api.gd` | `ModAPI` facade passed to scripted mods' `mod_init(api)` |
 | `scripts/game_setup.gd` | `GameSetup` autoload: pre-battle choices & map discovery |

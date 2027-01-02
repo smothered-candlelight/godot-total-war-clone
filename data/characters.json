@@ -1,0 +1,104 @@
+{
+  "guan_yu": {
+    "preset_id": 101,
+    "display_name": "LOC_CHAR_GUAN_YU",
+    "unit_type": "sword",
+    "gender": "male",
+    "custom_mesh_override": "",
+    "lod2_mesh_override": "",
+    "gnm_weights": {
+      "height": 0.92,
+      "build": 0.76,
+      "shoulder_width": 0.78,
+      "chest_depth": 0.74,
+      "muscle_mass": 0.85,
+      "brow_ridge": 0.65,
+      "jaw_width": 0.70,
+      "cheekbone_width": 0.62,
+      "nose_bridge": 0.68
+    },
+    "skin_tint": "#B85C4A",
+    "hair_tint": "#181614",
+    "faction_primary": "#1F6E3C",
+    "faction_secondary": "#D4AF37",
+    "scar_intensity": 0.15,
+    "outfit_slots": {
+      "hair": "hair_topknot_officer",
+      "beard": "beard_guan_yu_long",
+      "helmet": "headwrap_green_silk",
+      "torso": "armor_guan_yu_green_robe",
+      "legs": "greaves_heavy_han",
+      "cloak": "cloak_han_general_green",
+      "main_weapon": "weapon_guandao_green_dragon",
+      "offhand_shield": ""
+    }
+  },
+  "cao_cao": {
+    "preset_id": 102,
+    "display_name": "LOC_CHAR_CAO_CAO",
+    "unit_type": "sword",
+    "gender": "male",
+    "custom_mesh_override": "",
+    "lod2_mesh_override": "",
+    "gnm_weights": {
+      "height": 0.46,
+      "build": 0.56,
+      "shoulder_width": 0.58,
+      "chest_depth": 0.55,
+      "brow_ridge": 0.72,
+      "eye_tilt": 0.64,
+      "jaw_width": 0.54,
+      "chin_prominence": 0.66,
+      "nose_length": 0.58
+    },
+    "skin_tint": "#D2A684",
+    "hair_tint": "#1F1D1B",
+    "faction_primary": "#7A1E24",
+    "faction_secondary": "#C9A23F",
+    "scar_intensity": 0.08,
+    "outfit_slots": {
+      "hair": "hair_topknot_officer",
+      "beard": "beard_imperial_goatee",
+      "helmet": "crown_imperial_wei",
+      "torso": "robe_cao_cao_imperial",
+      "legs": "greaves_heavy_han",
+      "cloak": "cloak_imperial_crimson",
+      "main_weapon": "weapon_cao_cao_yitian_sword",
+      "offhand_shield": ""
+    }
+  },
+  "zhuge_liang": {
+    "preset_id": 103,
+    "display_name": "LOC_CHAR_ZHUGE_LIANG",
+    "unit_type": "archer",
+    "gender": "male",
+    "custom_mesh_override": "",
+    "lod2_mesh_override": "",
+    "gnm_weights": {
+      "height": 0.74,
+      "build": 0.34,
+      "shoulder_width": 0.44,
+      "chest_depth": 0.40,
+      "muscle_mass": 0.30,
+      "brow_ridge": 0.42,
+      "jaw_width": 0.42,
+      "cheekbone_height": 0.60,
+      "nose_bridge": 0.62
+    },
+    "skin_tint": "#DEC0A4",
+    "hair_tint": "#201E1D",
+    "faction_primary": "#E6E4DA",
+    "faction_secondary": "#38685C",
+    "scar_intensity": 0.0,
+    "outfit_slots": {
+      "hair": "hair_topknot_officer",
+      "beard": "beard_imperial_goatee",
+      "helmet": "hat_daoist_liang",
+      "torso": "robe_zhuge_liang_crane",
+      "legs": "trousers_cloth",
+      "cloak": "cloak_sage_white",
+      "main_weapon": "weapon_feather_fan",
+      "offhand_shield": ""
+    }
+  }
+}

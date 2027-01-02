@@ -34,6 +34,18 @@ func register_unit(type_id: String, definition: Dictionary) -> void:
 	_loader.register_unit(type_id, definition, mod_id)
 
 
+func register_outfit(outfit_id: String, definition: Dictionary) -> void:
+	_loader.register_outfit(outfit_id, definition, mod_id)
+
+
+func register_character(char_key: String, preset: Dictionary) -> void:
+	_loader.register_character(char_key, preset, mod_id)
+
+
+func register_animation(state_name: String, spec: Dictionary) -> void:
+	_loader.register_animation(state_name, spec, mod_id)
+
+
 func register_terrain_type(type_id: String, definition: Dictionary) -> void:
 	_loader.register_terrain_type(type_id, definition, mod_id)
 

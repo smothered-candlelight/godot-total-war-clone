@@ -26,6 +26,7 @@ const CORE_SECTIONS := [
 		"items": [
 			{"key": "camera.move_speed", "label": "Camera Move Speed (m/s)", "type": "float", "min": 10.0, "max": 250.0, "step": 5.0, "default": 50.0},
 			{"key": "camera.shift_speed_mult", "label": "Shift Speed Boost Multiplier (×)", "type": "float", "min": 1.0, "max": 12.0, "step": 0.5, "default": 4.5},
+			{"key": "camera.ctrl_speed_mult", "label": "Ctrl Precision Slow Multiplier (×)", "type": "float", "min": 0.05, "max": 0.80, "step": 0.05, "default": 0.22},
 			{"key": "camera.max_height", "label": "Base Max Camera Height (m)", "type": "float", "min": 80.0, "max": 2400.0, "step": 20.0, "default": 360.0},
 			{"key": "camera.wheel_step", "label": "Scroll Wheel Zoom Step (m)", "type": "float", "min": 1.0, "max": 40.0, "step": 1.0, "default": 6.0},
 			{"key": "camera.rotate_enabled", "label": "Enable Middle-Drag Orbit", "type": "bool", "default": true},
@@ -47,14 +48,43 @@ const CORE_SECTIONS := [
 			{"key": "sim.mega_sim_threshold", "label": "GPU Mega-Sim Unit Threshold", "type": "int", "min": 60, "max": 5000, "step": 50, "default": 600},
 		],
 	},
+	{
+		"section": "Character & LOD",
+		"items": [
+			{"key": "character.lod0_dist", "label": "LOD 0 Hero Rig Distance (m)", "type": "float", "min": 8.0, "max": 40.0, "step": 1.0, "default": 18.0},
+			{"key": "character.lod0_max_rigs", "label": "LOD 0 Max Pooled Rigs", "type": "int", "min": 2, "max": 32, "step": 2, "default": 8},
+			{"key": "character.lod1_dist", "label": "LOD 1 Skinned Rig Distance (m)", "type": "float", "min": 20.0, "max": 90.0, "step": 5.0, "default": 45.0},
+			{"key": "character.lod1_max_rigs", "label": "LOD 1 Max Pooled Rigs", "type": "int", "min": 4, "max": 120, "step": 4, "default": 24},
+			{"key": "character.lod2_dist", "label": "LOD 2 Modular Instanced Distance (m)", "type": "float", "min": 80.0, "max": 400.0, "step": 10.0, "default": 160.0},
+			{"key": "character.bakes_per_frame", "label": "Max Character Morph Bakes / Frame", "type": "int", "min": 1, "max": 4, "step": 1, "default": 2},
+			{"key": "character.lru_cache_size", "label": "LRU Baked Mesh Cache Size", "type": "int", "min": 16, "max": 128, "step": 8, "default": 48},
+			{"key": "character.portrait_3d_enabled", "label": "Enable 3D LOD 0 Portrait in Unit Stats", "type": "bool", "default": true},
+			{"key": "character.enable_scavenging", "label": "Enable Live Battlefield Armor Scavenging", "type": "bool", "default": true},
+		],
+	},
 ]
 
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
-	set_anchors_preset(Control.PRESET_FULL_RECT)
+	_apply_full_rect()
+	if get_viewport() != null:
+		get_viewport().size_changed.connect(_apply_full_rect)
 	Settings.ensure_loaded()
 	_build_ui()
+
+
+func _apply_full_rect() -> void:
+	anchor_left = 0.0
+	anchor_top = 0.0
+	anchor_right = 0.0
+	anchor_bottom = 0.0
+	var vp := get_viewport()
+	if vp != null:
+		var r: Rect2 = vp.get_visible_rect()
+		if r.size.x > 0.0 and r.size.y > 0.0:
+			position = Vector2.ZERO
+			size = r.size
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -101,7 +131,9 @@ func _build_ui() -> void:
 
 	_tabs = TabContainer.new()
 	_tabs.name = "SettingsTabs"
+	_tabs.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_tabs.custom_minimum_size = Vector2(420, 320)
 	root.add_child(_tabs)
 
 	_build_core_tab()
@@ -142,7 +174,9 @@ func _build_ui() -> void:
 func _make_tab_vbox(tab_title: String) -> VBoxContainer:
 	var scroll := ScrollContainer.new()
 	scroll.name = tab_title
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.custom_minimum_size = Vector2(0, 260)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_tabs.add_child(scroll)
 

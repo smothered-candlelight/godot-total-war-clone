@@ -42,7 +42,17 @@
       1.4,
       1.3,
       1.4
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_topknot_soldier", "hair_tied_back", "hair_short_crop"],
+      "beard": ["", "", "beard_short_stubble"],
+      "helmet": ["", "helmet_han_conical"],
+      "torso": ["tunic_militia_cloth", "armor_leather_brigandine"],
+      "legs": ["trousers_cloth", "greaves_leather"],
+      "cloak": ["", "cloak_soldier_short"],
+      "main_weapon": ["weapon_recurve_bow"],
+      "offhand_shield": ["quiver_back"]
+    }
   },
   "sword": {
     "display": "Sword Infantry",
@@ -86,7 +96,17 @@
       1.6,
       1.5,
       1.6
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_topknot_soldier", "hair_topknot_officer"],
+      "beard": ["", "beard_short_stubble", "beard_full_veteran"],
+      "helmet": ["helmet_han_iron_cap", "helmet_han_conical"],
+      "torso": ["armor_leather_brigandine", "armor_han_lamellar"],
+      "legs": ["greaves_leather", "greaves_heavy_han"],
+      "cloak": ["", "cloak_soldier_short"],
+      "main_weapon": ["weapon_jian_sword", "weapon_dao_saber"],
+      "offhand_shield": ["shield_han_kite", "shield_buckler_wood"]
+    }
   },
   "spear": {
     "display": "Spear Infantry",
@@ -131,7 +151,17 @@
       1.6,
       1.5,
       1.7
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_topknot_soldier", "hair_short_crop"],
+      "beard": ["", "beard_short_stubble"],
+      "helmet": ["helmet_han_conical", "helmet_han_iron_cap"],
+      "torso": ["armor_leather_brigandine", "armor_han_lamellar"],
+      "legs": ["greaves_leather", "trousers_cloth"],
+      "cloak": [""],
+      "main_weapon": ["weapon_han_spear"],
+      "offhand_shield": ["shield_han_kite"]
+    }
   },
   "pike": {
     "display": "Pike Infantry",
@@ -177,7 +207,17 @@
       1.6,
       1.5,
       2.0
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_topknot_soldier", "hair_short_crop"],
+      "beard": ["", "beard_short_stubble", "beard_full_veteran"],
+      "helmet": ["helmet_han_iron_cap", "helmet_heavy_lamellar"],
+      "torso": ["armor_han_lamellar", "armor_heavy_iron_scale"],
+      "legs": ["greaves_heavy_han", "greaves_leather"],
+      "cloak": [""],
+      "main_weapon": ["weapon_han_pike"],
+      "offhand_shield": [""]
+    }
   },
   "cavalry": {
     "display": "Cavalry",
@@ -222,7 +262,17 @@
       2.0,
       1.6,
       2.8
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_topknot_officer", "hair_tied_back"],
+      "beard": ["", "beard_short_stubble", "beard_imperial_goatee"],
+      "helmet": ["helmet_cavalry_plumed", "helmet_heavy_lamellar"],
+      "torso": ["armor_han_lamellar", "armor_heavy_iron_scale"],
+      "legs": ["riding_boots_cavalry"],
+      "cloak": ["cloak_soldier_short", ""],
+      "main_weapon": ["weapon_cavalry_lance", "weapon_dao_saber"],
+      "offhand_shield": ["shield_buckler_wood", ""]
+    }
   },
   "javelin": {
     "display": "Javelins",
@@ -269,7 +319,17 @@
       1.4,
       1.4,
       1.8
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_tied_back", "hair_short_crop"],
+      "beard": ["", "beard_short_stubble"],
+      "helmet": ["", "helmet_han_conical"],
+      "torso": ["tunic_militia_cloth", "armor_leather_brigandine"],
+      "legs": ["trousers_cloth", "greaves_leather"],
+      "cloak": [""],
+      "main_weapon": ["weapon_javelin_bundle"],
+      "offhand_shield": ["shield_buckler_wood"]
+    }
   },
   "axemen": {
     "display": "Axemen",
@@ -315,7 +375,17 @@
       1.7,
       1.6,
       1.7
-    ]
+    ],
+    "appearance_profile": {
+      "hair": ["hair_tied_back", "hair_topknot_soldier"],
+      "beard": ["beard_full_veteran", "beard_short_stubble"],
+      "helmet": ["helmet_heavy_lamellar", "helmet_han_iron_cap"],
+      "torso": ["armor_han_lamellar", "armor_heavy_iron_scale"],
+      "legs": ["greaves_heavy_han", "greaves_leather"],
+      "cloak": ["", "cloak_soldier_short"],
+      "main_weapon": ["weapon_war_axe"],
+      "offhand_shield": ["", "shield_heavy_iron"]
+    }
   },
   "building": {
     "display": "Building",

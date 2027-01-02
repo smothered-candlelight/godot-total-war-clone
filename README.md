@@ -18,14 +18,57 @@ Godot_v4.8-stable_mono_win64_console.exe --path .
 The scene entry point is the **Game Launcher & Mod Manager** (`menu/launcher.tscn`),
 where you can toggle mods on/off, adjust mod load order (`▲` / `▼`), add external
 mod folders or `.pck`/`.zip` packs stored outside the project's `data/` folder,
-save/load ordered mod lists as JSON presets, and click **Start Game** to enter
-the pre-battle setup menu (`menu/main_menu.tscn` — or **Quick Battle** to jump
-straight into `main.tscn`). In `menu/main_menu.tscn` you choose the battlefield
-map and army compositions (`GameSetup` autoload) before launching into `main.tscn`
-(`GameWorld` autoload builds the 3D terrain mesh and decorations, and
-`BattleManager` runs the battle). Set `TW_AUTOSTART=1` to skip both the launcher
-and setup menu with default armies, and optionally `TW_MAP=res://data/maps/<file>.json`
-to jump directly into a specific map.
+save/load ordered mod lists as JSON presets, open the **Character Creator**
+(`menu/character_creator.tscn`) and manage **Unique Characters** (historical and
+custom generals saved to `user://custom_characters.json`), and click **Start
+Game** to enter the pre-battle setup menu (`menu/main_menu.tscn` — or **Quick
+Battle** to jump straight into `main.tscn`). In `menu/main_menu.tscn` you choose
+the battlefield map, army compositions, and team commanders (`GameSetup`
+autoload) before launching into `main.tscn` (`GameWorld` autoload builds the 3D
+terrain mesh and decorations, and `BattleManager` runs the battle). Set
+`TW_AUTOSTART=1` to skip both the launcher and setup menu with default armies,
+and optionally `TW_MAP=res://data/maps/<file>.json` to jump directly into a
+specific map.
+
+## Character customization, scavenging & 4-tier distance LOD
+
+Every fighter on the battlefield—from procedural rank-and-file soldiers to named
+historical presets (Guan Yu, Cao Cao, Zhuge Liang in `data/characters.json`) and
+player-created characters—shares one unified appearance and animation pipeline:
+
+- **Cold sidecar appearance (`scripts/character/appearance_store.gd`)**: keeps
+  hot simulation structs lean by storing `preset_id`, immutable `dna_seed`,
+  mutable 64-bit `outfit_slots` (8 packed gear slots), and packed skin/hair/faction
+  colors in cold sidecar arrays indexed by `unit_id`.
+- **Google GNM v4.0 + Quaternius CC0 assets**: uses decimated, real-time Google
+  GNM v4 body meshes (`assets/gnm/`, Apache 2.0), 21 retargeted Quaternius
+  Universal Animation Library 1 & 2 clips (`assets/animations/`), and 22
+  Quaternius Medieval Weapons & Ultimate RPG gear meshes
+  (`assets/outfits/quaternius/`, CC0 1.0). See `THIRD_PARTY_LICENSES.md`.
+- **Expanded 35-morph Character Creator (`menu/character_creator.tscn`)**:
+  organizes body and facial sculpting into dedicated tabs (`General`, `Face`,
+  `Torso`, `Arms`, `Legs`, `Outfits`, `Overrides`) backed by 18 semantic GNM
+  facial blend shapes, 6 GNM body PCA bases (including gender), and per-bone
+  skeletal proportion scaling.
+- **Purely distance-based 4-tier rendering (`scripts/unit_renderer.gd`)** with
+  hysteresis margins:
+  - **LOD 0 (`0–18 m ±2 m`)**: Pooled GNM rigs (`HeroRigPool`) with 6 UDIM
+    surfaces, GPU blend shapes, bitmask under-armor triangle culling, and Godot
+    4.8 `SkeletonModifier3D` stack (`TwoBoneIK3D` → `LookAtModifier3D` →
+    `BoneTwistDisperser3D` → `SpringBoneSimulator3D`).
+  - **LOD 1 (`18–45 m ±3 m`)**: Decimated pooled rigs driven by lightweight
+    `AnimationPlayer`.
+  - **LOD 2 (`45–160 m ±8 m`)**: Unlimited **battle-wide modular outfit buckets**
+    (`MultiMeshInstance3D` grouped globally by `outfit_id`, never per-regiment)
+    using a shared `192×230 RGBA16F` GPU Bone-Matrix Texture so scavenged gear
+    never fragments draw calls.
+  - **LOD 3 (`160 m+`)**: Shadow-free weapon-class silhouettes with vertex-bob
+    animation and coarse frustum culling.
+- **Live scavenging & Copy-on-Write presets**: `BattleManager.equip_scavenged_item()`
+  mutates a soldier's gear byte, recalculates `armor_rating`, routes them to new
+  LOD 2 buckets automatically, and invalidates active LOD 0/1 rig caches.
+  Customizing any soldier or historical preset forks a new entry into
+  `user://custom_characters.json` and adds it to the Unique Characters list.
 
 ## Unit types & combat
 
@@ -63,12 +106,12 @@ All controls and camera bindings are configurable in `data/settings.json`
 
 | Input | Action |
 | --- | --- |
-| WASD | Move camera (yaw-plane). Works at the same time as any drag gesture or the wheel |
-| Mouse wheel | Raise / lower the camera (scroll up/down). Set `camera.wheel_mode: "dolly_zoom"` for the old zoom behaviour |
-| Middle-drag | **Orbit** the view (yaw + pitch, pitch clamped so it cannot flip). Configurable via `camera.rotate_button` |
+| WASD (+`Shift` fast / +`Ctrl` slow) | Move camera (yaw-plane). Hold `Shift` to sprint across large maps or `Ctrl` for precision slow cinematic movement (`camera.ctrl_speed_mult`) |
+| Mouse wheel (+`Ctrl` fine) | Raise / lower the camera (scroll up/down). Hold `Ctrl` for fine zoom; set `camera.wheel_mode: "dolly_zoom"` for dolly zoom |
+| Middle-drag (+`Ctrl` fine) | **Orbit** the view (yaw + pitch, pitch clamped so it cannot flip). Configurable via `camera.rotate_button` |
 | Pan button drag | Translate the camera in screen space. Disabled by default; set `camera.pan_button` to e.g. `"right"` or `"shift+middle"` |
-| Z / X | Raise / lower camera height |
-| Q / E | Rotate yaw, R / F: pitch |
+| Z / X (+`Shift` / +`Ctrl`) | Raise / lower camera height |
+| Q / E, R / F (+`Ctrl` slow) | Rotate yaw (`Q`/`E`), pitch (`R`/`F`) |
 | Left click / left-drag box | Select friendly units (axis-aligned screen-space box). Clicking any squad member selects the whole squad |
 | Right click ground | Move selected units in a grid formation. Squads that were formed by a line-formation or formation-menu order keep their remembered shape |
 | **Long right-drag** | **Line order**: the selection forms up along the dragged line (stretching to fill long drags and wrapping into parallel lines when cramped); squads stay together and remember the shape until an attack order makes them forget it |
@@ -129,10 +172,11 @@ All controls and camera bindings are configurable in `data/settings.json`
 
 | File | Contents |
 | --- | --- |
-| `PLAN.md` | Roadmap, phase history (Phases 1–16), and future work |
-| `MODDING.md` | Luanti-style mod packs, `ModAPI`, JSON data, maps, strings, and settings |
-| `PERFORMANCE.md` | Molecular-dynamics-inspired simulation optimisations and benchmarks |
-| `Contributions.md` | Attribution log of human and AI agent contributions |
+| `PLAN.md` | Roadmap, phase history (Phases 1–22), and future work |
+| `MODDING.md` | Luanti-style mod packs, `ModAPI`, outfits/characters/animations JSON, maps, strings, and settings |
+| `PERFORMANCE.md` | Molecular-dynamics-inspired simulation, GPU compute, and 4-tier character LOD benchmarks |
+| `Contributions.md` | Attribution log of human, AI agent, and third-party asset contributions |
+| `THIRD_PARTY_LICENSES.md` | Licenses, attributions, and modification notices for Google GNM v4.0 (Apache 2.0) and Quaternius packs (CC0 1.0) |
 
 ## Development & testing
 
@@ -153,6 +197,11 @@ TW_SELFTEST=1 Godot_console.exe --headless --rendering-driver opengl3 --path .
 # Run the self-test suite against an alternate map:
 TW_SELFTEST=1 TW_MAP=res://data/maps/highland_pass.json Godot_console.exe --headless --rendering-driver opengl3 --path .
 
+# Character customization, LOD, scavenging & launcher E2E suites:
+Godot_console.exe --headless --path . -s test_character_m1.gd
+Godot_console.exe --headless --path . -s test_character_m3.gd
+Godot_console.exe --headless --path . -s test_character_m4.gd
+
 # Standalone combat smoke test (no UI, brute-force targeting fallback):
 Godot_console.exe --headless -s test_combat.gd
 
@@ -170,8 +219,9 @@ TW_LAUNCHER_SHOT=1 Godot_console.exe --path . --rendering-driver opengl3
 Test entry points:
 
 - `test_phase2.gd` — in-game self-test suite (runs when `TW_SELFTEST=1`).
+- `test_character_m1.gd`, `test_character_m3.gd`, `test_character_m4.gd` — character DNA/scavenging, LOD/rig-pool/culling, and Character Creator + Launcher E2E tests.
 - `test_combat.gd` — `-s` standalone combat smoke test.
-- `bench_sim.gd` — `-s` performance benchmark for the sim kernel.
+- `bench_sim.gd` — `-s` performance benchmark for the sim kernel and battle-wide LOD 2 batching.
 
 ## Architecture (short version)
 
@@ -216,6 +266,17 @@ Test entry points:
   buildings.
 - `scripts/sim_grid.gd` — linked-cell spatial hash grid with cutoff-radius
   queries and static worker-thread chunk scan.
+- `menu/character_creator.gd` / `menu/character_creator.tscn` — interactive 3D
+  GNM Character Creator studio (accessible from both `menu/launcher.tscn` and
+  `menu/main_menu.tscn`) with Copy-on-Write saving to `user://custom_characters.json`.
+- `scripts/character/` — decoupled character & animation subsystem
+  (`appearance_store.gd`, `character_dna.gd`, `character_registry.gd`,
+  `outfit_registry.gd`, `animation_registry.gd`, `gnm_asset_loader.gd`,
+  `gnm_placeholder_factory.gd`, `bone_texture_baker.gd`,
+  `character_assembler.gd`, `skeleton_modifier_adapter.gd`, `hero_rig_pool.gd`).
+- `scripts/unit_renderer.gd` & `shaders/unit_instanced.gdshader` — unified
+  distance-based 4-tier renderer (`HeroRigPool` LOD 0/1, battle-wide modular
+  GPU-skinned LOD 2 buckets, and shadow-free LOD 3 silhouettes).
 - `battle_camera.gd` — yaw-plane RTS camera: settings-driven WASD/QE/RF/ZX,
   event-driven wheel scroll (vertical or dolly zoom), middle-drag orbit and
   configurable drag-pan.

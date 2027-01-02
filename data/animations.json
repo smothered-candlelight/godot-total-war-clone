@@ -1,0 +1,110 @@
+{
+  "idle": {
+    "state_id": 0,
+    "clip": "gnm_locomotion/idle",
+    "start_frame": 0,
+    "end_frame": 23,
+    "fps": 24.0,
+    "loop": true,
+    "blend_time": 0.2
+  },
+  "walk": {
+    "state_id": 1,
+    "clip": "gnm_locomotion/walk",
+    "start_frame": 24,
+    "end_frame": 47,
+    "fps": 24.0,
+    "loop": true,
+    "blend_time": 0.16
+  },
+  "run": {
+    "state_id": 2,
+    "clip": "gnm_locomotion/run",
+    "start_frame": 48,
+    "end_frame": 67,
+    "fps": 30.0,
+    "loop": true,
+    "blend_time": 0.14
+  },
+  "light_attack": {
+    "state_id": 3,
+    "clip": "gnm_combat/light_attack",
+    "start_frame": 68,
+    "end_frame": 83,
+    "fps": 30.0,
+    "loop": false,
+    "blend_time": 0.08
+  },
+  "heavy_attack": {
+    "state_id": 4,
+    "clip": "gnm_combat/heavy_attack",
+    "start_frame": 84,
+    "end_frame": 107,
+    "fps": 28.0,
+    "loop": false,
+    "blend_time": 0.1
+  },
+  "ranged_shot": {
+    "state_id": 5,
+    "clip": "gnm_combat/ranged_shot",
+    "start_frame": 108,
+    "end_frame": 127,
+    "fps": 24.0,
+    "loop": false,
+    "blend_time": 0.1
+  },
+  "dodge": {
+    "state_id": 6,
+    "clip": "gnm_combat/dodge",
+    "start_frame": 128,
+    "end_frame": 139,
+    "fps": 30.0,
+    "loop": false,
+    "blend_time": 0.05
+  },
+  "block": {
+    "state_id": 7,
+    "clip": "gnm_combat/block",
+    "start_frame": 140,
+    "end_frame": 155,
+    "fps": 24.0,
+    "loop": false,
+    "blend_time": 0.06
+  },
+  "parry": {
+    "state_id": 8,
+    "clip": "gnm_combat/parry",
+    "start_frame": 156,
+    "end_frame": 169,
+    "fps": 30.0,
+    "loop": false,
+    "blend_time": 0.05
+  },
+  "staggered": {
+    "state_id": 9,
+    "clip": "gnm_combat/staggered",
+    "start_frame": 170,
+    "end_frame": 185,
+    "fps": 24.0,
+    "loop": false,
+    "blend_time": 0.06
+  },
+  "rout_flee": {
+    "state_id": 10,
+    "clip": "gnm_locomotion/rout_flee",
+    "start_frame": 186,
+    "end_frame": 205,
+    "fps": 30.0,
+    "loop": true,
+    "blend_time": 0.12
+  },
+  "death": {
+    "state_id": 11,
+    "clip": "gnm_combat/death",
+    "start_frame": 206,
+    "end_frame": 229,
+    "fps": 24.0,
+    "loop": false,
+    "blend_time": 0.08
+  }
+}

@@ -19,6 +19,9 @@ const UnitData := preload("res://scripts/unit_data.gd")
 const Settings := preload("res://scripts/settings.gd")
 const Personalities := preload("res://scripts/personalities.gd")
 const CombatActions := preload("res://scripts/combat_actions.gd")
+const OutfitRegistry := preload("res://scripts/character/outfit_registry.gd")
+const GNMPlaceholderFactory := preload("res://scripts/character/gnm_placeholder_factory.gd")
+const CharacterAssembler := preload("res://scripts/character/character_assembler.gd")
 
 const REFRESH_INTERVAL := 0.25
 
@@ -41,6 +44,15 @@ var _morale_bar: ProgressBar
 var _morale_lbl: Label
 var _stats_grid: GridContainer
 var _extras_lbl: Label
+var _gear_lbl: Label
+var _cow_btn: Button
+var _portrait_box: SubViewportContainer = null
+var _portrait_skel: Skeleton3D = null
+var _portrait_body: MeshInstance3D = null
+var _portrait_soft: Node3D = null
+var _portrait_sockets := {}
+var _portrait_turntable: Node3D = null
+var _portrait_last_key := ""
 var _refresh_timer := 0.0
 var _last_squad_key := ""
 
@@ -194,12 +206,27 @@ func _build() -> void:
 	sm_btn.pressed.connect(_on_open_squad_manager)
 	hdr.add_child(sm_btn)
 
+	# Optional LOD 0 3D Portrait + Equipment summary row
+	var top_info := HBoxContainer.new()
+	top_info.add_theme_constant_override("separation", 10)
+	right_col.add_child(top_info)
+
+	var is_hl := DisplayServer.get_name().to_lower().contains("headless") or DisplayServer.get_name() == ""
+	if Settings.getb("character.portrait_3d_enabled", true) and not is_hl:
+		_portrait_box = _build_3d_portrait()
+		top_info.add_child(_portrait_box)
+
+	var bars_col := VBoxContainer.new()
+	bars_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bars_col.add_theme_constant_override("separation", 4)
+	top_info.add_child(bars_col)
+
 	# HP & Morale bars
 	var bars := GridContainer.new()
 	bars.columns = 3
 	bars.add_theme_constant_override("h_separation", 8)
 	bars.add_theme_constant_override("v_separation", 4)
-	right_col.add_child(bars)
+	bars_col.add_child(bars)
 
 	var hp_tag := Label.new()
 	hp_tag.text = "HP"
@@ -266,10 +293,25 @@ func _build() -> void:
 	_extras_lbl.add_theme_color_override("font_color", Color(0.84, 0.88, 0.94))
 	body.add_child(_extras_lbl)
 
+	_gear_lbl = Label.new()
+	_gear_lbl.name = "EquipmentLabel"
+	_gear_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_gear_lbl.add_theme_font_size_override("font_size", 12)
+	_gear_lbl.add_theme_color_override("font_color", Color(0.76, 0.88, 0.96))
+	body.add_child(_gear_lbl)
+
 	# Footer
 	var footer := HBoxContainer.new()
 	footer.alignment = BoxContainer.ALIGNMENT_END
+	footer.add_theme_constant_override("separation", 8)
 	outer.add_child(footer)
+
+	_cow_btn = Button.new()
+	_cow_btn.name = "SaveCustomPresetButton"
+	_cow_btn.text = "Save Soldier as Custom Preset"
+	_cow_btn.focus_mode = Control.FOCUS_NONE
+	_cow_btn.pressed.connect(_on_save_soldier_cow)
+	footer.add_child(_cow_btn)
 
 	var close_btn := Button.new()
 	close_btn.name = "CloseButton"
@@ -302,10 +344,102 @@ func inspect(u) -> void:
 
 
 func _process(delta: float) -> void:
+	if _portrait_turntable != null and is_instance_valid(_portrait_turntable):
+		_portrait_turntable.rotation.y += delta * 0.45
 	_refresh_timer -= delta
 	if _refresh_timer <= 0.0:
 		_refresh_timer = REFRESH_INTERVAL
 		refresh(false)
+
+
+func _build_3d_portrait() -> SubViewportContainer:
+	var svc := SubViewportContainer.new()
+	svc.name = "Portrait3D"
+	svc.stretch = true
+	svc.custom_minimum_size = Vector2(96, 96)
+	var vp := SubViewport.new()
+	vp.own_world_3d = true
+	vp.transparent_bg = false
+	vp.size = Vector2i(128, 128)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	svc.add_child(vp)
+
+	var env := WorldEnvironment.new()
+	var er := Environment.new()
+	er.background_mode = Environment.BG_COLOR
+	er.background_color = Color(0.10, 0.13, 0.19)
+	er.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	er.ambient_light_color = Color(0.65, 0.68, 0.75)
+	env.environment = er
+	vp.add_child(env)
+
+	var l := DirectionalLight3D.new()
+	l.rotation_degrees = Vector3(-35.0, 28.0, 0.0)
+	l.light_energy = 1.35
+	vp.add_child(l)
+
+	var cam := Camera3D.new()
+	cam.position = Vector3(0.0, 1.56, 1.15)
+	cam.look_at(Vector3(0.0, 1.52, 0.0), Vector3.UP)
+	vp.add_child(cam)
+
+	_portrait_turntable = Node3D.new()
+	vp.add_child(_portrait_turntable)
+	_portrait_skel = GNMPlaceholderFactory.create_skeleton()
+	_portrait_turntable.add_child(_portrait_skel)
+	_portrait_body = MeshInstance3D.new()
+	_portrait_skel.add_child(_portrait_body)
+	_portrait_soft = Node3D.new()
+	_portrait_skel.add_child(_portrait_soft)
+	return svc
+
+
+func _refresh_appearance_ui() -> void:
+	if _gear_lbl == null:
+		return
+	var store = mgr.appearance_store if (mgr != null and is_instance_valid(mgr) and "appearance_store" in mgr) else null
+	var uid := int(unit.sim_index)
+	if store == null or not store.has_unit(uid) or unit.is_building:
+		_gear_lbl.text = ""
+		if _cow_btn != null:
+			_cow_btn.visible = false
+		return
+	if _cow_btn != null:
+		_cow_btn.visible = true
+	var pname := Loc.t(store.get_display_name(uid, ""))
+	var eq: Dictionary = store.get_equipped_outfits(uid)
+	var parts: Array = []
+	for sname in OutfitRegistry.SLOTS:
+		var oid := str(eq.get(sname, ""))
+		if not oid.is_empty():
+			var disp := str(OutfitRegistry.get_outfit(oid).get("display", oid))
+			parts.append("%s: %s" % [sname.replace("_", " ").capitalize(), disp])
+	var hdr_txt := ("Identity: %s  |  " % pname) if not pname.is_empty() else ("DNA #%d  |  " % int(store.dna_seed[uid]))
+	_gear_lbl.text = "%sGear Armor: %.0f\nEquipped: %s" % [
+		hdr_txt, float(store.current_gear_armor[uid]), ", ".join(parts) if not parts.is_empty() else "None"
+	]
+	if _portrait_skel != null and _portrait_body != null:
+		var pkey := "%d:%d" % [uid, int(store.appearance_version[uid])]
+		if pkey != _portrait_last_key:
+			_portrait_last_key = pkey
+			var bake := CharacterAssembler.bake_character(
+				store.dna_seed[uid],
+				store.preset_id[uid],
+				store.outfit_slots[uid],
+				store.get_colors(uid),
+				0
+			)
+			CharacterAssembler.apply_bake_to_rig(bake, _portrait_skel, _portrait_body, _portrait_soft, _portrait_sockets)
+
+
+func _on_save_soldier_cow() -> void:
+	if unit == null or not is_instance_valid(unit) or mgr == null or not ("appearance_store" in mgr):
+		return
+	var uid := int(unit.sim_index)
+	var preset: Dictionary = mgr.appearance_store.promote_to_custom_preset(uid, str(unit.type_id), "", true)
+	if not preset.is_empty() and _cow_btn != null:
+		_cow_btn.text = "Saved as Preset #%d" % int(preset["preset_id"])
+		_refresh_appearance_ui()
 
 
 func refresh(force_squad_row: bool = false) -> void:
@@ -348,6 +482,7 @@ func refresh(force_squad_row: bool = false) -> void:
 	_refresh_squad_row(force_squad_row)
 	_refresh_stats_grid(data)
 	_refresh_extras(data)
+	_refresh_appearance_ui()
 
 
 func _refresh_squad_row(force: bool) -> void:

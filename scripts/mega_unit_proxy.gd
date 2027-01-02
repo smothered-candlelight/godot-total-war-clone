@@ -91,6 +91,8 @@ func _init(p_sim = null, p_slot: int = -1) -> void:
 
 
 func effective_armor() -> float:
+	if sim != null and sim.has_method("get_unit_armor"):
+		return float(sim.get_unit_armor(slot))
 	var d: Dictionary = UnitData.get_data(type_id)
 	return float(d.get("armor", 0.0))
 
